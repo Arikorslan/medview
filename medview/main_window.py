@@ -1,0 +1,1951 @@
+"""Main application window."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import Qt, QSize, QTimer, QObject, Signal, QThread
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QMainWindow,
+    QWidget,
+    QFileDialog,
+    QMessageBox,
+    QDockWidget,
+    QToolBar,
+    QStatusBar,
+    QLabel,
+    QVBoxLayout,
+    QHBoxLayout,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QSizePolicy,
+    QFrame,
+    QToolButton,
+    QButtonGroup,
+    QSplitter,
+    QCheckBox,
+    QScrollArea,
+    QComboBox,
+)
+
+from .dicom_loader import DicomImage, load_dicom, ensure_pixels_loaded
+from .series_model import SeriesManager, SeriesNode, collect_dicom_files
+from .viewport import DicomViewport
+from .widgets import StudyBrowser, MetadataPanel, WindowLevelPanel
+from .widgets.mpr_workstation import MPRWorkstation
+from .widgets.pacs_dialog import PacsDialog
+from .widgets.tools_panel import ToolsPanel
+from .widgets.segmentation_dialog import SegmentationDialog
+from .widgets.body_localizer import BodyLocalizerWidget
+from . import icons as app_icons
+
+
+class _LoadWorker(QObject):
+    """Background worker to load DICOM files without freezing the UI."""
+
+    progress = Signal(int, int, str)   # index, total, filename
+    file_loaded = Signal(object)       # DicomImage
+    error = Signal(str, str)           # path, error message
+    finished = Signal()
+
+    def __init__(self, paths: list[Path]):
+        super().__init__()
+        self.paths = paths
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        total = len(self.paths)
+        for i, path in enumerate(self.paths, start=1):
+            if self._cancelled:
+                break
+            self.progress.emit(i, total, path.name)
+            try:
+                # Defer pixel decoding for fast indexing; pixels are loaded on demand.
+                img = load_dicom(path, defer_pixels=True)
+                self.file_loaded.emit(img)
+            except Exception as e:
+                self.error.emit(str(path), str(e))
+        self.finished.emit()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MedView — DICOM Viewer")
+        self.resize(1500, 920)
+        self.setMinimumSize(1100, 700)
+        self.setAcceptDrops(True)
+
+        self.manager = SeriesManager()
+        self._current_series: Optional[SeriesNode] = None
+        self._current_index: int = 0
+
+        # Cine
+        self._cine_timer = QTimer(self)
+        self._cine_timer.timeout.connect(self._cine_step)
+        self._cine_fps = 10
+        self._cine_playing = False
+
+        # Loader thread state
+        self._loader_thread: Optional[QThread] = None
+        self._loader_worker: Optional[_LoadWorker] = None
+        self._load_generation: int = 0
+        self._pending_load_count = 0
+        self._pending_errors: list[tuple[str, str]] = []
+        self._last_loaded_image: Optional[DicomImage] = None
+
+        # MPR window
+        self._mpr_dialog: Optional[MPRWorkstation] = None
+        self._pacs_dialog: Optional[PacsDialog] = None
+        self._slicer3d_window = None
+        self._segmentation_window: Optional[SegmentationDialog] = None
+        self._segmentation_mask = None
+
+        # Pixel LRU cache (lazy loading for large series)
+        self._pixel_cache: OrderedDict[str, DicomImage] = OrderedDict()
+        self._pixel_cache_max = 128  # number of slices to keep decoded in memory
+
+        self._build_ui()
+        self._build_actions()
+        self._build_menus()
+        self._build_toolbar()
+        self._build_status_bar()
+        self._connect_signals()
+        self._apply_style()
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(2)
+
+        self.viewport = DicomViewport()
+        self.viewport.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        central_layout.addWidget(self.viewport, 1)
+
+        # Slice / cine navigation bar
+        slice_bar = QWidget()
+        slice_layout = QHBoxLayout(slice_bar)
+        slice_layout.setContentsMargins(6, 2, 6, 2)
+        slice_layout.setSpacing(6)
+
+        slice_layout.addWidget(QLabel("Slice:"))
+        self.slice_slider = QSlider(Qt.Orientation.Horizontal)
+        self.slice_slider.setRange(0, 0)
+        self.slice_slider.setEnabled(False)
+        slice_layout.addWidget(self.slice_slider, 1)
+
+        self.slice_spin = QSpinBox()
+        self.slice_spin.setRange(0, 0)
+        self.slice_spin.setEnabled(False)
+        self.slice_spin.setMinimumWidth(70)
+        slice_layout.addWidget(self.slice_spin)
+
+        self.slice_count_label = QLabel("/ 0")
+        self.slice_count_label.setStyleSheet("color: #9aa3af;")
+        slice_layout.addWidget(self.slice_count_label)
+
+        self.cine_label = QLabel("Cine FPS:")
+        self.cine_label.setStyleSheet("color: #9aa3af; margin-left: 8px;")
+        slice_layout.addWidget(self.cine_label)
+        self.cine_fps_spin = QSpinBox()
+        self.cine_fps_spin.setRange(1, 60)
+        self.cine_fps_spin.setValue(self._cine_fps)
+        self.cine_fps_spin.setSuffix(" fps")
+        self.cine_fps_spin.setToolTip("Cine playback speed (frames per second)")
+        self.cine_fps_spin.valueChanged.connect(self._on_cine_fps_changed)
+        slice_layout.addWidget(self.cine_fps_spin)
+
+        central_layout.addWidget(slice_bar)
+
+        # Center tabs: 2D view + MPR/3D + Segmentation
+        self.center_tabs = QTabWidget()
+        self.center_tabs.setDocumentMode(True)
+        self.center_tabs.addTab(central, app_icons.icon_series(), "2D View")
+
+        self._mpr_tab_container = QWidget()
+        self._mpr_tab_layout = QVBoxLayout(self._mpr_tab_container)
+        self._mpr_tab_layout.setContentsMargins(0, 0, 0, 0)
+        self._mpr_placeholder = QLabel("Open a multi-slice series and switch to this tab for the Advanced MPR Workstation (Axial/Coronal/Sagittal/Oblique, MIP/MinIP, CPR, measurements).")
+        self._mpr_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._mpr_placeholder.setStyleSheet("color: #9aa3af; padding: 20px;")
+        self._mpr_tab_layout.addWidget(self._mpr_placeholder)
+        self.center_tabs.addTab(self._mpr_tab_container, app_icons.icon_mpr(), "MPR Workstation")
+
+
+        self._seg_tab_container = QWidget()
+        self._seg_tab_layout = QVBoxLayout(self._seg_tab_container)
+        self._seg_tab_layout.setContentsMargins(0, 0, 0, 0)
+        self._seg_placeholder = QLabel("Open a multi-slice series and switch to this tab for segmentation workspace.")
+        self._seg_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._seg_placeholder.setStyleSheet("color: #9aa3af; padding: 20px;")
+        self._seg_tab_layout.addWidget(self._seg_placeholder)
+        self.center_tabs.addTab(self._seg_tab_container, app_icons.icon_ellipse_roi(), "Segmentation")
+
+        self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
+
+        # Left navigation rail
+        rail = QFrame()
+        rail.setObjectName("leftRail")
+        rail.setFixedWidth(58)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(4, 8, 4, 8)
+        rail_layout.setSpacing(6)
+
+        def rail_btn(text, icon, tip, checked=False):
+            b = QToolButton()
+            b.setText(text)
+            b.setIcon(icon)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setChecked(checked)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            b.setMinimumSize(48, 48)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            rail_layout.addWidget(b)
+            return b
+
+        self.rail_btn_browse = rail_btn("Browse", app_icons.icon_open_folder(), "Show/hide Study Browser", True)
+        self.rail_btn_2d = rail_btn("2D", app_icons.icon_series(), "2D View")
+        self.rail_btn_mpr = rail_btn("MPR", app_icons.icon_mpr(), "MPR Workstation")
+        self.rail_btn_seg = rail_btn("Segment", app_icons.icon_ellipse_roi(), "Segmentation")
+        self.rail_btn_pacs = rail_btn("PACS", app_icons.icon_open_file(), "PACS Query/Retrieve")
+        rail_layout.addStretch(1)
+        self.rail_btn_panels = rail_btn("Panels", app_icons.icon_metadata(), "Reset/show side panels")
+
+        self._rail_group = QButtonGroup(self)
+        self._rail_group.setExclusive(False)
+        # tab-like ones are exclusive among themselves
+        self._rail_tab_group = QButtonGroup(self)
+        self._rail_tab_group.setExclusive(True)
+        for b in (self.rail_btn_2d, self.rail_btn_mpr, self.rail_btn_seg):
+            self._rail_tab_group.addButton(b)
+        self.rail_btn_2d.setChecked(True)
+
+        self.rail_btn_browse.clicked.connect(lambda checked: self.browser_dock.setVisible(checked))
+        self.rail_btn_2d.clicked.connect(lambda: self.center_tabs.setCurrentIndex(0))
+        self.rail_btn_mpr.clicked.connect(lambda: self.center_tabs.setCurrentIndex(1))
+        self.rail_btn_seg.clicked.connect(lambda: self.center_tabs.setCurrentIndex(2))
+        self.rail_btn_pacs.clicked.connect(self.open_pacs)
+        self.rail_btn_panels.clicked.connect(self._reset_layout)
+
+        # Central wrapper (rail + tabs)
+        center_wrap = QWidget()
+        center_wrap_layout = QHBoxLayout(center_wrap)
+        center_wrap_layout.setContentsMargins(0, 0, 0, 0)
+        center_wrap_layout.setSpacing(0)
+        center_wrap_layout.addWidget(rail)
+        center_wrap_layout.addWidget(self.center_tabs, 1)
+        self.setCentralWidget(center_wrap)
+
+        # Left dock: study browser + tools/properties (right panel removed; merged into left)
+        self.study_browser = StudyBrowser()
+        self.study_browser.set_manager(self.manager)
+
+        self.tools_panel = ToolsPanel()
+        self.wl_panel = WindowLevelPanel()
+        self.metadata_panel = MetadataPanel()
+        self.body_localizer = BodyLocalizerWidget()
+
+        left_tabs = QTabWidget()
+        left_tabs.addTab(self.study_browser, app_icons.icon_open_folder(), "Studies")
+        left_tabs.addTab(self.tools_panel, app_icons.icon_length(), "Tools")
+        left_tabs.addTab(self.wl_panel, app_icons.icon_wl(), "W/L")
+        left_tabs.addTab(self.body_localizer, app_icons.icon_series(), "Localizer")
+        left_tabs.addTab(self.metadata_panel, app_icons.icon_metadata(), "Tags")
+        self._left_tabs = left_tabs
+        self._right_tabs = left_tabs  # compatibility
+
+        self.browser_dock = QDockWidget("Browser / Tools", self)
+        self.browser_dock.setObjectName("dock_study_browser")
+        self.browser_dock.setWidget(left_tabs)
+        self.browser_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.browser_dock)
+
+        # Right dock removed (requested) — keep alias for compatibility.
+        self.right_dock = self.browser_dock
+        self._right_dock_removed = True
+
+        # Keep rail browse button in sync with dock visibility
+        self.browser_dock.visibilityChanged.connect(lambda v: self.rail_btn_browse.setChecked(v))
+
+        # Initialize inline MPR panel visibility
+        try:
+            self._update_mpr2d_visibility()
+        except Exception:
+            pass
+
+    def _build_actions(self) -> None:
+        # ---- File ----
+        self.act_open_file = QAction("Open File...", self)
+        self.act_open_file.setShortcut(QKeySequence.StandardKey.Open)
+        self.act_open_file.setStatusTip("Open a DICOM file")
+        self.act_open_file.triggered.connect(self.open_file_dialog)
+
+        self.act_open_folder = QAction("Open Folder...", self)
+        self.act_open_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.act_open_folder.setStatusTip("Open a folder containing DICOM files")
+        self.act_open_folder.triggered.connect(self.open_folder_dialog)
+
+        self.act_open_sample = QAction("Open Sample Image", self)
+        self.act_open_sample.setStatusTip("Load the bundled sample CT image")
+        self.act_open_sample.triggered.connect(self.open_sample)
+
+        self.act_export_png = QAction("Export View as PNG...", self)
+        self.act_export_png.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_export_png.setStatusTip("Export the current view (with overlays) as a PNG image")
+        self.act_export_png.triggered.connect(self.export_png)
+
+        self.act_export_image = QAction("Export Image (no overlays)...", self)
+        self.act_export_image.setStatusTip("Export the rendered image only (no overlays) as PNG")
+        self.act_export_image.triggered.connect(self.export_image_only)
+
+        self.act_export_jpeg = QAction("Export View as JPEG...", self)
+        self.act_export_jpeg.setStatusTip("Export the current view as a JPEG image")
+        self.act_export_jpeg.triggered.connect(self.export_jpeg)
+
+        self.act_export_dicom = QAction("Export DICOM Copy...", self)
+        self.act_export_dicom.setStatusTip("Save a copy of the current DICOM file")
+        self.act_export_dicom.triggered.connect(self.export_dicom_copy)
+
+        self.act_anonymize = QAction("Anonymize && Export DICOM...", self)
+        self.act_anonymize.setStatusTip("Anonymize the current DICOM and save as a new file")
+        self.act_anonymize.triggered.connect(self.anonymize_current)
+
+        self.act_exit = QAction("Exit", self)
+        self.act_exit.setShortcut(QKeySequence.StandardKey.Quit)
+        self.act_exit.triggered.connect(self.close)
+
+        # ---- Tools (mutually exclusive) ----
+        self.act_tool_select = QAction("Select / Move", self)
+        self.act_tool_select.setCheckable(True)
+        self.act_tool_select.setShortcut(QKeySequence("V"))
+        self.act_tool_select.setStatusTip("Select and move/edit measurements")
+
+        self.act_tool_wl = QAction("Window/Level", self)
+        self.act_tool_wl.setCheckable(True)
+        self.act_tool_wl.setChecked(True)
+        self.act_tool_wl.setShortcut(QKeySequence("W"))
+        self.act_tool_wl.setStatusTip("Adjust window/level by dragging")
+
+        self.act_tool_pan = QAction("Pan", self)
+        self.act_tool_pan.setCheckable(True)
+        self.act_tool_pan.setShortcut(QKeySequence("P"))
+        self.act_tool_pan.setStatusTip("Pan the image by dragging")
+
+        self.act_tool_zoom = QAction("Zoom", self)
+        self.act_tool_zoom.setCheckable(True)
+        self.act_tool_zoom.setShortcut(QKeySequence("Z"))
+        self.act_tool_zoom.setStatusTip("Zoom the image")
+
+        self.act_tool_length = QAction("Length", self)
+        self.act_tool_length.setCheckable(True)
+        self.act_tool_length.setShortcut(QKeySequence("L"))
+        self.act_tool_length.setStatusTip("Measure distance (click two points)")
+
+        self.act_tool_angle = QAction("Angle", self)
+        self.act_tool_angle.setCheckable(True)
+        self.act_tool_angle.setShortcut(QKeySequence("A"))
+        self.act_tool_angle.setStatusTip("Measure angle (click three points)")
+
+        self.act_tool_rect = QAction("Rect ROI", self)
+        self.act_tool_rect.setCheckable(True)
+        self.act_tool_rect.setShortcut(QKeySequence("G"))
+        self.act_tool_rect.setStatusTip("Rectangle ROI (mean/min/max/std)")
+
+        self.act_tool_ellipse = QAction("Ellipse ROI", self)
+        self.act_tool_ellipse.setCheckable(True)
+        self.act_tool_ellipse.setShortcut(QKeySequence("E"))
+        self.act_tool_ellipse.setStatusTip("Ellipse ROI (mean/min/max/std)")
+
+        self.tool_group = QActionGroup(self)
+        self.tool_group.setExclusive(True)
+        for a in [self.act_tool_select, self.act_tool_wl, self.act_tool_pan, self.act_tool_zoom,
+                  self.act_tool_length, self.act_tool_angle, self.act_tool_rect, self.act_tool_ellipse]:
+            self.tool_group.addAction(a)
+        self.tool_group.triggered.connect(self._on_tool_action)
+
+        # ---- View ----
+        self.act_invert = QAction("Invert", self)
+        self.act_invert.setShortcut(QKeySequence("I"))
+        self.act_invert.setStatusTip("Invert grayscale")
+        self.act_invert.triggered.connect(self._on_invert)
+
+        self.act_reset = QAction("Reset View", self)
+        self.act_reset.setShortcut(QKeySequence("R"))
+        self.act_reset.setStatusTip("Reset window/level, zoom, and pan")
+        self.act_reset.triggered.connect(self._on_reset)
+
+        self.act_fit = QAction("Fit to Window", self)
+        self.act_fit.setShortcut(QKeySequence("F"))
+        self.act_fit.setStatusTip("Fit image to viewport")
+        self.act_fit.triggered.connect(self._on_fit)
+
+        self.act_zoom_1_1 = QAction("Actual Size (1:1)", self)
+        self.act_zoom_1_1.setShortcut(QKeySequence("1"))
+        self.act_zoom_1_1.triggered.connect(self.viewport.zoom_1_to_1)
+
+        self.act_zoom_in = QAction("Zoom In", self)
+        self.act_zoom_in.setShortcut(QKeySequence.StandardKey.ZoomIn)
+        self.act_zoom_in.triggered.connect(self.viewport.zoom_in)
+
+        self.act_zoom_out = QAction("Zoom Out", self)
+        self.act_zoom_out.setShortcut(QKeySequence.StandardKey.ZoomOut)
+        self.act_zoom_out.triggered.connect(self.viewport.zoom_out)
+
+        self.act_rotate_cw = QAction("Rotate 90° CW", self)
+        self.act_rotate_cw.setShortcut(QKeySequence("Ctrl+]"))
+        self.act_rotate_cw.triggered.connect(self.viewport.rotate_cw)
+
+        self.act_rotate_ccw = QAction("Rotate 90° CCW", self)
+        self.act_rotate_ccw.setShortcut(QKeySequence("Ctrl+["))
+        self.act_rotate_ccw.triggered.connect(self.viewport.rotate_ccw)
+
+        self.act_flip_h = QAction("Flip Horizontal", self)
+        self.act_flip_h.setShortcut(QKeySequence("Ctrl+H"))
+        self.act_flip_h.triggered.connect(self.viewport.flip_horizontal)
+
+        self.act_flip_v = QAction("Flip Vertical", self)
+        self.act_flip_v.setShortcut(QKeySequence("Ctrl+Shift+H"))
+        self.act_flip_v.triggered.connect(self.viewport.flip_vertical)
+
+        self.act_toggle_overlays = QAction("Show Overlays", self)
+        self.act_toggle_overlays.setCheckable(True)
+        self.act_toggle_overlays.setChecked(True)
+        self.act_toggle_overlays.triggered.connect(self._toggle_overlays)
+
+        # ---- Slice / Cine ----
+        self.act_next_slice = QAction("Next Slice", self)
+        self.act_next_slice.setShortcut(QKeySequence(Qt.Key.Key_PageDown))
+        self.act_next_slice.triggered.connect(self.next_slice)
+
+        self.act_prev_slice = QAction("Previous Slice", self)
+        self.act_prev_slice.setShortcut(QKeySequence(Qt.Key.Key_PageUp))
+        self.act_prev_slice.triggered.connect(self.prev_slice)
+
+        self.act_cine_toggle = QAction("Play/Pause Cine", self)
+        self.act_cine_toggle.setShortcut(QKeySequence(Qt.Key.Key_Space))
+        self.act_cine_toggle.setStatusTip("Play/pause cine loop for multi-slice series")
+        self.act_cine_toggle.triggered.connect(self.toggle_cine)
+
+        # ---- Measurements ----
+        self.act_delete_measurement = QAction("Delete Selected Measurement", self)
+        self.act_delete_measurement.setShortcut(QKeySequence.StandardKey.Delete)
+        self.act_delete_measurement.triggered.connect(self.viewport.delete_selected_measurements)
+
+        self.act_clear_measurements = QAction("Clear All Measurements", self)
+        self.act_clear_measurements.setShortcut(QKeySequence("Ctrl+Shift+X"))
+        self.act_clear_measurements.triggered.connect(self.viewport.clear_measurements)
+
+        # ---- Advanced ----
+        self.act_mpr = QAction("Open MPR View...", self)
+        self.act_mpr.setShortcut(QKeySequence("Ctrl+M"))
+        self.act_mpr.setStatusTip("Open multi-planar reconstruction (axial/coronal/sagittal) for the current series")
+        self.act_mpr.triggered.connect(self.open_mpr)
+
+
+        self.act_segmentation = QAction("Segmentation...", self)
+        self.act_segmentation.setShortcut(QKeySequence("Ctrl+G"))
+        self.act_segmentation.setStatusTip("Open segmentation workspace (threshold, region grow, mask, 3D preview)")
+        self.act_segmentation.triggered.connect(self.open_segmentation)
+
+
+
+        self.act_pacs = QAction("PACS Query/Retrieve...", self)
+        self.act_pacs.setShortcut(QKeySequence("Ctrl+P"))
+        self.act_pacs.setStatusTip("Query and retrieve studies from a PACS server (C-ECHO/C-FIND/C-GET/C-MOVE)")
+        self.act_pacs.triggered.connect(self.open_pacs)
+
+        self.act_store_pacs = QAction("Send Current DICOM to PACS (C-STORE)...", self)
+        self.act_store_pacs.setStatusTip("Send the current DICOM file to a PACS server via C-STORE")
+        self.act_store_pacs.triggered.connect(self.store_current_to_pacs)
+
+        # ---- Panels ----
+        self.act_toggle_browser = QAction("Show Browser / Tools Panel", self)
+        self.act_toggle_browser.setShortcut(QKeySequence("Ctrl+B"))
+        self.act_toggle_browser.setCheckable(True)
+        self.act_toggle_browser.setChecked(True)
+        self.act_toggle_browser.setStatusTip("Show/hide the left Browser/Tools panel")
+        self.act_toggle_browser.triggered.connect(lambda checked: self.browser_dock.setVisible(checked))
+        self.browser_dock.visibilityChanged.connect(self.act_toggle_browser.setChecked)
+
+        self.act_toggle_tools = QAction("Show Tools Tab", self)
+        self.act_toggle_tools.setShortcut(QKeySequence("Ctrl+T"))
+        self.act_toggle_tools.setStatusTip("Show the Tools tab in the left panel")
+        self.act_toggle_tools.triggered.connect(self._show_tools_tab)
+
+        self.act_reset_layout = QAction("Reset Panel Layout", self)
+        self.act_reset_layout.setStatusTip("Show and reset side panels to default positions")
+        self.act_reset_layout.triggered.connect(self._reset_layout)
+
+        # ---- Help ----
+        self.act_about = QAction("About MedView", self)
+        self.act_about.setIcon(app_icons.icon_info())
+        self.act_about.triggered.connect(self._show_about)
+
+        # ---- Icons ----
+        self.act_open_file.setIcon(app_icons.icon_open_file())
+        self.act_open_folder.setIcon(app_icons.icon_open_folder())
+        self.act_open_sample.setIcon(app_icons.icon_open_file())
+        self.act_export_png.setIcon(app_icons.icon_export())
+        self.act_export_image.setIcon(app_icons.icon_export())
+        self.act_export_jpeg.setIcon(app_icons.icon_export())
+        self.act_export_dicom.setIcon(app_icons.icon_export())
+        self.act_anonymize.setIcon(app_icons.icon_info())
+
+        self.act_tool_select.setIcon(app_icons.icon_select())
+        self.act_tool_wl.setIcon(app_icons.icon_wl())
+        self.act_tool_pan.setIcon(app_icons.icon_pan())
+        self.act_tool_zoom.setIcon(app_icons.icon_zoom())
+        self.act_tool_length.setIcon(app_icons.icon_length())
+        self.act_tool_angle.setIcon(app_icons.icon_angle())
+        self.act_tool_rect.setIcon(app_icons.icon_rect_roi())
+        self.act_tool_ellipse.setIcon(app_icons.icon_ellipse_roi())
+
+        self.act_invert.setIcon(app_icons.icon_invert())
+        self.act_reset.setIcon(app_icons.icon_reset())
+        self.act_fit.setIcon(app_icons.icon_fit())
+        self.act_zoom_1_1.setIcon(app_icons.icon_zoom())
+        self.act_zoom_in.setIcon(app_icons.icon_zoom_in())
+        self.act_zoom_out.setIcon(app_icons.icon_zoom_out())
+        self.act_rotate_cw.setIcon(app_icons.icon_rotate_cw())
+        self.act_rotate_ccw.setIcon(app_icons.icon_rotate_ccw())
+        self.act_flip_h.setIcon(app_icons.icon_flip_h())
+        self.act_flip_v.setIcon(app_icons.icon_flip_v())
+        self.act_toggle_overlays.setIcon(app_icons.icon_brightness())
+
+        self.act_next_slice.setIcon(app_icons.icon_pan())  # simple fallback
+        self.act_prev_slice.setIcon(app_icons.icon_pan())
+        self.act_cine_toggle.setIcon(app_icons.icon_cine_play())
+
+        self.act_delete_measurement.setIcon(app_icons.icon_delete())
+        self.act_clear_measurements.setIcon(app_icons.icon_delete())
+        self.act_mpr.setIcon(app_icons.icon_mpr())
+        self.act_segmentation.setIcon(app_icons.icon_ellipse_roi())
+        self.act_pacs.setIcon(app_icons.icon_open_folder())
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+
+        file_menu = mb.addMenu("&File")
+        file_menu.addAction(self.act_open_file)
+        file_menu.addAction(self.act_open_folder)
+        file_menu.addAction(self.act_open_sample)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_export_png)
+        file_menu.addAction(self.act_export_image)
+        file_menu.addAction(self.act_export_jpeg)
+        file_menu.addAction(self.act_export_dicom)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_anonymize)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_exit)
+
+        view_menu = mb.addMenu("&View")
+        view_menu.addAction(self.act_invert)
+        view_menu.addAction(self.act_reset)
+        view_menu.addAction(self.act_fit)
+        view_menu.addAction(self.act_zoom_1_1)
+        view_menu.addAction(self.act_zoom_in)
+        view_menu.addAction(self.act_zoom_out)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_rotate_cw)
+        view_menu.addAction(self.act_rotate_ccw)
+        view_menu.addAction(self.act_flip_h)
+        view_menu.addAction(self.act_flip_v)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_next_slice)
+        view_menu.addAction(self.act_prev_slice)
+        view_menu.addAction(self.act_cine_toggle)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_toggle_overlays)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_toggle_browser)
+        view_menu.addAction(self.act_toggle_tools)
+        view_menu.addAction(self.act_reset_layout)
+
+        tools_menu = mb.addMenu("&Tools")
+        tools_menu.addAction(self.act_tool_select)
+        tools_menu.addAction(self.act_tool_wl)
+        tools_menu.addAction(self.act_tool_pan)
+        tools_menu.addAction(self.act_tool_zoom)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.act_tool_length)
+        tools_menu.addAction(self.act_tool_angle)
+        tools_menu.addAction(self.act_tool_rect)
+        tools_menu.addAction(self.act_tool_ellipse)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.act_delete_measurement)
+        tools_menu.addAction(self.act_clear_measurements)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.act_mpr)
+        tools_menu.addAction(self.act_pacs)
+        tools_menu.addAction(self.act_store_pacs)
+
+        seg_menu = mb.addMenu("&Segmentation")
+        seg_menu.addAction(self.act_segmentation)
+        seg_menu.addSeparator()
+
+        window_menu = mb.addMenu("&Window")
+        window_menu.addAction(self.act_toggle_browser)
+        window_menu.addAction(self.act_toggle_tools)
+        window_menu.addSeparator()
+        window_menu.addAction(self.act_reset_layout)
+
+        help_menu = mb.addMenu("&Help")
+        help_menu.addAction(self.act_about)
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Main Toolbar")
+        tb.setObjectName("main_toolbar")
+        tb.setIconSize(QSize(16, 16))
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        tb.setStyleSheet("QToolBar { spacing: 2px; } QToolButton { font-size: 11px; padding: 3px 6px; margin: 1px; }")
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+
+        tb.addAction(self.act_open_file)
+        tb.addAction(self.act_open_folder)
+        tb.addSeparator()
+        tb.addAction(self.act_tool_select)
+        tb.addAction(self.act_tool_wl)
+        tb.addAction(self.act_tool_pan)
+        tb.addAction(self.act_tool_zoom)
+        tb.addSeparator()
+        tb.addAction(self.act_tool_length)
+        tb.addAction(self.act_tool_angle)
+        tb.addAction(self.act_tool_rect)
+        tb.addAction(self.act_tool_ellipse)
+        tb.addSeparator()
+        tb.addAction(self.act_invert)
+        tb.addAction(self.act_reset)
+        tb.addAction(self.act_fit)
+        tb.addSeparator()
+        tb.addAction(self.act_cine_toggle)
+        tb.addAction(self.act_mpr)
+        tb.addAction(self.act_segmentation)
+
+        tb.addSeparator()
+        wl_label = QLabel(" W/L: ")
+        wl_label.setStyleSheet("font-size: 11px; color: #d8e2ec; padding-left: 4px;")
+        tb.addWidget(wl_label)
+        self.wl_preset_combo = QComboBox()
+        self.wl_preset_combo.setToolTip("Window/Level preset")
+        self.wl_preset_combo.addItem("Soft Tissue", (40, 400))
+        self.wl_preset_combo.addItem("Bone", (400, 1800))
+        self.wl_preset_combo.addItem("Brain", (40, 80))
+        self.wl_preset_combo.addItem("Lung", (-600, 1500))
+        self.wl_preset_combo.addItem("Liver", (60, 150))
+        self.wl_preset_combo.addItem("Subdural", (75, 215))
+        self.wl_preset_combo.setCurrentIndex(0)
+        self.wl_preset_combo.setFixedWidth(110)
+        self.wl_preset_combo.setStyleSheet("font-size: 11px; padding: 2px 4px;")
+        self.wl_preset_combo.currentIndexChanged.connect(self._on_wl_preset_selected)
+        tb.addWidget(self.wl_preset_combo)
+
+    def _build_status_bar(self) -> None:
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+
+        self.status_left = QLabel("Ready. Open a DICOM file or folder to begin.")
+        self.status_pixel = QLabel("X: -  Y: -  Value: -")
+        self.status_zoom = QLabel("Zoom: 100%")
+        self.status_slice = QLabel("Slice: 0 / 0")
+
+        self.status_pixel.setMinimumWidth(280)
+        self.status_zoom.setMinimumWidth(100)
+        self.status_slice.setMinimumWidth(110)
+
+        sb.addWidget(self.status_left, 1)
+        sb.addPermanentWidget(self.status_pixel)
+        sb.addPermanentWidget(self.status_zoom)
+        sb.addPermanentWidget(self.status_slice)
+
+    def _connect_signals(self) -> None:
+        # Study browser
+        self.study_browser.seriesSelected.connect(self._on_series_selected)
+        self.study_browser.imageSelected.connect(self._on_image_selected)
+
+        # Viewport
+        self.viewport.windowLevelChanged.connect(self._on_viewport_window_level)
+        self.viewport.cursorMoved.connect(self._on_cursor_moved)
+        self.viewport.zoomChanged.connect(self._on_zoom_changed)
+        self.viewport.sliceScrollRequested.connect(self._on_slice_scroll_requested)
+        self.viewport.measurementChanged.connect(self._on_measurement_changed)
+
+        # W/L panel
+        self.wl_panel.windowLevelChanged.connect(self._on_panel_window_level)
+        self.wl_panel.invertToggled.connect(self._on_invert)
+        self.wl_panel.resetRequested.connect(self._on_reset)
+        self.wl_panel.fitRequested.connect(self._on_fit)
+        self.wl_panel.zoomInRequested.connect(self.viewport.zoom_in)
+        self.wl_panel.zoomOutRequested.connect(self.viewport.zoom_out)
+
+        # Tools panel
+        self.tools_panel.toolSelected.connect(self._set_tool_by_name)
+        self.tools_panel.invertRequested.connect(self._on_invert)
+        self.tools_panel.resetRequested.connect(self._on_reset)
+        self.tools_panel.fitRequested.connect(self._on_fit)
+        self.tools_panel.rotateCWRequested.connect(self.viewport.rotate_cw)
+        self.tools_panel.rotateCCWRequested.connect(self.viewport.rotate_ccw)
+        self.tools_panel.flipHRequested.connect(self.viewport.flip_horizontal)
+        self.tools_panel.flipVRequested.connect(self.viewport.flip_vertical)
+        self.tools_panel.cineToggleRequested.connect(self.toggle_cine)
+        self.tools_panel.mprRequested.connect(self.open_mpr)
+        self.tools_panel.exportRequested.connect(self.export_png)
+        self.tools_panel.deleteMeasurementRequested.connect(self.viewport.delete_selected_measurements)
+        self.tools_panel.clearMeasurementsRequested.connect(self.viewport.clear_measurements)
+
+        # Slice controls
+        self.slice_slider.valueChanged.connect(self._on_slice_changed)
+        self.slice_spin.valueChanged.connect(self._on_slice_spin_changed)
+
+    # ------------------------------------------------------------------ Style
+    def _apply_style(self) -> None:
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #12171d;
+                color: #d8e2ec;
+                font-size: 12px;
+            }
+            QMenuBar {
+                background-color: #0d1117;
+                color: #d8e2ec;
+                border-bottom: 1px solid #243140;
+                padding: 2px;
+            }
+            QMenuBar::item { padding: 6px 10px; background: transparent; border-radius: 4px; }
+            QMenuBar::item:selected { background: #1e2a36; }
+            QMenu {
+                background-color: #151b22;
+                color: #d8e2ec;
+                border: 1px solid #2a3a4a;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 28px; border-radius: 4px; }
+            QMenu::item:selected { background-color: #24405f; }
+            QMenu::separator { height: 1px; background: #2a3a4a; margin: 4px 8px; }
+            QToolBar {
+                background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #18212b, stop:1 #121920);
+                border-bottom: 1px solid #243140;
+                spacing: 4px;
+                padding: 4px 6px;
+            }
+            QToolButton {
+                background: transparent;
+                color: #d8e2ec;
+                border: 1px solid transparent;
+                padding: 4px 8px;
+                border-radius: 4px;
+                min-width: 0px;
+            }
+            QToolButton:hover { background: #1d2a38; border-color: #36506b; }
+            QToolButton:checked { background: #1f3b5a; border-color: #4ea1ff; color: #f2f8ff; }
+            QDockWidget { font-weight: 600; titlebar-close-icon: none; titlebar-normal-icon: none; }
+            QDockWidget::title {
+                background: #17202a;
+                padding: 8px 10px;
+                border-bottom: 1px solid #243140;
+                color: #d7e6f5;
+            }
+            QTreeWidget, QTableWidget {
+                background-color: #0f141a;
+                alternate-background-color: #141b23;
+                border: 1px solid #263241;
+                gridline-color: #263241;
+                outline: none;
+                selection-background-color: #24405f;
+            }
+            QTreeWidget::item { padding: 4px; }
+            QTreeWidget::item:selected, QTableWidget::item:selected {
+                background-color: #24405f;
+                color: #eef6ff;
+            }
+            QHeaderView::section {
+                background-color: #18212b;
+                color: #cfd9e5;
+                border: none;
+                border-right: 1px solid #263241;
+                border-bottom: 1px solid #263241;
+                padding: 5px 6px;
+                font-weight: 600;
+            }
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+                background-color: #0d1218;
+                color: #dce7f2;
+                border: 1px solid #2e3d4d;
+                border-radius: 4px;
+                padding: 5px 6px;
+                selection-background-color: #3b78b8;
+            }
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #4ea1ff; }
+            QComboBox::drop-down { border: none; width: 20px; }
+            QPushButton {
+                background-color: #1a2430;
+                color: #dce7f2;
+                border: 1px solid #33485f;
+                border-radius: 5px;
+                padding: 7px 10px;
+                font-weight: 500;
+            }
+            QPushButton:hover { background-color: #223244; border-color: #4ea1ff; }
+            QPushButton:pressed { background-color: #16202a; }
+            QSlider::groove:horizontal { height: 5px; background: #34475a; border-radius: 2px; }
+            QSlider::handle:horizontal {
+                background: #d7ecff; border: 2px solid #4ea1ff; width: 12px; margin: -5px 0; border-radius: 7px;
+            }
+            QGroupBox {
+                border: 1px solid #2c3b4b; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600;
+                background-color: #131a22;
+            }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #d7e6f5; }
+            QStatusBar { background-color: #0f6a4f; color: #ecfff8; border-top: 1px solid #1f8a6a; min-height: 22px; }
+            QStatusBar QLabel { background: transparent; color: #ecfff8; padding: 0 4px; font-size: 11px; }
+            QTabWidget::pane { border: 1px solid #263241; background: #12171d; top: -1px; }
+            QTabBar::tab {
+                background: #151c24; color: #b9c7d6; padding: 8px 14px;
+                border: 1px solid #263241; border-bottom: none; margin-right: 2px;
+                border-top-left-radius: 6px; border-top-right-radius: 6px;
+            }
+            QTabBar::tab:selected { background: #1a2430; color: #f0f6ff; border-color: #3a6ea5; }
+            QTabBar::tab:hover { background: #1b2632; color: #eef6ff; }
+            QScrollBar:vertical { background: #10151b; width: 12px; margin: 0; }
+            QScrollBar::handle:vertical { background: #3a4a5c; min-height: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar::handle:vertical:hover { background: #56708c; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar:horizontal { background: #10151b; height: 12px; margin: 0; }
+            QScrollBar::handle:horizontal { background: #3a4a5c; min-width: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QSplitter::handle { background: #243140; }
+            QFrame#leftRail {
+                background-color: #0f151d;
+                border-right: 1px solid #263445;
+            }
+            QFrame#leftRail QToolButton {
+                background: transparent;
+                color: #aebfd2;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 6px 4px;
+                font-size: 10px;
+                min-width: 0px;
+            }
+            QFrame#leftRail QToolButton:hover {
+                background: #182332;
+                border-color: #2e435a;
+                color: #e8f2fc;
+            }
+            QFrame#leftRail QToolButton:checked {
+                background: #17314d;
+                border-color: #4ea1ff;
+                color: #eef8ff;
+            }
+        """)
+    # ------------------------------------------------------------------ Inline 2D MPR panel
+    def _update_mpr2d_visibility(self):
+        try:
+            show_cor = self.chk_mpr2d_coronal.isChecked()
+            show_sag = self.chk_mpr2d_sagittal.isChecked()
+            show_ax = self.chk_mpr2d_axial.isChecked()
+            self._mpr2d_coronal_wrap.setVisible(show_cor)
+            self._mpr2d_sagittal_wrap.setVisible(show_sag)
+            self._mpr2d_axial_wrap.setVisible(show_ax)
+            any_on = show_cor or show_sag or show_ax
+            self._mpr2d_panel.setVisible(any_on)
+            if any_on:
+                self._refresh_mpr2d_views()
+        except Exception:
+            pass
+
+    def _ensure_mpr2d_volume(self):
+        import numpy as np
+        series = self._current_series
+        if series is None or len(series.images) < 2:
+            self._mpr2d_volume = None
+            self._mpr2d_volume_series_id = None
+            return None
+        sid = id(series)
+        if self._mpr2d_volume is not None and self._mpr2d_volume_series_id == sid:
+            return self._mpr2d_volume
+        # Build volume (ensure pixels loaded)
+        imgs = series.images
+        # verify same dimensions
+        first = imgs[0]
+        try:
+            self._ensure_pixels(first)
+        except Exception:
+            return None
+        rows, cols = first.rows, first.cols
+        vol_slices = []
+        ref_imgs = []
+        for im in imgs:
+            if im.rows != rows or im.cols != cols:
+                continue
+            try:
+                self._ensure_pixels(im)
+            except Exception:
+                continue
+            if im.modality_pixels is None:
+                continue
+            vol_slices.append(np.asarray(im.modality_pixels, dtype=np.float32))
+            ref_imgs.append(im)
+        if len(vol_slices) < 2:
+            self._mpr2d_volume = None
+            self._mpr2d_volume_series_id = None
+            return None
+        vol = np.stack(vol_slices, axis=0)
+        self._mpr2d_volume = vol
+        self._mpr2d_volume_series_id = sid
+        self._mpr2d_ref_imgs = ref_imgs
+        # spacing info
+        mid = ref_imgs[len(ref_imgs)//2]
+        sp = getattr(mid, 'pixel_spacing', None)
+        self._mpr2d_spacing_row = float(sp[0]) if sp else 1.0
+        self._mpr2d_spacing_col = float(sp[1]) if sp else 1.0
+        # estimate slice spacing
+        try:
+            from .widgets.mpr_dialog import _estimate_slice_spacing
+            sl = _estimate_slice_spacing(ref_imgs)
+        except Exception:
+            sl = None
+        self._mpr2d_slice_spacing = float(sl) if sl and sl > 0 else 1.0
+        return self._mpr2d_volume
+
+    def _mpr2d_make_qpixmap(self, arr2d, spacing_y=1.0, spacing_x=1.0, target_h=260):
+        # arr2d is float32/16
+        import numpy as np
+        from PySide6.QtGui import QImage, QPixmap
+        a = np.asarray(arr2d)
+        # normalize using current viewport window/level when available
+        wc = ww = None
+        try:
+            if self.viewport.image is not None:
+                wc = float(self.viewport._state.window_center)
+                ww = float(self.viewport._state.window_width)
+        except Exception:
+            wc = ww = None
+        if wc is None or ww is None or ww <= 0:
+            amin, amax = float(np.min(a)), float(np.max(a))
+            ww = max(1.0, amax - amin)
+            wc = amin + ww / 2.0
+        lo = wc - ww / 2.0
+        hi = wc + ww / 2.0
+        if hi <= lo:
+            hi = lo + 1.0
+        u8 = np.clip((a - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
+        h, w = u8.shape
+        qimg = QImage(u8.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+        pm = QPixmap.fromImage(qimg)
+        # scale for aspect ratio
+        sx = max(0.1, float(spacing_x))
+        sy = max(0.1, float(spacing_y))
+        # target width/height respecting physical spacing
+        disp_h = max(60, int(target_h))
+        disp_w = max(60, int(round(disp_h * (w * sx) / max(1e-6, (h * sy)))))
+        # limit to reasonable size
+        if disp_w > 700:
+            scale = 700 / disp_w
+            disp_w = 700
+            disp_h = max(60, int(disp_h * scale))
+        return pm.scaled(disp_w, disp_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+    def _refresh_mpr2d_views(self):
+        try:
+            if not hasattr(self, '_mpr2d_panel'):
+                return
+            show_cor = self.chk_mpr2d_coronal.isChecked()
+            show_sag = self.chk_mpr2d_sagittal.isChecked()
+            show_ax = self.chk_mpr2d_axial.isChecked()
+            if not (show_cor or show_sag or show_ax):
+                return
+            series = self._current_series
+            if series is None or len(series.images) < 2:
+                self._mpr2d_info.setText("Load a multi-slice series")
+                for lbl in (self._mpr2d_coronal_img, self._mpr2d_sagittal_img, self._mpr2d_axial_img):
+                    lbl.clear()
+                    lbl.setText("No multi-slice series")
+                return
+            vol = self._ensure_mpr2d_volume()
+            if vol is None:
+                self._mpr2d_info.setText("MPR unavailable for this series")
+                return
+            zcount, rows, cols = vol.shape
+            zi = max(0, min(zcount - 1, self._current_index))
+            # pick y/x from center (or from last known crosshair? keep simple: center)
+            yi = rows // 2
+            xi = cols // 2
+            # if we have stored mpr2d crosshair, use it
+            yi = max(0, min(rows - 1, int(getattr(self, '_mpr2d_y', yi))))
+            xi = max(0, min(cols - 1, int(getattr(self, '_mpr2d_x', xi))))
+
+            sr = getattr(self, '_mpr2d_spacing_row', 1.0)
+            sc = getattr(self, '_mpr2d_spacing_col', 1.0)
+            ss = getattr(self, '_mpr2d_slice_spacing', 1.0)
+
+            if show_cor:
+                cor = vol[:, yi, :]  # (z, x)
+                pm = self._mpr2d_make_qpixmap(cor, spacing_y=ss, spacing_x=sc, target_h=260)
+                self._mpr2d_coronal_img.setPixmap(pm)
+                self._mpr2d_coronal_title.setText(f"Coronal (Y={yi+1}/{rows})")
+            if show_sag:
+                sag = vol[:, :, xi]  # (z, y)
+                pm = self._mpr2d_make_qpixmap(sag, spacing_y=ss, spacing_x=sr, target_h=260)
+                self._mpr2d_sagittal_img.setPixmap(pm)
+                self._mpr2d_sagittal_title.setText(f"Sagittal (X={xi+1}/{cols})")
+            if show_ax:
+                ax = vol[zi, :, :]  # (y, x)
+                pm = self._mpr2d_make_qpixmap(ax, spacing_y=sr, spacing_x=sc, target_h=260)
+                self._mpr2d_axial_img.setPixmap(pm)
+                self._mpr2d_axial_title.setText(f"Axial (Z={zi+1}/{zcount})")
+            self._mpr2d_info.setText(f"Vol {zcount}x{rows}x{cols} | slice {zi+1}/{zcount}")
+        except Exception as e:
+            try:
+                self._mpr2d_info.setText(f"MPR error: {e}")
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ File actions
+    def open_file_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open DICOM File / ZIP / DICOMDIR",
+            str(Path.home()),
+            "DICOM Files (*.dcm *.dicom DICOMDIR *.zip);;ZIP Archives (*.zip);;All Files (*)",
+        )
+        if path:
+            p = Path(path)
+            name = p.name.lower()
+            if name.endswith(".zip") or name == "dicomdir":
+                paths = collect_dicom_files(p)
+                if not paths:
+                    QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                    return
+                self.load_paths(paths)
+            else:
+                self.load_paths([p])
+
+    def open_folder_dialog(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Open Folder Containing DICOM Files", str(Path.home()))
+        if folder:
+            paths = collect_dicom_files(Path(folder))
+            if not paths:
+                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{folder}")
+                return
+            self.load_paths(paths)
+
+    def open_sample(self) -> None:
+        sample = Path(__file__).resolve().parent.parent / "sample_data" / "CT-MONO2-16-brain.dcm"
+        if not sample.exists():
+            QMessageBox.warning(self, "Sample not found", f"Sample file not found:\n{sample}")
+            return
+        self.load_paths([sample])
+
+    def export_png(self) -> None:
+        if not self.viewport.image:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        default_name = (self.viewport.image.path.stem or "dicom_view") + "_view.png"
+        path, _ = QFileDialog.getSaveFileName(self, "Export View as PNG", str(Path.home() / default_name), "PNG Image (*.png)")
+        if not path:
+            return
+        try:
+            self.viewport.export_png(path, include_overlays=True)
+            self.status_left.setText(f"Exported view to: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    def export_image_only(self) -> None:
+        if not self.viewport.image:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        default_name = (self.viewport.image.path.stem or "dicom_image") + ".png"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Image as PNG", str(Path.home() / default_name), "PNG Image (*.png)")
+        if not path:
+            return
+        try:
+            self.viewport.export_png(path, include_overlays=False)
+            self.status_left.setText(f"Exported image to: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    def export_jpeg(self) -> None:
+        if not self.viewport.image:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        default_name = (self.viewport.image.path.stem or "dicom_view") + ".jpg"
+        path, _ = QFileDialog.getSaveFileName(self, "Export View as JPEG", str(Path.home() / default_name), "JPEG Image (*.jpg *.jpeg)")
+        if not path:
+            return
+        try:
+            pixmap = self.viewport.viewport().grab()
+            if not pixmap.save(path, "JPEG", 95):
+                raise RuntimeError("Failed to save JPEG.")
+            self.status_left.setText(f"Exported JPEG to: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    def export_dicom_copy(self) -> None:
+        img = self.viewport.image
+        if not img:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        default_name = (img.path.stem or "dicom_copy") + "_copy.dcm"
+        path, _ = QFileDialog.getSaveFileName(self, "Export DICOM Copy", str(Path.home() / default_name), "DICOM (*.dcm)")
+        if not path:
+            return
+        try:
+            img.dataset.save_as(path, write_like_original=False)
+            self.status_left.setText(f"Saved DICOM copy to: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    def anonymize_current(self) -> None:
+        img = self.viewport.image
+        if not img:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        default_name = (img.path.stem or "dicom") + "_anon.dcm"
+        path, _ = QFileDialog.getSaveFileName(self, "Anonymize & Export DICOM", str(Path.home() / default_name), "DICOM (*.dcm)")
+        if not path:
+            return
+        try:
+            from .anonymize import anonymize_file
+            anonymize_file(img.path, path)
+            self.status_left.setText(f"Anonymized DICOM saved to: {path}")
+            QMessageBox.information(self, "Anonymized", f"Anonymized DICOM saved to:\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Anonymization failed", str(e))
+
+    # ------------------------------------------------------------------ Loading
+    def load_paths(self, paths: list[Path]) -> None:
+        """Load paths asynchronously (background thread) to keep UI responsive."""
+        if not paths:
+            return
+
+        # For a single small load, sync is fine and simpler.
+        if len(paths) == 1:
+            self._load_paths_sync(paths)
+            return
+
+        self._start_async_load(paths)
+
+    def _load_paths_sync(self, paths: list[Path]) -> None:
+        before_dupes = self.manager.duplicates_skipped
+        loaded, errors = self.manager.load_paths(paths, defer_pixels=True)
+        dupes = self.manager.duplicates_skipped - before_dupes
+        self.study_browser.refresh()
+        if loaded:
+            last = loaded[-1]
+            series = self._find_series_for_image(last)
+            if series is not None:
+                self._show_series(series, index=series.images.index(last) if last in series.images else 0)
+            else:
+                self._on_image_selected(last)
+            msg = f"Loaded {len(loaded)} DICOM file(s)."
+            if dupes:
+                msg += f"  ({dupes} duplicate(s) skipped.)"
+            if errors:
+                msg += f"  ({len(errors)} file(s) could not be read.)"
+            self.status_left.setText(msg)
+            self._select_series_in_tree(self._current_series)
+        else:
+            msg = "No DICOM files could be loaded."
+            if dupes:
+                msg += f" ({dupes} duplicate(s) skipped.)"
+            self.status_left.setText(msg)
+            if errors:
+                detail = "\n".join(f"- {p.name}: {err}" for p, err in errors[:8])
+                if len(errors) > 8:
+                    detail += f"\n... and {len(errors) - 8} more"
+                QMessageBox.warning(self, "Could not load DICOM files", detail)
+
+    def _start_async_load(self, paths: list[Path]) -> None:
+        # Cancel any previous load and wait briefly for it to stop.
+        if self._loader_worker is not None:
+            self._loader_worker.cancel()
+        if self._loader_thread is not None and self._loader_thread.isRunning():
+            self._loader_thread.quit()
+            self._loader_thread.wait(2000)
+
+        self._load_generation += 1
+        gen = self._load_generation
+
+        self._pending_load_count = 0
+        self._pending_errors = []
+        self._last_loaded_image = None
+        self._pending_dupes_before = self.manager.duplicates_skipped
+        self.status_left.setText(f"Loading 0 / {len(paths)} files...")
+
+        thread = QThread(self)
+        worker = _LoadWorker(paths)
+        worker._generation = gen  # type: ignore[attr-defined]
+        worker.moveToThread(thread)
+        self._loader_thread = thread
+        self._loader_worker = worker
+
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_load_progress, Qt.ConnectionType.QueuedConnection)
+        worker.file_loaded.connect(self._on_file_loaded, Qt.ConnectionType.QueuedConnection)
+        worker.error.connect(self._on_load_error, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(self._on_load_finished, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+
+        thread.start()
+
+    def _on_load_progress(self, index: int, total: int, filename: str) -> None:
+        sender = self.sender()
+        if sender is not None and getattr(sender, '_generation', None) != self._load_generation:
+            return
+        self.status_left.setText(f"Loading {index} / {total}: {filename}")
+
+    def _on_file_loaded(self, image_obj: object) -> None:
+        sender = self.sender()
+        if sender is not None and getattr(sender, '_generation', None) != self._load_generation:
+            return
+        image = image_obj  # DicomImage
+        assert isinstance(image, DicomImage)
+        self.manager.add_image(image)
+        self._pending_load_count += 1
+        self._last_loaded_image = image
+        # Update tree periodically (every 10 images) to feel responsive
+        if self._pending_load_count % 10 == 0:
+            self.manager.sort_all()
+            self.study_browser.refresh()
+
+    def _on_load_error(self, path: str, error: str) -> None:
+        sender = self.sender()
+        if sender is not None and getattr(sender, '_generation', None) != self._load_generation:
+            return
+        self._pending_errors.append((path, error))
+
+    def _on_load_finished(self) -> None:
+        sender = self.sender()
+        if sender is not None and getattr(sender, '_generation', None) != self._load_generation:
+            return
+        self.manager.sort_all()
+        self.study_browser.refresh()
+
+        count = self._pending_load_count
+        errors = self._pending_errors
+        dupes = self.manager.duplicates_skipped - getattr(self, "_pending_dupes_before", self.manager.duplicates_skipped)
+        if count > 0 and self._last_loaded_image is not None:
+            last = self._last_loaded_image
+            series = self._find_series_for_image(last)
+            if series is not None:
+                self._show_series(series, index=series.images.index(last) if last in series.images else 0)
+                self._select_series_in_tree(series)
+            else:
+                self._on_image_selected(last)
+            msg = f"Loaded {count} DICOM file(s)."
+            if dupes:
+                msg += f"  ({dupes} duplicate(s) skipped.)"
+            if errors:
+                msg += f"  ({len(errors)} file(s) could not be read.)"
+            self.status_left.setText(msg)
+        else:
+            msg = "No DICOM files could be loaded."
+            if dupes:
+                msg += f" ({dupes} duplicate(s) skipped.)"
+            self.status_left.setText(msg)
+            if errors:
+                detail = "\n".join(f"- {Path(p).name}: {err}" for p, err in errors[:8])
+                if len(errors) > 8:
+                    detail += f"\n... and {len(errors) - 8} more"
+                QMessageBox.warning(self, "Could not load DICOM files", detail)
+
+        self._loader_worker = None
+        self._loader_thread = None
+
+    def _find_series_for_image(self, image: DicomImage) -> Optional[SeriesNode]:
+        for patient in self.manager.patients.values():
+            for study in patient.studies.values():
+                for series in study.series.values():
+                    if image in series.images:
+                        return series
+        return None
+
+    def _select_series_in_tree(self, series: Optional[SeriesNode]) -> None:
+        if series is None:
+            return
+        tree = self.study_browser.tree
+        root = tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            p = root.child(i)
+            for j in range(p.childCount()):
+                s = p.child(j)
+                for k in range(s.childCount()):
+                    item = s.child(k)
+                    sid = item.data(0, Qt.ItemDataRole.UserRole)
+                    if sid is not None and int(sid) == id(series):
+                        tree.setCurrentItem(item)
+                        return
+
+    # ------------------------------------------------------------------ Series / image display
+    def _on_series_selected(self, series: SeriesNode) -> None:
+        self._show_series(series, index=0, reset_view=True)
+
+    def _on_image_selected(self, image: DicomImage) -> None:
+        series = self._find_series_for_image(image)
+        if series is not None:
+            idx = series.images.index(image) if image in series.images else 0
+            self._show_series(series, index=idx, reset_view=True)
+        else:
+            self._current_series = None
+            self._current_index = 0
+            self._display_image(image, reset_view=True)
+            self._update_slice_controls(1, 0)
+
+    def _show_series(self, series: SeriesNode, index: int = 0, reset_view: bool = True) -> None:
+        if not series.images:
+            return
+        series_changed = series is not self._current_series
+        self._current_series = series
+        index = max(0, min(index, len(series.images) - 1))
+        self._current_index = index
+        self._update_slice_controls(len(series.images), index)
+        self._display_image(series.images[index], reset_view=(reset_view or series_changed))
+
+        # Wheel behavior: scroll slices when multi-slice, zoom when single.
+        self.viewport.set_wheel_scrolls_slices(len(series.images) > 1)
+
+        # Stop cine if series changed to a single-image series
+        if len(series.images) <= 1 and self._cine_playing:
+            self._stop_cine()
+
+        # Invalidate embedded MPR for new series
+        if series_changed:
+            self._invalidate_mpr_tab()
+
+    def _ensure_pixels(self, image: DicomImage) -> DicomImage:
+        """Ensure pixel data is loaded, using an LRU cache to bound memory."""
+        key = str(image.path)
+        if image.pixels_loaded and image.modality_pixels is not None:
+            self._pixel_cache.pop(key, None)
+            self._pixel_cache[key] = image
+            self._evict_pixel_cache()
+            return image
+        if key in self._pixel_cache:
+            cached = self._pixel_cache.pop(key)
+            # Reuse cached decoded pixels if still present
+            if cached.pixels_loaded and cached.modality_pixels is not None:
+                image.modality_pixels = cached.modality_pixels
+                image.min_value = cached.min_value
+                image.max_value = cached.max_value
+                image.window_center = cached.window_center
+                image.window_width = cached.window_width
+                image.rows = cached.rows
+                image.cols = cached.cols
+                image.photometric = cached.photometric
+                image.slope = cached.slope
+                image.intercept = cached.intercept
+                image.pixels_loaded = True
+                self._pixel_cache[key] = image
+                self._evict_pixel_cache()
+                return image
+
+        ensure_pixels_loaded(image)
+        self._pixel_cache[key] = image
+        self._evict_pixel_cache()
+        return image
+
+    def _evict_pixel_cache(self) -> None:
+        while len(self._pixel_cache) > self._pixel_cache_max:
+            _, old_img = self._pixel_cache.popitem(last=False)
+            # Release heavy pixel buffer, keep metadata
+            old_img.modality_pixels = None
+            old_img.pixels_loaded = False
+
+    def _display_image(self, image: DicomImage, reset_view: bool = True) -> None:
+        try:
+            self._ensure_pixels(image)
+        except Exception as e:
+            QMessageBox.warning(self, "Pixel load error", f"Could not decode pixel data for:\n{image.path.name}\n\n{e}")
+            return
+
+        self.viewport.set_image(image, reset_view=reset_view)
+        self.metadata_panel.set_image(image)
+        self.wl_panel.set_range_from_image(image.min_value, image.max_value)
+        if reset_view:
+            self.wl_panel.set_window_level(image.window_center, image.window_width, emit=False)
+        else:
+            self.wl_panel.set_window_level(self.viewport._state.window_center, self.viewport._state.window_width, emit=False)
+
+        name = image.patient_name or "Unknown"
+        mod = image.modality or ""
+        desc = image.series_description or image.study_description or ""
+        self.status_left.setText(f"{name}  |  {mod}  |  {desc}  |  {image.path.name}")
+        self.setWindowTitle(f"MedView — {image.path.name}")
+
+        # Update body localizer
+        try:
+            total = len(self._current_series.images) if self._current_series else 1
+            idx = self._current_index if self._current_series else 0
+            desc_text = " ".join([
+                image.series_description or "",
+                image.study_description or "",
+                str(getattr(image.dataset, "ProtocolName", "") or ""),
+            ]).strip()
+            body_part = getattr(image, "body_part_examined", "") or str(getattr(image.dataset, "BodyPartExamined", "") or "")
+            z_positions = None
+            if self._current_series and len(self._current_series.images) > 1:
+                z_positions = []
+                for im in self._current_series.images:
+                    z = None
+                    try:
+                        ipp = getattr(im.dataset, 'ImagePositionPatient', None)
+                        if ipp is not None and len(ipp) >= 3:
+                            z = float(ipp[2])
+                    except Exception:
+                        z = None
+                    if z is None:
+                        z = float(im.slice_location) if im.slice_location is not None else 0.0
+                    z_positions.append(z)
+            self.body_localizer.set_scan(
+                body_part=body_part,
+                description=desc_text,
+                modality=image.modality or "",
+                slice_index=idx,
+                slice_count=total,
+                z_positions=z_positions,
+            )
+        except Exception:
+            pass
+
+
+    def _update_slice_controls(self, count: int, index: int) -> None:
+        self.slice_slider.blockSignals(True)
+        self.slice_spin.blockSignals(True)
+        try:
+            self.slice_slider.setRange(0, max(0, count - 1))
+            self.slice_slider.setValue(index)
+            self.slice_slider.setEnabled(count > 1)
+            self.slice_spin.setRange(1, max(1, count))
+            self.slice_spin.setValue(index + 1)
+            self.slice_spin.setEnabled(count > 1)
+            self.slice_count_label.setText(f"/ {count}")
+            self.status_slice.setText(f"Slice: {index + 1} / {count}")
+        finally:
+            self.slice_slider.blockSignals(False)
+            self.slice_spin.blockSignals(False)
+
+    def _on_slice_changed(self, value: int) -> None:
+        if not self._current_series:
+            return
+        index = max(0, min(value, len(self._current_series.images) - 1))
+        self._current_index = index
+        self.slice_spin.blockSignals(True)
+        self.slice_spin.setValue(index + 1)
+        self.slice_spin.blockSignals(False)
+        self.status_slice.setText(f"Slice: {index + 1} / {len(self._current_series.images)}")
+        self._display_image(self._current_series.images[index], reset_view=False)
+
+    def _on_slice_spin_changed(self, value: int) -> None:
+        self.slice_slider.setValue(value - 1)
+
+    def next_slice(self) -> None:
+        if not self._current_series:
+            return
+        if self._current_index < len(self._current_series.images) - 1:
+            self.slice_slider.setValue(self._current_index + 1)
+
+    def prev_slice(self) -> None:
+        if not self._current_series:
+            return
+        if self._current_index > 0:
+            self.slice_slider.setValue(self._current_index - 1)
+
+    def _on_slice_scroll_requested(self, delta: int) -> None:
+        if not self._current_series or len(self._current_series.images) <= 1:
+            # Single image: interpret as zoom
+            if delta < 0:
+                self.viewport.zoom_in()
+            else:
+                self.viewport.zoom_out()
+            return
+        new_index = self._current_index + delta
+        new_index = max(0, min(len(self._current_series.images) - 1, new_index))
+        if new_index != self._current_index:
+            self.slice_slider.setValue(new_index)
+
+    # ------------------------------------------------------------------ Cine
+    def toggle_cine(self) -> None:
+        if self._cine_playing:
+            self._stop_cine()
+        else:
+            self._start_cine()
+
+    def _start_cine(self) -> None:
+        if not self._current_series or len(self._current_series.images) <= 1:
+            self.status_left.setText("Cine requires a multi-slice series.")
+            return
+        self._cine_playing = True
+        self._cine_timer.start(max(16, int(1000 / max(1, self._cine_fps))))
+        self.act_cine_toggle.setText("Pause")
+        self.act_cine_toggle.setToolTip("Pause cine loop (Space)")
+        self.status_left.setText(f"Cine playing ({self._cine_fps} fps). Press Space to pause.")
+
+    def _stop_cine(self) -> None:
+        self._cine_playing = False
+        self._cine_timer.stop()
+        self.act_cine_toggle.setText("Cine")
+        self.act_cine_toggle.setToolTip("Play/Pause cine loop (Space)")
+        self.status_left.setText("Cine paused.")
+
+    def _cine_step(self) -> None:
+        if not self._current_series or len(self._current_series.images) <= 1:
+            self._stop_cine()
+            return
+        n = len(self._current_series.images)
+        next_idx = (self._current_index + 1) % n
+        self.slice_slider.setValue(next_idx)
+
+    def _on_cine_fps_changed(self, value: int) -> None:
+        self._cine_fps = max(1, int(value))
+        if self._cine_playing:
+            self._cine_timer.start(max(16, int(1000 / self._cine_fps)))
+
+    # ------------------------------------------------------------------ Viewport/panel sync
+    def _on_tool_action(self, action: QAction) -> None:
+        mapping = {
+            self.act_tool_select: "select",
+            self.act_tool_wl: "wl",
+            self.act_tool_pan: "pan",
+            self.act_tool_zoom: "zoom",
+            self.act_tool_length: "length",
+            self.act_tool_angle: "angle",
+            self.act_tool_rect: "rect",
+            self.act_tool_ellipse: "ellipse",
+        }
+        tool = mapping.get(action, "wl")
+        self.viewport.set_tool(tool)
+        self.tools_panel.set_active_tool(tool)
+        labels = {
+            "select": "Select/Move tool: drag measurements to move, drag handles to resize.",
+            "wl": "Window/Level tool active.",
+            "pan": "Pan tool active.",
+            "zoom": "Zoom tool active.",
+            "length": "Length tool: click two points to measure.",
+            "angle": "Angle tool: click three points (arm, vertex, arm).",
+            "rect": "Rectangle ROI: click two corners.",
+            "ellipse": "Ellipse ROI: click two corners.",
+        }
+        self.status_left.setText(labels.get(tool, ""))
+
+    def _set_tool_by_name(self, tool: str) -> None:
+        action_map = {
+            "select": self.act_tool_select,
+            "wl": self.act_tool_wl,
+            "pan": self.act_tool_pan,
+            "zoom": self.act_tool_zoom,
+            "length": self.act_tool_length,
+            "angle": self.act_tool_angle,
+            "rect": self.act_tool_rect,
+            "ellipse": self.act_tool_ellipse,
+        }
+        action = action_map.get(tool)
+        if action:
+            action.setChecked(True)
+        self.viewport.set_tool(tool)
+        self.tools_panel.set_active_tool(tool)
+
+    def _on_invert(self) -> None:
+        inverted = self.viewport.toggle_invert()
+        self.status_left.setText("Invert: ON" if inverted else "Invert: OFF")
+
+    def _on_reset(self) -> None:
+        self.viewport.reset_view()
+
+    def _on_fit(self) -> None:
+        self.viewport.fit_to_image()
+
+    def _on_viewport_window_level(self, wc: float, ww: float) -> None:
+        self.wl_panel.set_window_level(wc, ww, emit=False)
+
+    def _on_panel_window_level(self, wc: float, ww: float) -> None:
+        self.viewport.set_window_level(wc, ww)
+
+    def _on_wl_preset_selected(self, index: int) -> None:
+        if index < 0 or not hasattr(self, 'wl_preset_combo'):
+            return
+        data = self.wl_preset_combo.itemData(index)
+        if not data:
+            return
+        wc, ww = data
+        try:
+            self.viewport.set_window_level(float(wc), float(ww))
+            self.wl_panel.set_window_level(float(wc), float(ww), emit=False)
+        except Exception:
+            pass
+
+    def _on_cursor_moved(self, x: int, y: int, modality_value: float, raw_value: float) -> None:
+        img = self.viewport.image
+        label = "HU" if (img and img.modality.upper() == "CT") else "Val"
+        raw_str = f"{raw_value:.0f}" if raw_value == raw_value else "-"
+        self.status_pixel.setText(f"X: {x}  Y: {y}  {label}: {modality_value:.0f}  Raw: {raw_str}")
+
+
+    def _on_zoom_changed(self, zoom: float) -> None:
+        self.status_zoom.setText(f"Zoom: {zoom * 100:.0f}%")
+        self.wl_panel.set_zoom_label(zoom)
+
+    def _on_measurement_changed(self) -> None:
+        if hasattr(self, "tools_panel"):
+            self.tools_panel.set_measurement_info(self.viewport.measurement_summary())
+
+    def _toggle_overlays(self, checked: bool) -> None:
+        self.viewport.set_overlays_visible(checked)
+        self.status_left.setText("Overlays: ON" if checked else "Overlays: OFF")
+
+    def open_3d_slicer(self) -> None:
+        QMessageBox.information(self, "3D viewer removed", "The VTK 3D viewer section is currently disabled in this build.")
+
+    def open_segmentation(self) -> None:
+        if not self._current_series or len(self._current_series.images) < 2:
+            QMessageBox.information(
+                self,
+                "Segmentation unavailable",
+                "Segmentation requires a series with at least 2 slices.\n\n"
+                "Load a multi-slice CT/MR series folder to use this feature."
+            )
+            return
+        from PySide6.QtWidgets import QApplication
+        total = len(self._current_series.images)
+        old_max = self._pixel_cache_max
+        self._pixel_cache_max = max(self._pixel_cache_max, total)
+        try:
+            for i, im in enumerate(self._current_series.images, start=1):
+                if not im.pixels_loaded or im.modality_pixels is None:
+                    self.status_left.setText(f"Loading slice {i}/{total} for segmentation...")
+                    QApplication.processEvents()
+                    try:
+                        self._ensure_pixels(im)
+                    except Exception:
+                        pass
+        finally:
+            self._pixel_cache_max = old_max
+
+        self._segmentation_window = SegmentationDialog(self._current_series.images, parent=self)
+        # carry over existing mask if same shape
+        if getattr(self, '_segmentation_mask', None) is not None:
+            try:
+                m = self._segmentation_mask
+                if self._segmentation_window.volume is not None and m.shape == self._segmentation_window.volume.shape:
+                    self._segmentation_window.mask = m.copy()
+                    self._segmentation_window._update_stats()
+                    self._segmentation_window._refresh_all()
+            except Exception:
+                pass
+        self._segmentation_window.maskChanged.connect(self._on_segmentation_mask_changed)
+        self._segmentation_window.show()
+        self._segmentation_window.raise_()
+        self._segmentation_window.activateWindow()
+        self.status_left.setText(f"Segmentation window opened ({len(self._current_series.images)} slices).")
+
+    def _on_segmentation_mask_changed(self, mask) -> None:
+        self._segmentation_mask = mask
+        # Update 3D slicer if open
+        try:
+            if self._slicer3d_window is not None and self._slicer3d_window.isVisible() and mask is not None:
+                self._slicer3d_window.set_mask(mask)
+        except Exception:
+            pass
+        # Update embedded 3D slicer tab
+        try:
+            if getattr(self, '_slicer_tab_widget', None) is not None and mask is not None:
+                self._slicer_tab_widget.set_mask(mask)
+        except Exception:
+            pass
+
+    def open_skull_reconstruction(self) -> None:
+        self.open_3d_slicer()
+
+    def open_trunk_3d_view(self) -> None:
+        self.open_3d_slicer()
+
+    # ------------------------------------------------------------------ PACS
+    def open_pacs(self) -> None:
+        if self._pacs_dialog is None:
+            self._pacs_dialog = PacsDialog(parent=self)
+            self._pacs_dialog.seriesDownloaded.connect(self._on_pacs_series_downloaded)
+        self._pacs_dialog.show()
+        self._pacs_dialog.raise_()
+        self._pacs_dialog.activateWindow()
+
+    def _on_pacs_series_downloaded(self, folder_path: str) -> None:
+        path = Path(folder_path)
+        if not path.exists():
+            QMessageBox.warning(self, "Download folder not found", str(path))
+            return
+        paths = collect_dicom_files(path)
+        if not paths:
+            QMessageBox.information(self, "No DICOM files", f"No DICOM files found in:\n{path}")
+            return
+        self.status_left.setText(f"Loading retrieved series from {path} ...")
+        self.load_paths(paths)
+
+    def store_current_to_pacs(self) -> None:
+        img = self.viewport.image
+        if not img:
+            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            return
+        if self._pacs_dialog is None:
+            self._pacs_dialog = PacsDialog(parent=self)
+            self._pacs_dialog.seriesDownloaded.connect(self._on_pacs_series_downloaded)
+        # Use config from dialog (user can open dialog to edit)
+        cfg = self._pacs_dialog._read_config()
+        from PySide6.QtWidgets import QApplication
+        from .pacs import store_files
+        self.status_left.setText(f"Sending {img.path.name} via C-STORE to {cfg.host}:{cfg.port}...")
+        QApplication.processEvents()
+        try:
+            result = store_files(cfg, [img.path])
+        except Exception as e:
+            QMessageBox.warning(self, "C-STORE failed", str(e))
+            self.status_left.setText(f"C-STORE failed: {e}")
+            return
+        self.status_left.setText(result.message)
+        if result.success:
+            QMessageBox.information(self, "C-STORE", result.message)
+        else:
+            QMessageBox.warning(self, "C-STORE failed", result.message)
+
+    # ------------------------------------------------------------------ MPR
+    def open_mpr(self) -> None:
+        if not self._current_series or len(self._current_series.images) < 2:
+            QMessageBox.information(
+                self,
+                "MPR unavailable",
+                "MPR requires a series with at least 2 slices.\n\n"
+                "Load a multi-slice CT/MR series folder to use this feature."
+            )
+            return
+        # Switch to MPR tab and build
+        self.center_tabs.setCurrentWidget(self._mpr_tab_container)
+        self._ensure_mpr_tab()
+
+
+    def _reset_layout(self) -> None:
+        try:
+            self.browser_dock.show()
+            self.browser_dock.raise_()
+            self.resizeDocks([self.browser_dock], [300], Qt.Orientation.Horizontal)
+            if hasattr(self, 'rail_btn_browse') and self.rail_btn_browse is not None:
+                self.rail_btn_browse.setChecked(True)
+            self.status_left.setText("Panel layout reset.")
+        except Exception:
+            pass
+
+    def _show_tools_tab(self) -> None:
+        try:
+            self.browser_dock.show()
+            self.browser_dock.raise_()
+            if hasattr(self, '_left_tabs'):
+                for i in range(self._left_tabs.count()):
+                    if self._left_tabs.tabText(i).lower().startswith('tool'):
+                        self._left_tabs.setCurrentIndex(i)
+                        break
+        except Exception:
+            pass
+    def _on_center_tab_changed(self, index: int) -> None:
+        w = self.center_tabs.widget(index)
+        # sync rail
+        try:
+            if index == 0:
+                self.rail_btn_2d.setChecked(True)
+            elif index == 1:
+                self.rail_btn_mpr.setChecked(True)
+            elif index == 2:
+                self.rail_btn_seg.setChecked(True)
+        except Exception:
+            pass
+        if hasattr(self, '_mpr_tab_container') and w is self._mpr_tab_container:
+            self._ensure_mpr_tab()
+        elif hasattr(self, '_seg_tab_container') and w is self._seg_tab_container:
+            self._ensure_seg_tab()
+
+    def _invalidate_mpr_tab(self) -> None:
+        if getattr(self, '_mpr_dialog', None) is not None:
+            try:
+                self._mpr_tab_layout.removeWidget(self._mpr_dialog)
+                self._mpr_dialog.deleteLater()
+            except Exception:
+                pass
+            self._mpr_dialog = None
+        if getattr(self, '_mpr_placeholder', None) is not None:
+            self._mpr_placeholder.show()
+        # If user is currently on MPR tab, rebuild
+        if hasattr(self, 'center_tabs') and hasattr(self, '_mpr_tab_container'):
+            if self.center_tabs.currentWidget() is self._mpr_tab_container:
+                self._ensure_mpr_tab()
+        # Also invalidate 3D slicer tab
+        self._invalidate_slicer_tab()
+        # Also invalidate segmentation tab
+        self._invalidate_seg_tab()
+
+    def _invalidate_slicer_tab(self) -> None:
+        return
+
+    def _invalidate_seg_tab(self) -> None:
+        if getattr(self, '_seg_tab_widget', None) is not None:
+            try:
+                self._seg_tab_layout.removeWidget(self._seg_tab_widget)
+                self._seg_tab_widget.deleteLater()
+            except Exception:
+                pass
+            self._seg_tab_widget = None
+        if getattr(self, '_seg_placeholder', None) is not None:
+            self._seg_placeholder.show()
+        if hasattr(self, 'center_tabs') and hasattr(self, '_seg_tab_container'):
+            if self.center_tabs.currentWidget() is self._seg_tab_container:
+                self._ensure_seg_tab()
+
+    def _ensure_mpr_tab(self) -> None:
+        if not self._current_series or len(self._current_series.images) < 2:
+            self.status_left.setText("MPR requires a multi-slice series.")
+            return
+
+        from PySide6.QtWidgets import QApplication
+        total = len(self._current_series.images)
+        old_max = self._pixel_cache_max
+        self._pixel_cache_max = max(self._pixel_cache_max, total)
+        try:
+            for i, im in enumerate(self._current_series.images, start=1):
+                if not im.pixels_loaded or im.modality_pixels is None:
+                    self.status_left.setText(f"Loading slice {i}/{total} for MPR...")
+                    QApplication.processEvents()
+                    try:
+                        self._ensure_pixels(im)
+                    except Exception:
+                        pass
+        finally:
+            self._pixel_cache_max = old_max
+
+        # Replace existing MPR widget
+        if getattr(self, '_mpr_dialog', None) is not None:
+            try:
+                self._mpr_tab_layout.removeWidget(self._mpr_dialog)
+                self._mpr_dialog.deleteLater()
+            except Exception:
+                pass
+            self._mpr_dialog = None
+        if getattr(self, '_mpr_placeholder', None) is not None:
+            self._mpr_placeholder.hide()
+
+        self._mpr_dialog = MPRWorkstation(self._current_series.images, parent=self._mpr_tab_container, standalone=False)
+        self._mpr_tab_layout.addWidget(self._mpr_dialog)
+        self.status_left.setText(f"MPR ready ({len(self._current_series.images)} slices). Advanced MPR workstation: linked crosshairs, oblique, slab/MIP/MinIP/AIP, CPR, measurements.")
+
+    def _ensure_slicer_tab(self) -> None:
+        return
+
+    def _ensure_seg_tab(self) -> None:
+        if not self._current_series or len(self._current_series.images) < 2:
+            self.status_left.setText("Segmentation requires a multi-slice series.")
+            return
+
+        from PySide6.QtWidgets import QApplication
+        total = len(self._current_series.images)
+        old_max = self._pixel_cache_max
+        self._pixel_cache_max = max(self._pixel_cache_max, total)
+        try:
+            for i, im in enumerate(self._current_series.images, start=1):
+                if not im.pixels_loaded or im.modality_pixels is None:
+                    self.status_left.setText(f"Loading slice {i}/{total} for segmentation...")
+                    QApplication.processEvents()
+                    try:
+                        self._ensure_pixels(im)
+                    except Exception:
+                        pass
+        finally:
+            self._pixel_cache_max = old_max
+
+        if getattr(self, '_seg_tab_widget', None) is not None:
+            try:
+                self._seg_tab_layout.removeWidget(self._seg_tab_widget)
+                self._seg_tab_widget.deleteLater()
+            except Exception:
+                pass
+            self._seg_tab_widget = None
+        if getattr(self, '_seg_placeholder', None) is not None:
+            self._seg_placeholder.hide()
+
+        try:
+            self._seg_tab_widget = SegmentationDialog(self._current_series.images, parent=self._seg_tab_container, standalone=False)
+            # carry over existing mask if same shape
+            if getattr(self, '_segmentation_mask', None) is not None and self._seg_tab_widget.volume is not None:
+                m = self._segmentation_mask
+                if m.shape == self._seg_tab_widget.volume.shape:
+                    self._seg_tab_widget.mask = m.copy()
+                    self._seg_tab_widget._update_stats()
+                    self._seg_tab_widget._refresh_all()
+            self._seg_tab_widget.maskChanged.connect(self._on_segmentation_mask_changed)
+            self._seg_tab_layout.addWidget(self._seg_tab_widget)
+            self.status_left.setText(f"Segmentation ready ({len(self._current_series.images)} slices). Use threshold/region grow and 3D preview.")
+        except Exception as e:
+            self._seg_tab_widget = None
+            if getattr(self, '_seg_placeholder', None) is not None:
+                self._seg_placeholder.setText(f"Segmentation could not be initialized:\n{e}")
+                self._seg_placeholder.show()
+            self.status_left.setText(f"Segmentation error: {e}")
+
+    # ------------------------------------------------------------------ Drag and drop
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        urls = event.mimeData().urls()
+        if not urls:
+            return
+        paths: list[Path] = []
+        for url in urls:
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                name = p.name.lower()
+                if p.is_dir():
+                    paths.extend(collect_dicom_files(p))
+                elif name.endswith(".zip") or name == "dicomdir":
+                    paths.extend(collect_dicom_files(p))
+                else:
+                    paths.append(p)
+        if paths:
+            self.load_paths(paths)
+        event.acceptProposedAction()
+
+    # ------------------------------------------------------------------ Misc
+    def _show_about(self) -> None:
+        QMessageBox.about(
+            self,
+            "About MedView",
+            "<h3>MedView</h3>"
+            "<p>A PySide6 DICOM viewer (research/demo).</p>"
+            "<p><b>Features:</b> local DICOM loading (threaded), series browsing, window/level, "
+            "pan/zoom, slice scrolling + cine playback, editable measurements (length/angle/rect/ellipse), "
+            "ROI stats, flip/rotate, MPR (2D/embedded), advanced 3D slicer (MPR + VTK volume), "
+            "segmentation workspace (threshold/region grow/mask/3D preview), "
+            "PACS query/retrieve, PNG/JPEG/DICOM export, anonymize, metadata inspection.</p>"
+            "<p><b>Stack:</b> Python, PySide6, pydicom, numpy, VTK (optional 3D), scipy/skimage (segmentation).</p>"
+            "<p><i>Not for clinical/diagnostic use.</i></p>",
+        )
+
+    def closeEvent(self, event) -> None:
+        # Stop background loader politely
+        if self._loader_worker is not None:
+            self._loader_worker.cancel()
+        if self._loader_thread is not None and self._loader_thread.isRunning():
+            self._loader_thread.quit()
+            self._loader_thread.wait(1000)
+        if self._cine_timer.isActive():
+            self._cine_timer.stop()
+        super().closeEvent(event)

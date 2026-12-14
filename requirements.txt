@@ -1,0 +1,20 @@
+PySide6>=6.5
+pydicom>=2.4
+numpy>=1.24
+
+# Optional (for compressed DICOM transfer syntaxes):
+# pylibjpeg
+# pylibjpeg-libjpeg
+# pylibjpeg-openjpeg
+# pylibjpeg-rle
+# python-gdcm
+
+# Optional (for PACS Query/Retrieve: C-ECHO/C-FIND/C-GET):
+# pynetdicom>=2.0
+
+# Optional (for 3D volume rendering / advanced 3D slicer):
+# vtk>=9.2
+
+# Optional (for segmentation morphology/region operations):
+# scipy>=1.10
+# scikit-image>=0.21

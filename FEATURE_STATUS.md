@@ -1,0 +1,195 @@
+# Feature Status (vs. "Professional Desktop DICOM Viewer – Feature Specification")
+
+This document maps the requested specification to the current MedView codebase status.
+
+Legend:
+- ✅ Implemented (working in current MVP+ codebase)
+- 🟡 Partially implemented / basic
+- ⬜ Not implemented yet (planned)
+
+> Important: This is a prototype/learning viewer. **Clinical diagnostic suitability must be established through documented validation and applicable regulatory requirements before making diagnostic-use claims.**
+
+## 1. DICOM Import and Study Management
+- ✅ Import individual DICOM files and folders (recursive scan, drag-and-drop)
+- ✅ ZIP archive import (extract + scan)
+- ✅ DICOMDIR import/parsing (referenced file resolution)
+- 🟡 Recursive folder scanning (yes) and drag-and-drop (yes)
+- ✅ Automatic patient/study/series/image organisation (in-memory index)
+- ✅ DICOM metadata extraction and inspection (metadata panel + header parsing)
+- 🟡 Series thumbnail generation (browser has series context; full thumbnail pipeline can be expanded)
+- ✅ Duplicate detection (SOPInstanceUID/path)
+- 🟡 Corrupted/incomplete study identification (file-level read errors reported; deeper study completeness checks pending)
+- 🟡 Study search/filtering (study browser filter); favourites/recent studies ⬜
+- ✅ Patient anonymisation (basic anonymize & export DICOM)
+- ✅ Reliable image ordering using DICOM spatial metadata (ImagePositionPatient/SliceLocation/InstanceNumber)
+
+## 2. Diagnostic Image Viewing
+- ✅ Support CT/MRI/X-ray/ultrasound and other DICOM modalities (via pydicom pixel decode; compressed syntaxes need optional codecs)
+- ✅ Window/Level adjustment
+- ✅ Configurable modality-specific presets (Brain, Lung, Bone, Soft Tissue/Liver/Subdural/Abdomen-style set; extensible)
+- ✅ Zoom, pan, fit-to-window and actual-size viewing
+- ✅ Image inversion, rotation and horizontal/vertical flipping
+- ✅ Slice navigation and cine playback
+- 🟡 Multiple viewport layouts (single/dual/quad/custom) — architecture prepared; current UI uses a primary viewport (next UI pass)
+- 🟡 Synchronized image navigation — basic groundwork; full multi-viewport sync pending
+- 🟡 Crosshair and anatomical orientation indicators (MPR crosshairs ✅, 2D orientation labels ✅ when IOP present)
+- 🟡 Multi-study and prior examination comparison — supported by loading multiple studies; dedicated compare layout pending
+
+## 3. Measurement and Annotation Tools
+- ✅ Linear distance measurements
+- 🟡 Multi-segment distance measurements ⬜ (linear implemented)
+- ✅ Angle measurements
+- 🟡 Cobb angle measurements ⬜
+- ✅ Rectangular and elliptical ROI
+- 🟡 Circular and freehand ROI ⬜
+- 🟡 Area and volume calculations (area in ROI ✅; volume ⬜)
+- ✅ Pixel intensity and CT Hounsfield Unit analysis (cursor + ROI stats)
+- ✅ Mean, minimum, maximum and standard deviation measurements
+- 🟡 Text, arrow and freehand annotations ⬜
+- 🟡 Lesion measurement and follow-up tracking ⬜
+- 🟡 Persistent annotations and DICOM-compatible exports (in-session + PNG export ✅; persistent annotation files/DICOM SR/PR ⬜)
+
+## 4. Advanced Image Reconstruction
+- ✅ Multiplanar Reconstruction (MPR) (orthogonal, numpy-based)
+- ✅ Axial, coronal and sagittal reconstruction
+- 🟡 Oblique MPR ⬜ (orthogonal implemented)
+- 🟡 3D volume rendering ⬜ (VTK/PyVista integration path planned; not enabled by default in this environment)
+- ✅ Maximum Intensity Projection (MIP)
+- ✅ Minimum Intensity Projection (MinIP)
+- ✅ Average Intensity Projection (AIP)
+- ✅ Slab reconstruction (slab thickness control)
+- ⬜ Curved Planar Reconstruction (CPR)
+- 🟡 Volume cropping and clipping ⬜
+- ⬜ 3D surface rendering
+
+## 5. Segmentation and Image Processing
+- ⬜ Manual segmentation with brush and eraser
+- ⬜ Threshold-based segmentation
+- ⬜ Region growing and connected component analysis
+- ⬜ Watershed segmentation
+- ⬜ Multiple segmentation labels and masks
+- ⬜ 3D surface generation
+- ⬜ Segmentation volume calculations
+- ⬜ DICOM SEG import and export
+- ⬜ Future AI-assisted organ, bone, lesion and tumour segmentation
+
+## 6. DICOM Networking and PACS Integration
+- 🟡 DICOM C-STORE ✅ (send current DICOM), C-FIND ✅, C-MOVE ✅ (function/UI basic), C-GET ✅
+- ⬜ DICOMweb QIDO-RS, WADO-RS and STOW-RS
+- ✅ Remote PACS server configuration (AE/host/port)
+- ✅ AE Title, IP address and port configuration
+- ✅ Connection testing (C-ECHO)
+- ✅ Study querying and retrieval
+- 🟡 Study transmission and storage (C-STORE implemented; workflow polish pending)
+- 🟡 Transfer progress monitoring (basic status messages)
+- ⬜ Failed-transfer retry mechanisms
+- 🟡 Secure network communication (depends on deployment/PACS config; TLS/DICOMweb security hardening pending)
+
+## 7. Reporting and Documentation
+- ⬜ Study notes and clinical findings editor
+- ⬜ Structured reporting templates
+- ⬜ Findings and impression sections
+- 🟡 Automatic insertion of measurements (measurement panel shows values; report insertion pending)
+- 🟡 Report preview and PDF export ⬜
+- ✅ Image snapshots embedded/exported as images (PNG/JPEG export)
+- ⬜ Previous examination comparison report
+- ⬜ Report history
+- ⬜ DICOM Structured Reporting (SR) support
+
+## 8. Patient and Data Management
+- 🟡 Local patient and study database (in-memory index implemented; SQLite persistence planned)
+- ✅ Hierarchical patient/study/series management
+- 🟡 Configurable DICOM storage directories (download folder configurable in PACS dialog; global settings pending)
+- ✅ Patient and study search/filter
+- ⬜ Patient merging with safeguards
+- ✅ Data anonymisation (basic DICOM anonymize & export)
+- ⬜ User accounts and role-based access control
+- ⬜ Audit trails and activity logging
+- ⬜ Database backup and restoration
+- 🟡 Storage integrity verification (file read/parse errors surfaced; checksum/integrity DB pending)
+- ✅ Original DICOM files preserved as immutable source data (exports create copies)
+
+## 9. Professional Workflow and Usability
+- ✅ Configurable keyboard shortcuts (core shortcuts implemented; UI editor pending)
+- 🟡 Customisable toolbars and layouts (toolbar/panels present; full customization pending)
+- 🟡 Multi-monitor support (Qt supports; dedicated workspace handling pending)
+- ⬜ Hanging protocols
+- ⬜ User-specific workspaces
+- 🟡 Multiple study comparison (load multiple studies; side-by-side compare layout pending)
+- ✅ DICOM metadata inspector
+- ✅ Image export (PNG, JPEG) and DICOM copy export
+- ✅ Offline operation
+- ⬜ Plugin architecture
+- 🟡 Configurable application preferences (basic; persistent settings file pending)
+- ⬜ Internationalisation support
+
+## 10. Reliability and Image Accuracy
+- 🟡 Correct handling of DICOM transfer syntaxes and compression (pydicom + optional codecs; coverage depends on installed codecs)
+- ✅ Correct interpretation of signed and unsigned pixel data (PixelRepresentation handling)
+- ✅ Bits Allocated, Bits Stored and High Bit handling (read/used in pipeline metadata)
+- ✅ Rescale Slope and Rescale Intercept
+- ✅ Modality LUT and VOI LUT (linear VOI)
+- ✅ MONOCHROME1 and MONOCHROME2
+- 🟡 RGB and YBR colour images (RGB/basic color handling ✅; full YBR conversion coverage pending)
+- 🟡 Multi-frame DICOM support (first frame supported; frame navigation pending)
+- 🟡 Enhanced CT and MRI support (basic loading where pydicom/numpy decode works; full enhanced workflow pending)
+- 🟡 Pixel padding handling ⬜ (planned)
+- 🟡 Correct image orientation and position (ordering + orientation labels basic; full geometry/orientation matrix pipeline pending)
+- 🟡 Accurate pixel spacing and slice geometry (used for measurements/MPR spacing; full geometry validation pending)
+- ⬜ DICOM Grayscale Standard Display Function (GSDF) calibration
+- ✅ Separation of stored, modality-transformed and display-transformed pixel values (pipeline in code)
+
+## 11. Performance and Resource Management
+- ✅ Asynchronous DICOM loading (background thread for folder loads)
+- 🟡 Background metadata extraction (deferred pixel loading; dedicated metadata worker/indexing pending)
+- ✅ Lazy image loading
+- ✅ Memory-aware caching (LRU pixel cache)
+- ⬜ GPU-accelerated rendering
+- 🟡 Multithreaded image processing (loading/background ops; broader pipeline parallelism pending)
+- 🟡 Progressive thumbnail generation ⬜
+- 🟡 Cancellation of long-running operations (load cancel supported; broader cancel support pending)
+- ⬜ Memory usage monitoring UI
+- ✅ Graceful handling of failed imports
+- ⬜ Application crash recovery
+
+## 12. Testing and Quality Assurance
+- ⬜ Valid and malformed DICOM testing suite
+- 🟡 Pixel interpretation validation (manual/smoke checks done; automated tests pending)
+- 🟡 Spatial orientation and positioning validation (basic; automated tests pending)
+- 🟡 Measurement accuracy testing (manual/smoke checks done)
+- 🟡 MPR correspondence testing (basic smoke tests)
+- ⬜ 3D rendering validation
+- ⬜ Compressed image compatibility testing matrix
+- ⬜ Multi-frame testing
+- ⬜ Large-study performance testing
+- ⬜ Interrupted import and recovery testing
+- ⬜ Data integrity verification suite
+- ⬜ Comparison against established reference viewers such as 3D Slicer
+
+## 13. Recommended Technology Stack (alignment)
+- ✅ Python 3.12+ (codebase compatible with Python 3.10+)
+- ✅ GUI: PySide6 (Qt-based; PyQt6 also compatible in principle)
+- ✅ DICOM parsing: pydicom
+- 🟡 DICOM compression: GDCM/pylibjpeg (optional integration supported via environment)
+- 🟡 Medical image processing: SimpleITK (not yet integrated)
+- ⬜ 2D/3D rendering: VTK (not integrated in this build)
+- ⬜ 3D convenience layer: PyVista
+- ✅ Numerical processing: NumPy (SciPy optional/not required yet)
+- ⬜ Segmentation: scikit-image (available in environment; not yet wired into UI)
+- 🟡 Database: SQLite (planned for persistent study index/audit; not yet wired)
+- ⬜ Data validation: Pydantic
+- ⬜ Testing: pytest suite
+- ✅ Logging: Python logging (basic; can be expanded)
+- ⬜ Packaging: PyInstaller
+
+## 14. Development Priorities (status)
+- **Phase 1 – DICOM Foundation:** ✅ Mostly complete (import/parsing/org/metadata/ordering/duplicates/basic DICOMDIR+ZIP)
+- **Phase 2 – Diagnostic Viewer:** ✅ Mostly complete (2D render, W/L, zoom/pan, slice nav, measurements, cine; multi-viewport pending)
+- **Phase 3 – Advanced Visualization:** 🟡 Partial (orthogonal MPR + MIP/MinIP/AIP/slab ✅; oblique/3D/CPR pending)
+- **Phase 4 – Clinical Workflow:** 🟡 Partial (export/anonymize/compare basics; reporting/workspaces/persistence pending)
+- **Phase 5 – PACS and Enterprise Capabilities:** 🟡 Partial (C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE ✅ basic; DICOMweb/RBAC/audit/backup pending)
+- **Phase 6 – Advanced Modules:** ⬜ Not started
+
+## Notes on "all features met"
+The codebase now includes working implementations for the core viewer workflow and several advanced features (lazy loading/LRU, MPR+MIP/MinIP/AIP, PACS C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE, anonymization, exports, icon UI).  
+Some items in the full professional spec (3D volume rendering, segmentation, DICOMweb, SR/SEG, RBAC/audit DB, hanging protocols, full automated QA validation, regulatory-grade GSDF/calibration) are **not fully implemented yet** and require additional development and formal validation.
