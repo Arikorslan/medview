@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, QSize, QTimer, QObject, Signal, QThread
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -81,6 +81,13 @@ class MainWindow(QMainWindow):
         self.resize(1500, 920)
         self.setMinimumSize(1100, 700)
         self.setAcceptDrops(True)
+        # Window icon
+        try:
+            icon_path = Path(__file__).resolve().parent / "resources" / "app_icon.png"
+            if icon_path.exists():
+                self.setWindowIcon(QIcon(str(icon_path)))
+        except Exception:
+            pass
 
         self.manager = SeriesManager()
         self._current_series: Optional[SeriesNode] = None

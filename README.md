@@ -169,6 +169,25 @@ python -m medview path/to/folder
 - **Ctrl+] / Ctrl+[**: rotate CW/CCW
 - **Ctrl+H / Ctrl+Shift+H:** flip horizontal/vertical
 
+## App icon
+
+The app uses a radiological brain CT themed icon:
+- `medview/resources/app_icon.png`
+- `medview/resources/app_icon.ico` (Windows)
+
+## Build standalone / installable EXE (Nuitka)
+
+See **`BUILD_NUITKA.md`** for full instructions.
+
+Quick Windows build (from project root):
+
+```bat
+build_windows_nuitka.cmd
+```
+
+This produces `build\MedView.exe` (standalone one-file, no console, app icon).  
+An Inno Setup installer script is also included: `installer_windows.iss`.
+
 ## Notes / limitations
 
 - MPR is orthogonal numpy reslicing with spacing-aware aspect ratio and crosshairs (no oblique MPR, no full 3D volume rendering).

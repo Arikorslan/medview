@@ -5,9 +5,15 @@ import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 
 from .main_window import MainWindow
+
+
+def _resource_path(name: str) -> Path:
+    """Return path to a bundled resource (works in dev and Nuitka onefile/standalone)."""
+    here = Path(__file__).resolve().parent
+    return here / "resources" / name
 
 
 def create_app(argv: list[str] | None = None) -> QApplication:
@@ -16,6 +22,11 @@ def create_app(argv: list[str] | None = None) -> QApplication:
     app.setApplicationName("MedView")
     app.setOrganizationName("MedView")
     app.setApplicationDisplayName("MedView DICOM Viewer")
+
+    # App icon
+    icon_path = _resource_path("app_icon.png")
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
 
     # Prefer a clean default font
     font = QFont()
