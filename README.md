@@ -70,6 +70,15 @@ It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive
 - Background threaded folder loading
 - Bundled sample image: `sample_data/CT-MONO2-16-brain.dcm`
 
+### Local AI segmentation service (MONAI, experimental)
+- Independent local FastAPI service (`ai_service/`) for AI inference (separate process/env; GUI stays responsive)
+- Viewer-side AI controls in **Segmentation > AI** tab (start/stop service, refresh models, run job, poll progress, import result)
+- File-based volume handoff (NPZ/NIfTI + JSON geometry manifest) to preserve DICOM geometry/provenance
+- Built-in `pipeline_test_threshold` dev pipeline for end-to-end validation (not AI)
+- MONAI bundle scaffold for `spleen_ct_segmentation` (requires MONAI/PyTorch + installed bundle)
+- One-command AI dependency setup: `scripts\setup_ai_env_windows.cmd` (Windows) / `scripts/setup_ai_env.py` (cross-platform)
+- See `AI_SERVICE.md` for setup and safety notes
+
 ## Project structure
 
 ```text
@@ -111,19 +120,55 @@ Optional:
 - `pynetdicom` (for PACS Query/Retrieve)
 - `pylibjpeg` (+ plugins) or `python-gdcm` (for compressed DICOM transfer syntaxes)
 
-## Setup
+## Setup / Environment Guide
+
+See **`SETUP_ENVIRONMENT.md`** for the full setup guide (Windows/Linux/macOS, AI service environment, troubleshooting).
+
+### Quick setup (viewer)
 
 ```bash
 cd medview
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux:
-source .venv/bin/activate
+# Windows CMD: .venv\Scripts\activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
 
-pip install -r requirements.txt
-# Optional:
-# pip install pynetdicom pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
+python -m pip install -U pip
+python -m pip install -r requirements.txt
 ```
+
+Optional dependencies:
+
+```bash
+# PACS (C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE)
+python -m pip install pynetdicom
+
+# Compressed DICOM transfer syntaxes
+python -m pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
+```
+
+### Optional: AI segmentation environment (local MONAI service)
+
+The AI service runs as a separate local process (FastAPI) so the GUI stays responsive.
+
+```bat
+:: Windows (recommended)
+scripts\setup_ai_env_windows.cmd --torch cuda121
+.venv-ai\Scripts\python.exe scripts\install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai\Scripts\python.exe scripts\check_gpu.py
+.venv-ai\Scripts\python.exe scripts\start_ai_service.py
+```
+
+Cross-platform:
+
+```bash
+python scripts/setup_ai_env.py --venv .venv-ai --torch cuda121
+.venv-ai/bin/python scripts/install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai/bin/python scripts/check_gpu.py
+.venv-ai/bin/python scripts/start_ai_service.py
+```
+
+See **`AI_SERVICE.md`** for details, safety notes, and troubleshooting.
 
 ## Run
 
@@ -169,24 +214,49 @@ python -m medview path/to/folder
 - **Ctrl+] / Ctrl+[**: rotate CW/CCW
 - **Ctrl+H / Ctrl+Shift+H:** flip horizontal/vertical
 
+### Segmentation / MPR view notes
+
+- **Segmentation:** right-click a view for Rotate/Flip/Reset; mouse wheel scrolls slices; Ctrl+wheel zooms; middle-drag pans; main toolbar Pan/Select/Length/ROI tools work in the segmentation tab.
+- **MPR:** Select = crosshair navigation, Pan = drag pan, middle-drag pan, Ctrl+wheel zoom.
+
+## Compile / Build (Standalone EXE)
+
+See **`BUILD_NUITKA.md`** for the full compile/build guide.
+
+For codebase architecture and extension instructions (including adding MONAI bundles), see **`DEVELOPER_GUIDE.md`**.
+
+### Windows (Nuitka, one-file EXE)
+
+```bat
+python -m pip install -U pip
+python -m pip install -r requirements.txt
+python -m pip install -U nuitka ordered-set zstandard
+build_windows_nuitka.cmd
+```
+
+Output:
+
+```text
+build\MedView.exe
+```
+
+Notes:
+- Build the Windows `.exe` on **Windows** (Nuitka compiles for the host OS).
+- The AI service is a separate local Python service/process (not bundled into the GUI exe). Run it from `.venv-ai` as documented in `SETUP_ENVIRONMENT.md` / `AI_SERVICE.md`.
+- Optional installer: `installer_windows.iss` (Inno Setup).
+
+### Linux (optional)
+
+```bash
+python3 -m pip install -U nuitka ordered-set zstandard
+bash build_linux_nuitka.sh
+```
+
 ## App icon
 
 The app uses a radiological brain CT themed icon:
 - `medview/resources/app_icon.png`
 - `medview/resources/app_icon.ico` (Windows)
-
-## Build standalone / installable EXE (Nuitka)
-
-See **`BUILD_NUITKA.md`** for full instructions.
-
-Quick Windows build (from project root):
-
-```bat
-build_windows_nuitka.cmd
-```
-
-This produces `build\MedView.exe` (standalone one-file, no console, app icon).  
-An Inno Setup installer script is also included: `installer_windows.iss`.
 
 ## Notes / limitations
 

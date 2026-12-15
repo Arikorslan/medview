@@ -96,7 +96,7 @@ class BodyLocalizerWidget(QWidget):
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         self.title = QLabel("Body Localizer")
-        self.title.setStyleSheet("font-weight: 700; color: #d7e6f5; font-size: 12px;")
+        self.title.setStyleSheet("font-weight: 700; font-size: 12px;")
         title_row.addWidget(self.title)
         title_row.addStretch(1)
         layout.addLayout(title_row)
@@ -123,6 +123,15 @@ class BodyLocalizerWidget(QWidget):
         self.info.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.info.setStyleSheet("color: #9fb3c8; font-size: 11px;")
         layout.addWidget(self.info)
+        self._theme = "dark"
+
+    def apply_theme(self, theme: str) -> None:
+        self._theme = "light" if str(theme).lower() == "light" else "dark"
+        muted = "#9fb3c8" if self._theme == "dark" else "#5f6f82"
+        try:
+            self.info.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+        except Exception:
+            pass
 
     def _on_region_changed(self, name: str) -> None:
         self._region_name = name

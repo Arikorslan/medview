@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import APIRouter, Request, HTTPException
+from shared.ai_protocol.schemas import ModelsResponse, ModelInfo
+
+router = APIRouter()
+
+
+@router.get("/models", response_model=ModelsResponse)
+def list_models(request: Request) -> ModelsResponse:
+    reg = request.app.state.registry
+    reg.refresh_install_status()
+    return ModelsResponse(models=[ModelInfo(**m.to_dict()) for m in reg.list_models()])
+
+
+@router.get("/models/{model_id}", response_model=ModelInfo)
+def get_model(model_id: str, request: Request) -> ModelInfo:
+    reg = request.app.state.registry
+    m = reg.get(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    return ModelInfo(**m.to_dict())
+
+
+@router.post("/models/{model_id}/load", response_model=ModelInfo)
+def load_model(model_id: str, request: Request) -> ModelInfo:
+    reg = request.app.state.registry
+    m = reg.get(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    # For now, "load" marks as ready. Real bundle preloading can be added.
+    if m.bundle_id and not m.installed:
+        raise HTTPException(status_code=400, detail=f"Model bundle '{m.bundle_id}' is not installed.")
+    reg.set_loaded(model_id, True)
+    return ModelInfo(**m.to_dict())
+
+
+@router.post("/models/{model_id}/unload", response_model=ModelInfo)
+def unload_model(model_id: str, request: Request) -> ModelInfo:
+    reg = request.app.state.registry
+    m = reg.get(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    reg.set_loaded(model_id, False)
+    return ModelInfo(**m.to_dict())
+
+
+@router.post("/models/{model_id}/install", response_model=ModelInfo)
+def install_model(model_id: str, request: Request) -> ModelInfo:
+    """Best-effort MONAI bundle install into the service models directory.
+
+    Only installs bundles registered in the local registry (no arbitrary IDs/URLs).
+    Requires MONAI to be installed in the AI service environment.
+    """
+    reg = request.app.state.registry
+    m = reg.get(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if not m.bundle_id:
+        # Built-in non-bundle models are already available.
+        m.installed = True
+        reg.save()
+        return ModelInfo(**m.to_dict())
+
+    models_dir = Path(request.app.state.config.models_dir)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    bundle_dir = models_dir / m.bundle_id
+    if bundle_dir.exists() and any(bundle_dir.iterdir()):
+        m.installed = True
+        reg.save()
+        return ModelInfo(**m.to_dict())
+
+    try:
+        from monai.bundle import download  # type: ignore
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"MONAI is not installed in the AI service environment ({e}). "
+                f"Install MONAI/PyTorch first, then retry bundle install."
+            ),
+        )
+
+    try:
+        # Official MONAI bundle download API. Downloads the named bundle into models_dir.
+        download(name=m.bundle_id, bundle_dir=str(models_dir))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Bundle download failed for '{m.bundle_id}': {e}")
+
+    reg.refresh_install_status()
+    m = reg.get(model_id)
+    if not m or not m.installed:
+        raise HTTPException(status_code=500, detail=f"Bundle download completed but '{m.bundle_id}' was not found in {models_dir}")
+    reg.save()
+    return ModelInfo(**m.to_dict())

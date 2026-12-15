@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QScrollArea,
     QComboBox,
+    QGroupBox,
+    QFormLayout,
 )
 
 from .dicom_loader import DicomImage, load_dicom, ensure_pixels_loaded
@@ -93,6 +95,14 @@ class MainWindow(QMainWindow):
         self._current_series: Optional[SeriesNode] = None
         self._current_index: int = 0
 
+        # Recent files/directories store (SQLite)
+        self._recent_store = None
+        try:
+            from .recent_files import RecentFilesStore
+            self._recent_store = RecentFilesStore()
+        except Exception:
+            self._recent_store = None
+
         # Cine
         self._cine_timer = QTimer(self)
         self._cine_timer.timeout.connect(self._cine_step)
@@ -118,6 +128,7 @@ class MainWindow(QMainWindow):
         self._pixel_cache: OrderedDict[str, DicomImage] = OrderedDict()
         self._pixel_cache_max = 128  # number of slices to keep decoded in memory
 
+        self._theme = "light"
         self._build_ui()
         self._build_actions()
         self._build_menus()
@@ -267,6 +278,8 @@ class MainWindow(QMainWindow):
         left_tabs.addTab(self.wl_panel, app_icons.icon_wl(), "W/L")
         left_tabs.addTab(self.body_localizer, app_icons.icon_series(), "Localizer")
         left_tabs.addTab(self.metadata_panel, app_icons.icon_metadata(), "Tags")
+        self.settings_panel = self._build_settings_panel()
+        left_tabs.addTab(self.settings_panel, app_icons.icon_info(), "Settings")
         self._left_tabs = left_tabs
         self._right_tabs = left_tabs  # compatibility
 
@@ -304,6 +317,15 @@ class MainWindow(QMainWindow):
         self.act_open_sample = QAction("Open Sample Image", self)
         self.act_open_sample.setStatusTip("Load the bundled sample CT image")
         self.act_open_sample.triggered.connect(self.open_sample)
+
+        self.act_close_study = QAction("Close Current Study", self)
+        self.act_close_study.setShortcut(QKeySequence("Ctrl+W"))
+        self.act_close_study.setStatusTip("Close currently opened DICOM files/series and clear the viewer")
+        self.act_close_study.triggered.connect(self.close_current_study)
+
+        self.act_clear_recent = QAction("Clear Recent Files", self)
+        self.act_clear_recent.setStatusTip("Clear the recent files/folders list")
+        self.act_clear_recent.triggered.connect(self.clear_recent_files)
 
         self.act_export_png = QAction("Export View as PNG...", self)
         self.act_export_png.setShortcut(QKeySequence("Ctrl+E"))
@@ -401,11 +423,11 @@ class MainWindow(QMainWindow):
 
         self.act_zoom_in = QAction("Zoom In", self)
         self.act_zoom_in.setShortcut(QKeySequence.StandardKey.ZoomIn)
-        self.act_zoom_in.triggered.connect(self.viewport.zoom_in)
+        self.act_zoom_in.triggered.connect(self._zoom_in_active)
 
         self.act_zoom_out = QAction("Zoom Out", self)
         self.act_zoom_out.setShortcut(QKeySequence.StandardKey.ZoomOut)
-        self.act_zoom_out.triggered.connect(self.viewport.zoom_out)
+        self.act_zoom_out.triggered.connect(self._zoom_out_active)
 
         self.act_rotate_cw = QAction("Rotate 90° CW", self)
         self.act_rotate_cw.setShortcut(QKeySequence("Ctrl+]"))
@@ -492,51 +514,18 @@ class MainWindow(QMainWindow):
         self.act_reset_layout.setStatusTip("Show and reset side panels to default positions")
         self.act_reset_layout.triggered.connect(self._reset_layout)
 
+        # ---- Settings ----
+        self.act_settings = QAction("Settings...", self)
+        self.act_settings.setStatusTip("Open application settings (theme, preferences)")
+        self.act_settings.triggered.connect(self._show_settings_tab)
+
         # ---- Help ----
         self.act_about = QAction("About MedView", self)
         self.act_about.setIcon(app_icons.icon_info())
         self.act_about.triggered.connect(self._show_about)
 
         # ---- Icons ----
-        self.act_open_file.setIcon(app_icons.icon_open_file())
-        self.act_open_folder.setIcon(app_icons.icon_open_folder())
-        self.act_open_sample.setIcon(app_icons.icon_open_file())
-        self.act_export_png.setIcon(app_icons.icon_export())
-        self.act_export_image.setIcon(app_icons.icon_export())
-        self.act_export_jpeg.setIcon(app_icons.icon_export())
-        self.act_export_dicom.setIcon(app_icons.icon_export())
-        self.act_anonymize.setIcon(app_icons.icon_info())
-
-        self.act_tool_select.setIcon(app_icons.icon_select())
-        self.act_tool_wl.setIcon(app_icons.icon_wl())
-        self.act_tool_pan.setIcon(app_icons.icon_pan())
-        self.act_tool_zoom.setIcon(app_icons.icon_zoom())
-        self.act_tool_length.setIcon(app_icons.icon_length())
-        self.act_tool_angle.setIcon(app_icons.icon_angle())
-        self.act_tool_rect.setIcon(app_icons.icon_rect_roi())
-        self.act_tool_ellipse.setIcon(app_icons.icon_ellipse_roi())
-
-        self.act_invert.setIcon(app_icons.icon_invert())
-        self.act_reset.setIcon(app_icons.icon_reset())
-        self.act_fit.setIcon(app_icons.icon_fit())
-        self.act_zoom_1_1.setIcon(app_icons.icon_zoom())
-        self.act_zoom_in.setIcon(app_icons.icon_zoom_in())
-        self.act_zoom_out.setIcon(app_icons.icon_zoom_out())
-        self.act_rotate_cw.setIcon(app_icons.icon_rotate_cw())
-        self.act_rotate_ccw.setIcon(app_icons.icon_rotate_ccw())
-        self.act_flip_h.setIcon(app_icons.icon_flip_h())
-        self.act_flip_v.setIcon(app_icons.icon_flip_v())
-        self.act_toggle_overlays.setIcon(app_icons.icon_brightness())
-
-        self.act_next_slice.setIcon(app_icons.icon_pan())  # simple fallback
-        self.act_prev_slice.setIcon(app_icons.icon_pan())
-        self.act_cine_toggle.setIcon(app_icons.icon_cine_play())
-
-        self.act_delete_measurement.setIcon(app_icons.icon_delete())
-        self.act_clear_measurements.setIcon(app_icons.icon_delete())
-        self.act_mpr.setIcon(app_icons.icon_mpr())
-        self.act_segmentation.setIcon(app_icons.icon_ellipse_roi())
-        self.act_pacs.setIcon(app_icons.icon_open_folder())
+        self._refresh_icons()
 
     def _build_menus(self) -> None:
         mb = self.menuBar()
@@ -545,6 +534,14 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_open_file)
         file_menu.addAction(self.act_open_folder)
         file_menu.addAction(self.act_open_sample)
+        self.recent_menu = file_menu.addMenu("Open Recent")
+        try:
+            self.recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        except Exception:
+            pass
+        self._rebuild_recent_menu()
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_close_study)
         file_menu.addSeparator()
         file_menu.addAction(self.act_export_png)
         file_menu.addAction(self.act_export_image)
@@ -600,22 +597,35 @@ class MainWindow(QMainWindow):
         seg_menu.addAction(self.act_segmentation)
         seg_menu.addSeparator()
 
+        ai_menu = mb.addMenu("&AI Service")
+        self.act_ai_start = QAction("Start Local AI Service", self)
+        self.act_ai_start.triggered.connect(self._ai_service_start)
+        self.act_ai_stop = QAction("Stop Local AI Service", self)
+        self.act_ai_stop.triggered.connect(self._ai_service_stop)
+        self.act_ai_status = QAction("Check AI Service Status", self)
+        self.act_ai_status.triggered.connect(self._ai_service_check)
+        ai_menu.addAction(self.act_ai_start)
+        ai_menu.addAction(self.act_ai_stop)
+        ai_menu.addAction(self.act_ai_status)
+
         window_menu = mb.addMenu("&Window")
         window_menu.addAction(self.act_toggle_browser)
         window_menu.addAction(self.act_toggle_tools)
         window_menu.addSeparator()
         window_menu.addAction(self.act_reset_layout)
+        window_menu.addSeparator()
+        window_menu.addAction(self.act_settings)
 
         help_menu = mb.addMenu("&Help")
         help_menu.addAction(self.act_about)
 
     def _build_toolbar(self) -> None:
+        # Row 1: file/open + navigation/interaction tools + measurements + view actions
         tb = QToolBar("Main Toolbar")
         tb.setObjectName("main_toolbar")
         tb.setIconSize(QSize(16, 16))
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        tb.setStyleSheet("QToolBar { spacing: 2px; } QToolButton { font-size: 11px; padding: 3px 6px; margin: 1px; }")
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
 
         tb.addAction(self.act_open_file)
@@ -634,15 +644,25 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_invert)
         tb.addAction(self.act_reset)
         tb.addAction(self.act_fit)
-        tb.addSeparator()
-        tb.addAction(self.act_cine_toggle)
-        tb.addAction(self.act_mpr)
-        tb.addAction(self.act_segmentation)
 
-        tb.addSeparator()
+        # Row 2: advanced tools + presets + settings (reduces congestion)
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        tb2 = QToolBar("Tools / View")
+        tb2.setObjectName("secondary_toolbar")
+        tb2.setIconSize(QSize(16, 16))
+        tb2.setMovable(False)
+        tb2.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb2)
+
+        tb2.addAction(self.act_cine_toggle)
+        tb2.addAction(self.act_mpr)
+        tb2.addAction(self.act_segmentation)
+        tb2.addSeparator()
+
         wl_label = QLabel(" W/L: ")
-        wl_label.setStyleSheet("font-size: 11px; color: #d8e2ec; padding-left: 4px;")
-        tb.addWidget(wl_label)
+        wl_label.setObjectName("toolbarWlLabel")
+        wl_label.setStyleSheet("font-size: 11px; padding-left: 4px;")
+        tb2.addWidget(wl_label)
         self.wl_preset_combo = QComboBox()
         self.wl_preset_combo.setToolTip("Window/Level preset")
         self.wl_preset_combo.addItem("Soft Tissue", (40, 400))
@@ -652,10 +672,13 @@ class MainWindow(QMainWindow):
         self.wl_preset_combo.addItem("Liver", (60, 150))
         self.wl_preset_combo.addItem("Subdural", (75, 215))
         self.wl_preset_combo.setCurrentIndex(0)
-        self.wl_preset_combo.setFixedWidth(110)
+        self.wl_preset_combo.setFixedWidth(120)
         self.wl_preset_combo.setStyleSheet("font-size: 11px; padding: 2px 4px;")
         self.wl_preset_combo.currentIndexChanged.connect(self._on_wl_preset_selected)
-        tb.addWidget(self.wl_preset_combo)
+        tb2.addWidget(self.wl_preset_combo)
+
+        tb2.addSeparator()
+        tb2.addAction(self.act_settings)
 
     def _build_status_bar(self) -> None:
         sb = QStatusBar()
@@ -714,130 +737,231 @@ class MainWindow(QMainWindow):
         self.slice_slider.valueChanged.connect(self._on_slice_changed)
         self.slice_spin.valueChanged.connect(self._on_slice_spin_changed)
 
+    # ------------------------------------------------------------------ Settings / Theme
+    def _build_settings_panel(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        title = QLabel("Settings")
+        title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        layout.addWidget(title)
+
+        theme_group = QGroupBox("Appearance")
+        form = QFormLayout(theme_group)
+        form.setContentsMargins(10, 12, 10, 10)
+        form.setSpacing(8)
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Light", "light")
+        self.theme_combo.addItem("Dark", "dark")
+        # set current
+        current = getattr(self, "_theme", "light")
+        idx = self.theme_combo.findData(current)
+        self.theme_combo.setCurrentIndex(max(0, idx))
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        form.addRow("Theme:", self.theme_combo)
+
+        hint = QLabel("Theme applies to the main application UI.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888; font-size: 11px;")
+        form.addRow("", hint)
+        layout.addWidget(theme_group)
+
+        layout.addStretch(1)
+        return w
+
+    def _show_settings_tab(self):
+        # Settings tab is the last tab in left dock tabs
+        try:
+            tabs = getattr(self, "_left_tabs", None)
+            if tabs is None:
+                return
+            for i in range(tabs.count()):
+                if tabs.tabText(i).lower() == "settings":
+                    tabs.setCurrentIndex(i)
+                    self.browser_dock.setVisible(True)
+                    return
+            # fallback: show last
+            tabs.setCurrentIndex(tabs.count() - 1)
+            self.browser_dock.setVisible(True)
+        except Exception:
+            pass
+
+    def _on_theme_changed(self, _index: int = 0):
+        try:
+            theme = self.theme_combo.currentData()
+        except Exception:
+            theme = "light"
+        if not theme:
+            theme = "light"
+        self._theme = theme
+        self._apply_style()
+
     # ------------------------------------------------------------------ Style
     def _apply_style(self) -> None:
+        theme = getattr(self, "_theme", "light")
+        try:
+            app_icons.set_theme(theme)
+        except Exception:
+            pass
+        if theme == "light":
+            self._apply_light_style()
+        else:
+            self._apply_dark_style()
+        try:
+            self._refresh_icons()
+        except Exception:
+            pass
+        try:
+            self._propagate_theme_to_widgets()
+        except Exception:
+            pass
+
+    def _propagate_theme_to_widgets(self) -> None:
+        theme = getattr(self, "_theme", "light")
+        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "body_localizer"):
+            w = getattr(self, name, None)
+            if w is None:
+                continue
+            try:
+                if hasattr(w, "apply_theme"):
+                    w.apply_theme(theme)
+            except Exception:
+                pass
+
+    def _apply_dark_style(self) -> None:
         self.setStyleSheet("""
             QMainWindow, QWidget {
-                background-color: #12171d;
-                color: #d8e2ec;
+                background-color: #2f333b;
+                color: #e4e8ee;
                 font-size: 12px;
             }
             QMenuBar {
-                background-color: #0d1117;
-                color: #d8e2ec;
-                border-bottom: 1px solid #243140;
+                background-color: #2a2e36;
+                color: #e4e8ee;
+                border-bottom: 1px solid #55606d;
                 padding: 2px;
             }
             QMenuBar::item { padding: 6px 10px; background: transparent; border-radius: 4px; }
-            QMenuBar::item:selected { background: #1e2a36; }
+            QMenuBar::item:selected { background: #3d4450; }
             QMenu {
-                background-color: #151b22;
-                color: #d8e2ec;
-                border: 1px solid #2a3a4a;
+                background-color: #353a43;
+                color: #e4e8ee;
+                border: 1px solid #5d6877;
                 padding: 4px;
             }
             QMenu::item { padding: 6px 28px; border-radius: 4px; }
-            QMenu::item:selected { background-color: #24405f; }
-            QMenu::separator { height: 1px; background: #2a3a4a; margin: 4px 8px; }
+            QMenu::item:selected { background-color: #55789d; color: #ffffff; }
+            QMenu::separator { height: 1px; background: #5d6877; margin: 4px 8px; }
             QToolBar {
-                background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #18212b, stop:1 #121920);
-                border-bottom: 1px solid #243140;
+                background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #404752, stop:1 #353b44);
+                border-bottom: 1px solid #55606d;
                 spacing: 4px;
                 padding: 4px 6px;
             }
             QToolButton {
                 background: transparent;
-                color: #d8e2ec;
+                color: #e4e8ee;
                 border: 1px solid transparent;
                 padding: 4px 8px;
                 border-radius: 4px;
                 min-width: 0px;
             }
-            QToolButton:hover { background: #1d2a38; border-color: #36506b; }
-            QToolButton:checked { background: #1f3b5a; border-color: #4ea1ff; color: #f2f8ff; }
+            QToolButton:hover { background: #545d6a; border-color: #7b8a9c; }
+            QToolButton:checked { background: #55789d; border-color: #7fb2e8; color: #ffffff; }
             QDockWidget { font-weight: 600; titlebar-close-icon: none; titlebar-normal-icon: none; }
             QDockWidget::title {
-                background: #17202a;
+                background: #3a404a;
                 padding: 8px 10px;
-                border-bottom: 1px solid #243140;
-                color: #d7e6f5;
+                border-bottom: 1px solid #55606d;
+                color: #e9edf2;
             }
             QTreeWidget, QTableWidget {
-                background-color: #0f141a;
-                alternate-background-color: #141b23;
-                border: 1px solid #263241;
-                gridline-color: #263241;
+                background-color: #272b32;
+                alternate-background-color: #2f343c;
+                border: 1px solid #596373;
+                gridline-color: #596373;
                 outline: none;
-                selection-background-color: #24405f;
+                selection-background-color: #55789d;
+                color: #e4e8ee;
             }
             QTreeWidget::item { padding: 4px; }
             QTreeWidget::item:selected, QTableWidget::item:selected {
-                background-color: #24405f;
-                color: #eef6ff;
+                background-color: #55789d;
+                color: #ffffff;
             }
             QHeaderView::section {
-                background-color: #18212b;
-                color: #cfd9e5;
+                background-color: #3a404a;
+                color: #e4e8ee;
                 border: none;
-                border-right: 1px solid #263241;
-                border-bottom: 1px solid #263241;
+                border-right: 1px solid #596373;
+                border-bottom: 1px solid #596373;
                 padding: 5px 6px;
                 font-weight: 600;
             }
             QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-                background-color: #0d1218;
-                color: #dce7f2;
-                border: 1px solid #2e3d4d;
+                background-color: #24282f;
+                color: #e6eaef;
+                border: 1px solid #5f6978;
                 border-radius: 4px;
                 padding: 5px 6px;
-                selection-background-color: #3b78b8;
+                selection-background-color: #5f8fc2;
             }
-            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #4ea1ff; }
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #7fb2e8; }
             QComboBox::drop-down { border: none; width: 20px; }
+            QComboBox QAbstractItemView {
+                background-color: #353a43;
+                color: #e4e8ee;
+                selection-background-color: #55789d;
+                border: 1px solid #5d6877;
+            }
             QPushButton {
-                background-color: #1a2430;
-                color: #dce7f2;
-                border: 1px solid #33485f;
+                background-color: #3d4450;
+                color: #e6eaef;
+                border: 1px solid #6a7585;
                 border-radius: 5px;
                 padding: 7px 10px;
                 font-weight: 500;
             }
-            QPushButton:hover { background-color: #223244; border-color: #4ea1ff; }
-            QPushButton:pressed { background-color: #16202a; }
-            QSlider::groove:horizontal { height: 5px; background: #34475a; border-radius: 2px; }
+            QPushButton:hover { background-color: #4a5260; border-color: #8ab7e6; }
+            QPushButton:pressed { background-color: #333840; }
+            QPushButton:disabled { background-color: #2f333b; color: #a8b2bf; border-color: #5a6370; }
+            QSlider::groove:horizontal { height: 5px; background: #5e6875; border-radius: 2px; }
             QSlider::handle:horizontal {
-                background: #d7ecff; border: 2px solid #4ea1ff; width: 12px; margin: -5px 0; border-radius: 7px;
+                background: #f3f7fb; border: 2px solid #7fb2e8; width: 12px; margin: -5px 0; border-radius: 7px;
             }
             QGroupBox {
-                border: 1px solid #2c3b4b; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600;
-                background-color: #131a22;
+                border: 1px solid #5d6776; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600;
+                background-color: #2b2f37;
             }
-            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #d7e6f5; }
-            QStatusBar { background-color: #0f6a4f; color: #ecfff8; border-top: 1px solid #1f8a6a; min-height: 22px; }
-            QStatusBar QLabel { background: transparent; color: #ecfff8; padding: 0 4px; font-size: 11px; }
-            QTabWidget::pane { border: 1px solid #263241; background: #12171d; top: -1px; }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #e9edf2; }
+            QStatusBar { background-color: #3f6a5b; color: #f2fbf8; border-top: 1px solid #6fa48d; min-height: 22px; }
+            QStatusBar QLabel { background: transparent; color: #f2fbf8; padding: 0 4px; font-size: 11px; }
+            QTabWidget::pane { border: 1px solid #596373; background: #2f333b; top: -1px; }
             QTabBar::tab {
-                background: #151c24; color: #b9c7d6; padding: 8px 14px;
-                border: 1px solid #263241; border-bottom: none; margin-right: 2px;
+                background: #3a404a; color: #d8dee7; padding: 8px 14px;
+                border: 1px solid #596373; border-bottom: none; margin-right: 2px;
                 border-top-left-radius: 6px; border-top-right-radius: 6px;
             }
-            QTabBar::tab:selected { background: #1a2430; color: #f0f6ff; border-color: #3a6ea5; }
-            QTabBar::tab:hover { background: #1b2632; color: #eef6ff; }
-            QScrollBar:vertical { background: #10151b; width: 12px; margin: 0; }
-            QScrollBar::handle:vertical { background: #3a4a5c; min-height: 20px; border-radius: 5px; margin: 2px; }
-            QScrollBar::handle:vertical:hover { background: #56708c; }
+            QTabBar::tab:selected { background: #454d59; color: #ffffff; border-color: #7fb2e8; }
+            QTabBar::tab:hover { background: #4c5562; color: #ffffff; }
+            QScrollBar:vertical { background: #272b32; width: 12px; margin: 0; }
+            QScrollBar::handle:vertical { background: #6a7585; min-height: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar::handle:vertical:hover { background: #8f9cad; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-            QScrollBar:horizontal { background: #10151b; height: 12px; margin: 0; }
-            QScrollBar::handle:horizontal { background: #3a4a5c; min-width: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar:horizontal { background: #272b32; height: 12px; margin: 0; }
+            QScrollBar::handle:horizontal { background: #6a7585; min-width: 20px; border-radius: 5px; margin: 2px; }
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-            QSplitter::handle { background: #243140; }
+            QSplitter::handle { background: #596373; }
             QFrame#leftRail {
-                background-color: #0f151d;
-                border-right: 1px solid #263445;
+                background-color: #2a2e36;
+                border-right: 1px solid #596373;
             }
             QFrame#leftRail QToolButton {
                 background: transparent;
-                color: #aebfd2;
+                color: #dce2ea;
                 border: 1px solid transparent;
                 border-radius: 8px;
                 padding: 6px 4px;
@@ -845,16 +969,257 @@ class MainWindow(QMainWindow):
                 min-width: 0px;
             }
             QFrame#leftRail QToolButton:hover {
-                background: #182332;
-                border-color: #2e435a;
-                color: #e8f2fc;
+                background: #3d4450;
+                border-color: #6a7585;
+                color: #ffffff;
             }
             QFrame#leftRail QToolButton:checked {
-                background: #17314d;
-                border-color: #4ea1ff;
-                color: #eef8ff;
+                background: #55789d;
+                border-color: #7fb2e8;
+                color: #ffffff;
             }
         """)
+        self._apply_theme_extras("dark")
+
+    def _apply_light_style(self) -> None:
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #f5f7fa;
+                color: #1f2a33;
+                font-size: 12px;
+            }
+            QMenuBar {
+                background-color: #eef2f6;
+                color: #1f2a33;
+                border-bottom: 1px solid #cfd8e3;
+                padding: 2px;
+            }
+            QMenuBar::item { padding: 6px 10px; background: transparent; border-radius: 4px; }
+            QMenuBar::item:selected { background: #dbe7f5; }
+            QMenu {
+                background-color: #ffffff;
+                color: #1f2a33;
+                border: 1px solid #c7d3df;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 28px; border-radius: 4px; }
+            QMenu::item:selected { background-color: #dcecff; color: #102030; }
+            QMenu::separator { height: 1px; background: #d3dbe5; margin: 4px 8px; }
+            QToolBar {
+                background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #f7f9fc, stop:1 #e9eef4);
+                border-bottom: 1px solid #cfd8e3;
+                spacing: 4px;
+                padding: 4px 6px;
+            }
+            QToolButton {
+                background: transparent;
+                color: #1f2a33;
+                border: 1px solid transparent;
+                padding: 4px 8px;
+                border-radius: 4px;
+                min-width: 0px;
+            }
+            QToolButton:hover { background: #e2ebf6; border-color: #9db7d6; }
+            QToolButton:checked { background: #d3e6fb; border-color: #4a90e2; color: #0f2238; }
+            QDockWidget { font-weight: 600; titlebar-close-icon: none; titlebar-normal-icon: none; }
+            QDockWidget::title {
+                background: #e9eef4;
+                padding: 8px 10px;
+                border-bottom: 1px solid #cfd8e3;
+                color: #1f2a33;
+            }
+            QTreeWidget, QTableWidget {
+                background-color: #ffffff;
+                alternate-background-color: #f6f8fb;
+                border: 1px solid #ccd7e3;
+                gridline-color: #d6dde6;
+                outline: none;
+                selection-background-color: #cfe3fb;
+                color: #1f2a33;
+            }
+            QTreeWidget::item { padding: 4px; }
+            QTreeWidget::item:selected, QTableWidget::item:selected {
+                background-color: #cfe3fb;
+                color: #102030;
+            }
+            QHeaderView::section {
+                background-color: #eef2f7;
+                color: #243242;
+                border: none;
+                border-right: 1px solid #d3dce7;
+                border-bottom: 1px solid #ccd7e3;
+                padding: 5px 6px;
+                font-weight: 600;
+            }
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+                background-color: #ffffff;
+                color: #1f2a33;
+                border: 1px solid #bfcad7;
+                border-radius: 4px;
+                padding: 5px 6px;
+                selection-background-color: #b9d7fb;
+            }
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #4a90e2; }
+            QComboBox::drop-down { border: none; width: 20px; }
+            QPushButton {
+                background-color: #f2f5f8;
+                color: #1f2a33;
+                border: 1px solid #bfcad7;
+                border-radius: 5px;
+                padding: 7px 10px;
+                font-weight: 500;
+            }
+            QPushButton:hover { background-color: #e6eef8; border-color: #4a90e2; }
+            QPushButton:pressed { background-color: #dbe7f5; }
+            QSlider::groove:horizontal { height: 5px; background: #c8d5e3; border-radius: 2px; }
+            QSlider::handle:horizontal {
+                background: #ffffff; border: 2px solid #4a90e2; width: 12px; margin: -5px 0; border-radius: 7px;
+            }
+            QGroupBox {
+                border: 1px solid #ccd7e3; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600;
+                background-color: #fbfcfe;
+            }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #243242; }
+            QStatusBar { background-color: #e7f3ee; color: #1f3b2f; border-top: 1px solid #b9d8ca; min-height: 22px; }
+            QStatusBar QLabel { background: transparent; color: #1f3b2f; padding: 0 4px; font-size: 11px; }
+            QTabWidget::pane { border: 1px solid #ccd7e3; background: #f5f7fa; top: -1px; }
+            QTabBar::tab {
+                background: #e9eef4; color: #415266; padding: 8px 14px;
+                border: 1px solid #ccd7e3; border-bottom: none; margin-right: 2px;
+                border-top-left-radius: 6px; border-top-right-radius: 6px;
+            }
+            QTabBar::tab:selected { background: #f7f9fc; color: #1f2a33; border-color: #8fb3dd; }
+            QTabBar::tab:hover { background: #f0f4f9; color: #1f2a33; }
+            QScrollBar:vertical { background: #eef2f6; width: 12px; margin: 0; }
+            QScrollBar::handle:vertical { background: #b8c7d8; min-height: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar::handle:vertical:hover { background: #93aaca; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar:horizontal { background: #eef2f6; height: 12px; margin: 0; }
+            QScrollBar::handle:horizontal { background: #b8c7d8; min-width: 20px; border-radius: 5px; margin: 2px; }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QSplitter::handle { background: #ccd7e3; }
+            QFrame#leftRail {
+                background-color: #e9eef4;
+                border-right: 1px solid #ccd7e3;
+            }
+            QFrame#leftRail QToolButton {
+                background: transparent;
+                color: #44566b;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 6px 4px;
+                font-size: 10px;
+                min-width: 0px;
+            }
+            QFrame#leftRail QToolButton:hover {
+                background: #dde8f5;
+                border-color: #b7cbe2;
+                color: #1f2a33;
+            }
+            QFrame#leftRail QToolButton:checked {
+                background: #d3e6fb;
+                border-color: #4a90e2;
+                color: #102030;
+            }
+        """)
+        self._apply_theme_extras("light")
+
+    def _refresh_icons(self) -> None:
+        """(Re)apply icons so they match the active theme."""
+        try:
+            # Actions
+            if hasattr(self, 'act_open_file'): self.act_open_file.setIcon(app_icons.icon_open_file())
+            if hasattr(self, 'act_open_folder'): self.act_open_folder.setIcon(app_icons.icon_open_folder())
+            if hasattr(self, 'act_open_sample'): self.act_open_sample.setIcon(app_icons.icon_open_file())
+            if hasattr(self, 'act_export_png'): self.act_export_png.setIcon(app_icons.icon_export())
+            if hasattr(self, 'act_export_image'): self.act_export_image.setIcon(app_icons.icon_export())
+            if hasattr(self, 'act_export_jpeg'): self.act_export_jpeg.setIcon(app_icons.icon_export())
+            if hasattr(self, 'act_export_dicom'): self.act_export_dicom.setIcon(app_icons.icon_export())
+            if hasattr(self, 'act_anonymize'): self.act_anonymize.setIcon(app_icons.icon_info())
+
+            if hasattr(self, 'act_tool_select'): self.act_tool_select.setIcon(app_icons.icon_select())
+            if hasattr(self, 'act_tool_wl'): self.act_tool_wl.setIcon(app_icons.icon_wl())
+            if hasattr(self, 'act_tool_pan'): self.act_tool_pan.setIcon(app_icons.icon_pan())
+            if hasattr(self, 'act_tool_zoom'): self.act_tool_zoom.setIcon(app_icons.icon_zoom())
+            if hasattr(self, 'act_tool_length'): self.act_tool_length.setIcon(app_icons.icon_length())
+            if hasattr(self, 'act_tool_angle'): self.act_tool_angle.setIcon(app_icons.icon_angle())
+            if hasattr(self, 'act_tool_rect'): self.act_tool_rect.setIcon(app_icons.icon_rect_roi())
+            if hasattr(self, 'act_tool_ellipse'): self.act_tool_ellipse.setIcon(app_icons.icon_ellipse_roi())
+
+            if hasattr(self, 'act_invert'): self.act_invert.setIcon(app_icons.icon_invert())
+            if hasattr(self, 'act_reset'): self.act_reset.setIcon(app_icons.icon_reset())
+            if hasattr(self, 'act_fit'): self.act_fit.setIcon(app_icons.icon_fit())
+            if hasattr(self, 'act_zoom_1_1'): self.act_zoom_1_1.setIcon(app_icons.icon_zoom())
+            if hasattr(self, 'act_zoom_in'): self.act_zoom_in.setIcon(app_icons.icon_zoom_in())
+            if hasattr(self, 'act_zoom_out'): self.act_zoom_out.setIcon(app_icons.icon_zoom_out())
+            if hasattr(self, 'act_rotate_cw'): self.act_rotate_cw.setIcon(app_icons.icon_rotate_cw())
+            if hasattr(self, 'act_rotate_ccw'): self.act_rotate_ccw.setIcon(app_icons.icon_rotate_ccw())
+            if hasattr(self, 'act_flip_h'): self.act_flip_h.setIcon(app_icons.icon_flip_h())
+            if hasattr(self, 'act_flip_v'): self.act_flip_v.setIcon(app_icons.icon_flip_v())
+            if hasattr(self, 'act_toggle_overlays'): self.act_toggle_overlays.setIcon(app_icons.icon_brightness())
+
+            if hasattr(self, 'act_next_slice'): self.act_next_slice.setIcon(app_icons.icon_pan())  # fallback
+            if hasattr(self, 'act_prev_slice'): self.act_prev_slice.setIcon(app_icons.icon_pan())
+            if hasattr(self, 'act_cine_toggle'): self.act_cine_toggle.setIcon(app_icons.icon_cine_play())
+
+            if hasattr(self, 'act_delete_measurement'): self.act_delete_measurement.setIcon(app_icons.icon_delete())
+            if hasattr(self, 'act_clear_measurements'): self.act_clear_measurements.setIcon(app_icons.icon_delete())
+            if hasattr(self, 'act_mpr'): self.act_mpr.setIcon(app_icons.icon_mpr())
+            if hasattr(self, 'act_segmentation'): self.act_segmentation.setIcon(app_icons.icon_ellipse_roi())
+            if hasattr(self, 'act_pacs'): self.act_pacs.setIcon(app_icons.icon_open_folder())
+            if hasattr(self, 'act_settings'):
+                try:
+                    self.act_settings.setIcon(app_icons.icon_settings())
+                except Exception:
+                    self.act_settings.setIcon(app_icons.icon_info())
+            if hasattr(self, 'act_about'): self.act_about.setIcon(app_icons.icon_info())
+
+            # Rail buttons
+            if hasattr(self, 'rail_btn_browse'): self.rail_btn_browse.setIcon(app_icons.icon_open_folder())
+            if hasattr(self, 'rail_btn_2d'): self.rail_btn_2d.setIcon(app_icons.icon_series())
+            if hasattr(self, 'rail_btn_mpr'): self.rail_btn_mpr.setIcon(app_icons.icon_mpr())
+            if hasattr(self, 'rail_btn_seg'): self.rail_btn_seg.setIcon(app_icons.icon_ellipse_roi())
+            if hasattr(self, 'rail_btn_pacs'): self.rail_btn_pacs.setIcon(app_icons.icon_open_file())
+            if hasattr(self, 'rail_btn_panels'): self.rail_btn_panels.setIcon(app_icons.icon_metadata())
+
+            # Left tabs
+            if hasattr(self, '_left_tabs'):
+                tabs = self._left_tabs
+                # Order: Studies, Tools, W/L, Localizer, Tags, Settings
+                icons = [app_icons.icon_open_folder(), app_icons.icon_length(), app_icons.icon_wl(),
+                         app_icons.icon_series(), app_icons.icon_metadata()]
+                try:
+                    icons.append(app_icons.icon_settings())
+                except Exception:
+                    icons.append(app_icons.icon_info())
+                for i, ic in enumerate(icons):
+                    if i < tabs.count():
+                        tabs.setTabIcon(i, ic)
+
+            # Center tabs
+            if hasattr(self, 'center_tabs'):
+                ct = self.center_tabs
+                if ct.count() > 0: ct.setTabIcon(0, app_icons.icon_series())
+                if ct.count() > 1: ct.setTabIcon(1, app_icons.icon_mpr())
+                if ct.count() > 2: ct.setTabIcon(2, app_icons.icon_ellipse_roi())
+        except Exception:
+            pass
+
+    def _apply_theme_extras(self, theme: str) -> None:
+        """Update a few hardcoded inline-styled widgets so they remain readable in both themes."""
+        muted = "#9aa3af" if theme == "dark" else "#5f6f82"
+        try:
+            if hasattr(self, "_mpr_placeholder"):
+                self._mpr_placeholder.setStyleSheet(f"color: {muted}; padding: 20px;")
+            if hasattr(self, "_seg_placeholder"):
+                self._seg_placeholder.setStyleSheet(f"color: {muted}; padding: 20px;")
+            if hasattr(self, "slice_count_label"):
+                self.slice_count_label.setStyleSheet(f"color: {muted};")
+            if hasattr(self, "cine_label"):
+                self.cine_label.setStyleSheet(f"color: {muted}; margin-left: 8px;")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ Inline 2D MPR panel
     def _update_mpr2d_visibility(self):
         try:
@@ -1018,6 +1383,191 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    # ------------------------------------------------------------------ Recent files / close
+    def _rebuild_recent_menu(self) -> None:
+        menu = getattr(self, "recent_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        store = getattr(self, "_recent_store", None)
+        items = []
+        if store is not None:
+            try:
+                items = store.get_recent(limit=15, existing_only=False)
+            except Exception:
+                items = []
+        if not items:
+            empty = menu.addAction("No recent files")
+            empty.setEnabled(False)
+        else:
+            for item in items:
+                label = f"{item.display_name}  [{item.item_type}]"
+                act = menu.addAction(label)
+                act.setToolTip(item.path)
+                act.setStatusTip(item.path)
+                act.setData({"path": item.path, "item_type": item.item_type})
+                act.triggered.connect(lambda checked=False, p=item.path, t=item.item_type: self.open_recent_item(p, t))
+        menu.addSeparator()
+        menu.addAction(self.act_clear_recent)
+
+    def _remember_recent(self, path: str | Path, item_type: str) -> None:
+        store = getattr(self, "_recent_store", None)
+        if store is None:
+            return
+        try:
+            store.add_recent(path, item_type)
+        except Exception:
+            return
+        self._rebuild_recent_menu()
+
+    def open_recent_item(self, path: str, item_type: str) -> None:
+        p = Path(path)
+        if not p.exists():
+            QMessageBox.information(self, "Not found", f"This recent item no longer exists:\n{path}")
+            # Remove missing entry
+            store = getattr(self, "_recent_store", None)
+            if store is not None:
+                try:
+                    store.remove(path)
+                except Exception:
+                    pass
+            self._rebuild_recent_menu()
+            return
+        if str(item_type).lower() == "folder" or p.is_dir():
+            paths = collect_dicom_files(p)
+            if not paths:
+                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                return
+            self._remember_recent(p, "folder")
+            self.load_paths(paths)
+            return
+        # file
+        name = p.name.lower()
+        if name.endswith(".zip") or name == "dicomdir":
+            paths = collect_dicom_files(p)
+            if not paths:
+                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                return
+            self._remember_recent(p, "file")
+            self.load_paths(paths)
+            return
+        self._remember_recent(p, "file")
+        self.load_paths([p])
+
+    def clear_recent_files(self) -> None:
+        store = getattr(self, "_recent_store", None)
+        if store is None:
+            return
+        try:
+            store.clear()
+        except Exception:
+            pass
+        self._rebuild_recent_menu()
+        self.status_left.setText("Recent files cleared.")
+
+    def close_current_study(self) -> None:
+        """Close currently loaded DICOM files/series and reset viewer state."""
+        was_busy = bool(getattr(self, "_cine_playing", False)) or bool(self._loader_thread and self._loader_thread.isRunning())
+        # Stop cine
+        try:
+            if getattr(self, "_cine_playing", False):
+                self._stop_cine()
+        except Exception:
+            pass
+
+        # Cancel/ignore any in-flight loader
+        try:
+            self._load_generation = int(getattr(self, "_load_generation", 0)) + 1
+        except Exception:
+            self._load_generation = getattr(self, "_load_generation", 0) + 1
+        try:
+            if self._loader_worker is not None:
+                self._loader_worker.cancel()
+        except Exception:
+            pass
+        try:
+            if self._loader_thread is not None and self._loader_thread.isRunning():
+                self._loader_thread.quit()
+                self._loader_thread.wait(1500)
+        except Exception:
+            pass
+        self._loader_thread = None
+        self._loader_worker = None
+        self._pending_load_count = 0
+        self._pending_errors = []
+        self._last_loaded_image = None
+
+        # Clear manager / current selection
+        try:
+            self.manager = SeriesManager()
+            if hasattr(self, "study_browser") and self.study_browser is not None:
+                self.study_browser.set_manager(self.manager)
+                try:
+                    self.study_browser.refresh()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self._current_series = None
+        self._current_index = 0
+        try:
+            self._pixel_cache.clear()
+        except Exception:
+            self._pixel_cache = OrderedDict()
+
+        # Reset viewport/UI
+        try:
+            self.viewport.clear_image()
+        except Exception:
+            pass
+        try:
+            # Extra safety reset for viewer state.
+            self.viewport.image = None
+            self.viewport.measurements = []
+            self.viewport._draft = None
+            if hasattr(self.viewport, "set_overlay_visible"):
+                self.viewport.set_overlay_visible(True)
+            if hasattr(self.viewport, "_update_overlay"):
+                self.viewport._update_overlay()
+        except Exception:
+            pass
+        try:
+            self.metadata_panel.clear()
+        except Exception:
+            pass
+        try:
+            self.slice_slider.blockSignals(True)
+            self.slice_slider.setEnabled(False)
+            self.slice_slider.setRange(0, 0)
+            self.slice_slider.setValue(0)
+            self.slice_slider.blockSignals(False)
+        except Exception:
+            pass
+        try:
+            self.slice_label.setText("Slice: - / -")
+        except Exception:
+            pass
+        try:
+            self.series_desc_label.setText("No series loaded")
+        except Exception:
+            pass
+        try:
+            self.status_left.setText("Closed current study. Ready to open files.")
+            self.status_pixel.setText("Pixel: -")
+            self.status_zoom.setText("Zoom: 100%")
+        except Exception:
+            pass
+        try:
+            self._mpr2d_volume = None
+            self._mpr2d_series_uid = None
+        except Exception:
+            pass
+        try:
+            self._sync_slice_ui()
+        except Exception:
+            pass
+        # Keep recent store intact (user asked for recent files feature).
+
     # ------------------------------------------------------------------ File actions
     def open_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1034,17 +1584,21 @@ class MainWindow(QMainWindow):
                 if not paths:
                     QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
                     return
+                self._remember_recent(p, "file")
                 self.load_paths(paths)
             else:
+                self._remember_recent(p, "file")
                 self.load_paths([p])
 
     def open_folder_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open Folder Containing DICOM Files", str(Path.home()))
         if folder:
-            paths = collect_dicom_files(Path(folder))
+            p = Path(folder)
+            paths = collect_dicom_files(p)
             if not paths:
                 QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{folder}")
                 return
+            self._remember_recent(p, "folder")
             self.load_paths(paths)
 
     def open_sample(self) -> None:
@@ -1371,7 +1925,7 @@ class MainWindow(QMainWindow):
             old_img.modality_pixels = None
             old_img.pixels_loaded = False
 
-    def _display_image(self, image: DicomImage, reset_view: bool = True) -> None:
+    def _display_image(self, image: DicomImage, reset_view: bool = True, cine_fast: bool = False) -> None:
         try:
             self._ensure_pixels(image)
         except Exception as e:
@@ -1379,53 +1933,71 @@ class MainWindow(QMainWindow):
             return
 
         self.viewport.set_image(image, reset_view=reset_view)
-        self.metadata_panel.set_image(image)
-        self.wl_panel.set_range_from_image(image.min_value, image.max_value)
-        if reset_view:
-            self.wl_panel.set_window_level(image.window_center, image.window_width, emit=False)
+
+        # During cine playback, skip heavy side-panel updates for speed.
+        if not cine_fast:
+            self.metadata_panel.set_image(image)
+            self.wl_panel.set_range_from_image(image.min_value, image.max_value)
+            if reset_view:
+                self.wl_panel.set_window_level(image.window_center, image.window_width, emit=False)
+            else:
+                self.wl_panel.set_window_level(self.viewport._state.window_center, self.viewport._state.window_width, emit=False)
+
+            name = image.patient_name or "Unknown"
+            mod = image.modality or ""
+            desc = image.series_description or image.study_description or ""
+            self.status_left.setText(f"{name}  |  {mod}  |  {desc}  |  {image.path.name}")
+            self.setWindowTitle(f"MedView — {image.path.name}")
+
+            # Update body localizer
+            try:
+                total = len(self._current_series.images) if self._current_series else 1
+                idx = self._current_index if self._current_series else 0
+                desc_text = " ".join([
+                    image.series_description or "",
+                    image.study_description or "",
+                    str(getattr(image.dataset, "ProtocolName", "") or ""),
+                ]).strip()
+                body_part = getattr(image, "body_part_examined", "") or str(getattr(image.dataset, "BodyPartExamined", "") or "")
+                z_positions = None
+                if self._current_series and len(self._current_series.images) > 1:
+                    # Cache to avoid rebuilding every slice change.
+                    cache_key = id(self._current_series)
+                    cached = getattr(self, '_bodyloc_z_cache', None)
+                    if cached and cached.get('key') == cache_key:
+                        z_positions = cached.get('z')
+                    else:
+                        z_positions = []
+                        for im in self._current_series.images:
+                            z = None
+                            try:
+                                ipp = getattr(im.dataset, 'ImagePositionPatient', None)
+                                if ipp is not None and len(ipp) >= 3:
+                                    z = float(ipp[2])
+                            except Exception:
+                                z = None
+                            if z is None:
+                                z = float(im.slice_location) if im.slice_location is not None else 0.0
+                            z_positions.append(z)
+                        self._bodyloc_z_cache = {'key': cache_key, 'z': z_positions}
+                self.body_localizer.set_scan(
+                    body_part=body_part,
+                    description=desc_text,
+                    modality=image.modality or "",
+                    slice_index=idx,
+                    slice_count=total,
+                    z_positions=z_positions,
+                )
+            except Exception:
+                pass
         else:
-            self.wl_panel.set_window_level(self.viewport._state.window_center, self.viewport._state.window_width, emit=False)
-
-        name = image.patient_name or "Unknown"
-        mod = image.modality or ""
-        desc = image.series_description or image.study_description or ""
-        self.status_left.setText(f"{name}  |  {mod}  |  {desc}  |  {image.path.name}")
-        self.setWindowTitle(f"MedView — {image.path.name}")
-
-        # Update body localizer
-        try:
-            total = len(self._current_series.images) if self._current_series else 1
-            idx = self._current_index if self._current_series else 0
-            desc_text = " ".join([
-                image.series_description or "",
-                image.study_description or "",
-                str(getattr(image.dataset, "ProtocolName", "") or ""),
-            ]).strip()
-            body_part = getattr(image, "body_part_examined", "") or str(getattr(image.dataset, "BodyPartExamined", "") or "")
-            z_positions = None
-            if self._current_series and len(self._current_series.images) > 1:
-                z_positions = []
-                for im in self._current_series.images:
-                    z = None
-                    try:
-                        ipp = getattr(im.dataset, 'ImagePositionPatient', None)
-                        if ipp is not None and len(ipp) >= 3:
-                            z = float(ipp[2])
-                    except Exception:
-                        z = None
-                    if z is None:
-                        z = float(im.slice_location) if im.slice_location is not None else 0.0
-                    z_positions.append(z)
-            self.body_localizer.set_scan(
-                body_part=body_part,
-                description=desc_text,
-                modality=image.modality or "",
-                slice_index=idx,
-                slice_count=total,
-                z_positions=z_positions,
-            )
-        except Exception:
-            pass
+            # Minimal status update during cine.
+            try:
+                total = len(self._current_series.images) if self._current_series else 1
+                idx = self._current_index if self._current_series else 0
+                self.status_slice.setText(f"Slice: {idx + 1} / {total}")
+            except Exception:
+                pass
 
 
     def _update_slice_controls(self, count: int, index: int) -> None:
@@ -1453,7 +2025,8 @@ class MainWindow(QMainWindow):
         self.slice_spin.setValue(index + 1)
         self.slice_spin.blockSignals(False)
         self.status_slice.setText(f"Slice: {index + 1} / {len(self._current_series.images)}")
-        self._display_image(self._current_series.images[index], reset_view=False)
+        cine_fast = bool(getattr(self, '_cine_playing', False))
+        self._display_image(self._current_series.images[index], reset_view=False, cine_fast=cine_fast)
 
     def _on_slice_spin_changed(self, value: int) -> None:
         self.slice_slider.setValue(value - 1)
@@ -1506,6 +2079,12 @@ class MainWindow(QMainWindow):
         self.act_cine_toggle.setText("Cine")
         self.act_cine_toggle.setToolTip("Play/Pause cine loop (Space)")
         self.status_left.setText("Cine paused.")
+        # Refresh full panels after fast cine playback.
+        try:
+            if self._current_series and 0 <= self._current_index < len(self._current_series.images):
+                self._display_image(self._current_series.images[self._current_index], reset_view=False, cine_fast=False)
+        except Exception:
+            pass
 
     def _cine_step(self) -> None:
         if not self._current_series or len(self._current_series.images) <= 1:
@@ -1547,6 +2126,74 @@ class MainWindow(QMainWindow):
         }
         self.status_left.setText(labels.get(tool, ""))
 
+    def _propagate_tool_to_segmentation(self, tool: str) -> None:
+        mapping = {
+            "length": "Measure Length",
+            "angle": "Measure Angle",
+            "rect": "Measure Rect ROI",
+            "ellipse": "Measure Ellipse ROI",
+        }
+        mode_name = mapping.get(tool)
+        for name in ("_segmentation_window", "_seg_tab_widget"):
+            w = getattr(self, name, None)
+            if w is None:
+                continue
+            try:
+                # Store external tool so seg views can support Pan/Select/Zoom from main toolbar.
+                if hasattr(w, "set_external_tool"):
+                    w.set_external_tool(tool)
+                else:
+                    setattr(w, "_external_tool", tool)
+                if mode_name and hasattr(w, "mode_combo"):
+                    idx = w.mode_combo.findText(mode_name)
+                    if idx >= 0:
+                        w.mode_combo.setCurrentIndex(idx)
+            except Exception:
+                pass
+        # Also propagate to MPR workstation (pan/select/zoom).
+        try:
+            mpr = getattr(self, "_mpr_dialog", None)
+            if mpr is not None and hasattr(mpr, "set_external_tool"):
+                mpr.set_external_tool(tool)
+        except Exception:
+            pass
+
+    def _active_segmentation_widget(self):
+        # Prefer embedded tab if it's the active center tab.
+        try:
+            if hasattr(self, 'center_tabs') and self.center_tabs.currentIndex() == 2 and getattr(self, '_seg_tab_widget', None) is not None:
+                return self._seg_tab_widget
+        except Exception:
+            pass
+        # Fallback to standalone window if visible
+        try:
+            w = getattr(self, '_segmentation_window', None)
+            if w is not None and w.isVisible():
+                return w
+        except Exception:
+            pass
+        return None
+
+    def _zoom_in_active(self):
+        seg = self._active_segmentation_widget()
+        if seg is not None:
+            try:
+                seg.zoom_views(1.15)
+                return
+            except Exception:
+                pass
+        self.viewport.zoom_in()
+
+    def _zoom_out_active(self):
+        seg = self._active_segmentation_widget()
+        if seg is not None:
+            try:
+                seg.zoom_views(1.0 / 1.15)
+                return
+            except Exception:
+                pass
+        self.viewport.zoom_out()
+
     def _set_tool_by_name(self, tool: str) -> None:
         action_map = {
             "select": self.act_tool_select,
@@ -1563,6 +2210,7 @@ class MainWindow(QMainWindow):
             action.setChecked(True)
         self.viewport.set_tool(tool)
         self.tools_panel.set_active_tool(tool)
+        self._propagate_tool_to_segmentation(tool)
 
     def _on_invert(self) -> None:
         inverted = self.viewport.toggle_invert()
@@ -1574,11 +2222,24 @@ class MainWindow(QMainWindow):
     def _on_fit(self) -> None:
         self.viewport.fit_to_image()
 
+    def _propagate_window_level_to_segmentation(self, wc: float, ww: float) -> None:
+        for name in ("_segmentation_window", "_seg_tab_widget"):
+            w = getattr(self, name, None)
+            if w is None:
+                continue
+            try:
+                if hasattr(w, "set_window_level"):
+                    w.set_window_level(wc, ww, refresh=True)
+            except Exception:
+                pass
+
     def _on_viewport_window_level(self, wc: float, ww: float) -> None:
         self.wl_panel.set_window_level(wc, ww, emit=False)
+        self._propagate_window_level_to_segmentation(wc, ww)
 
     def _on_panel_window_level(self, wc: float, ww: float) -> None:
         self.viewport.set_window_level(wc, ww)
+        self._propagate_window_level_to_segmentation(wc, ww)
 
     def _on_wl_preset_selected(self, index: int) -> None:
         if index < 0 or not hasattr(self, 'wl_preset_combo'):
@@ -1590,6 +2251,7 @@ class MainWindow(QMainWindow):
         try:
             self.viewport.set_window_level(float(wc), float(ww))
             self.wl_panel.set_window_level(float(wc), float(ww), emit=False)
+            self._propagate_window_level_to_segmentation(float(wc), float(ww))
         except Exception:
             pass
 
@@ -1614,6 +2276,76 @@ class MainWindow(QMainWindow):
 
     def open_3d_slicer(self) -> None:
         QMessageBox.information(self, "3D viewer removed", "The VTK 3D viewer section is currently disabled in this build.")
+
+    # ------------------------------------------------------------------ AI service (local MONAI)
+    def _ensure_ai_service_manager(self):
+        mgr = getattr(self, '_ai_service_manager', None)
+        if mgr is None:
+            from .ai.service_manager import AIServiceManager, AIServiceConfig
+            mgr = AIServiceManager(AIServiceConfig(), parent=self)
+            mgr.statusChanged.connect(lambda s: self.status_left.setText(str(s)))
+            mgr.errorReceived.connect(lambda s: self.status_left.setText(f"AI service: {s}"))
+            self._ai_service_manager = mgr
+        return mgr
+
+    def _ai_service_start(self) -> None:
+        try:
+            mgr = self._ensure_ai_service_manager()
+            ok = mgr.start_service()
+            if ok:
+                QMessageBox.information(self, "AI Service", f"AI service start requested on {mgr.config.base_url}.\n\nUse Segmentation > AI tab to refresh models and run jobs.")
+        except Exception as e:
+            QMessageBox.warning(self, "AI Service", str(e))
+
+    def _ai_service_stop(self) -> None:
+        try:
+            mgr = getattr(self, '_ai_service_manager', None)
+            if mgr is None:
+                self.status_left.setText("AI service is not running.")
+                return
+            mgr.stop_service()
+        except Exception as e:
+            QMessageBox.warning(self, "AI Service", str(e))
+
+    def _ai_service_check(self) -> None:
+        # Run in background to avoid freezing UI on timeout.
+        import threading
+        from PySide6.QtCore import QObject, Signal
+        from .ai.client import AIServiceClient, AIClientConfig
+        mgr = self._ensure_ai_service_manager()
+        client = AIServiceClient(AIClientConfig(base_url=mgr.config.base_url))
+
+        class _Emitter(QObject):
+            done = Signal(str)
+            fail = Signal(str)
+
+        emitter = _Emitter(self)
+        emitter.done.connect(lambda msg: QMessageBox.information(self, "AI Service Status", msg))
+        emitter.fail.connect(lambda err: QMessageBox.warning(self, "AI Service Status", f"AI service not reachable.\n\n{err}"))
+        # keep reference until fired
+        self._ai_check_emitter = emitter
+
+        def work():
+            try:
+                health = client.health()
+                system = client.system()
+                gpu = system.get('gpu', {})
+                msg = (
+                    f"Status: {health.get('status')}\n"
+                    f"Service: {health.get('service')} v{health.get('version')}\n"
+                    f"Python: {system.get('python_executable','')} ({system.get('python_version','')})\n"
+                    f"Torch: {system.get('torch_version','not installed')} | MONAI: {system.get('monai_version','not installed')}\n"
+                    f"Device: {gpu.get('selected_device')}\n"
+                    f"CUDA available: {gpu.get('cuda_available')}\n"
+                    f"SimpleITK: {gpu.get('simpleitk_available')}\n"
+                    f"Models dir: {system.get('models_dir','')}\n"
+                    f"Models loaded: {system.get('loaded_models')}"
+                )
+                emitter.done.emit(msg)
+            except Exception as e:
+                emitter.fail.emit(str(e))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def open_segmentation(self) -> None:
         if not self._current_series or len(self._current_series.images) < 2:
@@ -1641,6 +2373,16 @@ class MainWindow(QMainWindow):
             self._pixel_cache_max = old_max
 
         self._segmentation_window = SegmentationDialog(self._current_series.images, parent=self)
+        try:
+            self._segmentation_window.apply_theme(getattr(self, '_theme', 'light'))
+        except Exception:
+            pass
+        # provide geometry for patient-space exports / AI
+        try:
+            self._segmentation_window.geometry = getattr(self, 'geometry', None) or getattr(self.viewer, 'geometry', None)
+            self._segmentation_window.seg_model.spacing_zyx_mm = tuple(float(x) for x in self._segmentation_window._spacing()) if self._segmentation_window.volume is not None else (1.0,1.0,1.0)
+        except Exception:
+            pass
         # carry over existing mask if same shape
         if getattr(self, '_segmentation_mask', None) is not None:
             try:
@@ -1848,6 +2590,10 @@ class MainWindow(QMainWindow):
             self._mpr_placeholder.hide()
 
         self._mpr_dialog = MPRWorkstation(self._current_series.images, parent=self._mpr_tab_container, standalone=False)
+        try:
+            self._mpr_dialog.apply_theme(getattr(self, '_theme', 'light'))
+        except Exception:
+            pass
         self._mpr_tab_layout.addWidget(self._mpr_dialog)
         self.status_left.setText(f"MPR ready ({len(self._current_series.images)} slices). Advanced MPR workstation: linked crosshairs, oblique, slab/MIP/MinIP/AIP, CPR, measurements.")
 
@@ -1887,6 +2633,14 @@ class MainWindow(QMainWindow):
 
         try:
             self._seg_tab_widget = SegmentationDialog(self._current_series.images, parent=self._seg_tab_container, standalone=False)
+            try:
+                self._seg_tab_widget.apply_theme(getattr(self, '_theme', 'light'))
+            except Exception:
+                pass
+            try:
+                self._seg_tab_widget.geometry = getattr(self, 'geometry', None) or getattr(self.viewer, 'geometry', None)
+            except Exception:
+                pass
             # carry over existing mask if same shape
             if getattr(self, '_segmentation_mask', None) is not None and self._seg_tab_widget.volume is not None:
                 m = self._segmentation_mask
@@ -1896,6 +2650,16 @@ class MainWindow(QMainWindow):
                     self._seg_tab_widget._refresh_all()
             self._seg_tab_widget.maskChanged.connect(self._on_segmentation_mask_changed)
             self._seg_tab_layout.addWidget(self._seg_tab_widget)
+            # Ensure views render after layout settles (initial refresh may happen before widget has final size).
+            try:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, self._seg_tab_widget._safe_initial_refresh)
+                QTimer.singleShot(120, self._seg_tab_widget._safe_initial_refresh)
+            except Exception:
+                try:
+                    self._seg_tab_widget._refresh_all()
+                except Exception:
+                    pass
             self.status_left.setText(f"Segmentation ready ({len(self._current_series.images)} slices). Use threshold/region grow and 3D preview.")
         except Exception as e:
             self._seg_tab_widget = None
@@ -1916,16 +2680,31 @@ class MainWindow(QMainWindow):
         if not urls:
             return
         paths: list[Path] = []
+        recent_recorded: set[str] = set()
         for url in urls:
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
                 name = p.name.lower()
                 if p.is_dir():
-                    paths.extend(collect_dicom_files(p))
+                    collected = collect_dicom_files(p)
+                    paths.extend(collected)
+                    key = str(p.resolve())
+                    if collected and key not in recent_recorded:
+                        self._remember_recent(p, "folder")
+                        recent_recorded.add(key)
                 elif name.endswith(".zip") or name == "dicomdir":
-                    paths.extend(collect_dicom_files(p))
+                    collected = collect_dicom_files(p)
+                    paths.extend(collected)
+                    key = str(p.resolve())
+                    if collected and key not in recent_recorded:
+                        self._remember_recent(p, "file")
+                        recent_recorded.add(key)
                 else:
                     paths.append(p)
+                    key = str(p.resolve())
+                    if key not in recent_recorded:
+                        self._remember_recent(p, "file")
+                        recent_recorded.add(key)
         if paths:
             self.load_paths(paths)
         event.acceptProposedAction()

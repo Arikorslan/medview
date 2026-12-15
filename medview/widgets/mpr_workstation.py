@@ -80,6 +80,13 @@ class MPRViewport(QWidget):
         self._measurements: list[MPRMeasurement] = []
         self._cpr_points: list[np.ndarray] = []
         self._show_crosshair = True
+        # pan/zoom
+        self._zoom_factor = 1.0
+        self._pan_x = 0
+        self._pan_y = 0
+        self._panning = False
+        self._pan_last = None
+        self._external_tool = "select"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
@@ -111,6 +118,9 @@ class MPRViewport(QWidget):
         self.info_label = QLabel("")
         self.info_label.setStyleSheet("color: #89a0b5; font-size: 11px;")
         layout.addWidget(self.info_label)
+
+    def set_external_tool(self, tool: str) -> None:
+        self._external_tool = str(tool or 'select')
 
     def set_plane(self, plane: PlaneState) -> None:
         self._plane = plane
@@ -167,9 +177,35 @@ class MPRViewport(QWidget):
             self._display_rect = None
             return
         target = self.image_label.size()
-        scaled = self._pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        xoff = (self.image_label.width() - scaled.width()) // 2
-        yoff = (self.image_label.height() - scaled.height()) // 2
+        if target.width() <= 1 or target.height() <= 1:
+            return
+        # Respect physical spacing so views are not stretched (e.g. anisotropic slice spacing).
+        spacing_u = 1.0
+        spacing_v = 1.0
+        try:
+            if self._plane is not None:
+                spacing_u = float(getattr(self._plane, 'spacing_u', 1.0) or 1.0)
+                spacing_v = float(getattr(self._plane, 'spacing_v', 1.0) or 1.0)
+        except Exception:
+            spacing_u, spacing_v = 1.0, 1.0
+        if spacing_u <= 0: spacing_u = 1.0
+        if spacing_v <= 0: spacing_v = 1.0
+
+        phys_w = max(1.0, float(self._pixmap.width()) * spacing_u)
+        phys_h = max(1.0, float(self._pixmap.height()) * spacing_v)
+        base_scale = min(target.width() / phys_w, target.height() / phys_h)
+        zf = max(0.2, min(10.0, float(getattr(self, '_zoom_factor', 1.0))))
+        disp_w = max(1, int(round(phys_w * base_scale * zf)))
+        disp_h = max(1, int(round(phys_h * base_scale * zf)))
+        scaled = self._pixmap.scaled(disp_w, disp_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+        max_pan_x = max(0, (scaled.width() - target.width()) // 2 + 80)
+        max_pan_y = max(0, (scaled.height() - target.height()) // 2 + 80)
+        self._pan_x = max(-max_pan_x, min(max_pan_x, int(getattr(self, '_pan_x', 0))))
+        self._pan_y = max(-max_pan_y, min(max_pan_y, int(getattr(self, '_pan_y', 0))))
+
+        xoff = (self.image_label.width() - scaled.width()) // 2 + self._pan_x
+        yoff = (self.image_label.height() - scaled.height()) // 2 + self._pan_y
         self._display_rect = (xoff, yoff, scaled.width(), scaled.height())
 
         pm = QPixmap(scaled)
@@ -226,7 +262,17 @@ class MPRViewport(QWidget):
             self._draw_measurement(p, scaled, draft, QColor(255, 220, 80))
 
         p.end()
-        self.image_label.setPixmap(pm)
+
+        # Composite to label-sized canvas when zoomed/panned.
+        if abs(zf - 1.0) > 1e-3 or self._pan_x != 0 or self._pan_y != 0 or pm.size() != target:
+            canvas = QPixmap(target)
+            canvas.fill(QColor(0, 0, 0))
+            qp = QPainter(canvas)
+            qp.drawPixmap(xoff, yoff, pm)
+            qp.end()
+            self.image_label.setPixmap(canvas)
+        else:
+            self.image_label.setPixmap(pm)
 
     def _uv_to_screen_on_pixmap(self, u: float, v: float, pm: QPixmap) -> Optional[QPoint]:
         if self._image_shape[1] <= 0 or self._image_shape[0] <= 0:
@@ -273,7 +319,61 @@ class MPRViewport(QWidget):
             if et == event.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.doubleClicked.emit()
                 return True
+
+            # Wheel zoom (Ctrl+wheel) / keep wheel for future scroll; for now Ctrl+wheel zoom.
+            if et == event.Type.Wheel:
+                try:
+                    delta = event.angleDelta().y()
+                except Exception:
+                    delta = 0
+                if delta != 0:
+                    try:
+                        mods = event.modifiers()
+                    except Exception:
+                        mods = Qt.KeyboardModifier.NoModifier
+                    if mods & Qt.KeyboardModifier.ControlModifier:
+                        factor = 1.15 if delta > 0 else (1.0 / 1.15)
+                        self._zoom_factor = max(0.2, min(10.0, float(getattr(self, '_zoom_factor', 1.0)) * factor))
+                        self._update_scaled()
+                        return True
+                # Let parent handle normal wheel (scrolling is handled by sliders in MPR UI).
+                return False
+
+            # Middle-mouse pan.
+            if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.MiddleButton:
+                self._panning = True
+                try:
+                    self._pan_last = event.position().toPoint()
+                except Exception:
+                    self._pan_last = event.pos()
+                return True
+            if et == event.Type.MouseMove and getattr(self, '_panning', False):
+                try:
+                    pos = event.position().toPoint()
+                except Exception:
+                    pos = event.pos()
+                last = getattr(self, '_pan_last', None)
+                if last is not None:
+                    d = pos - last
+                    self._pan_x = int(getattr(self, '_pan_x', 0)) + int(d.x())
+                    self._pan_y = int(getattr(self, '_pan_y', 0)) + int(d.y())
+                    self._pan_last = pos
+                    self._update_scaled()
+                return True
+            if et == event.Type.MouseButtonRelease and event.button() == Qt.MouseButton.MiddleButton:
+                self._panning = False
+                self._pan_last = None
+                return True
+
             if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                # Pan tool (from main toolbar)
+                if str(getattr(self, '_external_tool', 'select')) == 'pan':
+                    self._panning = True
+                    try:
+                        self._pan_last = event.position().toPoint()
+                    except Exception:
+                        self._pan_last = event.pos()
+                    return True
                 self._dragging = True
                 self._handle_click(event)
                 return True
@@ -284,9 +384,17 @@ class MPRViewport(QWidget):
                     pt = self._plane.patient_at(uv[0], uv[1])
                     self.mouseMoved.emit(self.plane_name, pt)
                 if self._dragging and self._measure_mode in ("none",):
-                    self._handle_drag(event)
+                    # If pan tool is active, pan instead of crosshair drag.
+                    if str(getattr(self, '_external_tool', 'select')) == 'pan':
+                        # (handled by panning state)
+                        pass
+                    else:
+                        self._handle_drag(event)
                 return True
             if et == event.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                if getattr(self, '_panning', False):
+                    self._panning = False
+                    self._pan_last = None
                 self._dragging = False
                 return True
         return super().eventFilter(obj, event)
@@ -683,9 +791,102 @@ class MPRWorkstation(QWidget):
         root.addWidget(bottom)
 
         self._right_tabs = tabs
-        self.setStyleSheet("""
-            QFrame#mprBottom { background: #0f1822; border: 1px solid #2a3a4c; border-radius: 4px; }
-        """)
+        self._theme = "light"
+        self.apply_theme("light")
+
+    def apply_theme(self, theme: str) -> None:
+        """Apply dark/light theme. DICOM image viewports remain dark."""
+        self._theme = "light" if str(theme).lower() == "light" else "dark"
+        dark = self._theme == "dark"
+        if dark:
+            self.setStyleSheet("""
+                QWidget { background-color: #2f333b; color: #e4e8ee; font-size: 12px; }
+                QLabel { background: transparent; color: #e4e8ee; }
+                QFrame#mprBottom { background: #2a2e36; border: 1px solid #596373; border-radius: 4px; }
+                QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #272b32; color: #e6eaef; border: 1px solid #5f6978; border-radius: 4px; padding: 4px 6px; }
+                QPushButton { background: #3d4450; color: #e6eaef; border: 1px solid #6a7585; border-radius: 4px; padding: 6px 10px; }
+                QPushButton:hover { background: #4a5260; border-color: #8ab7e6; }
+                QSlider::groove:horizontal { height: 5px; background: #5e6875; border-radius: 2px; }
+                QSlider::handle:horizontal { background: #f3f7fb; border: 2px solid #7fb2e8; width: 12px; margin: -5px 0; border-radius: 7px; }
+                QTextEdit, QPlainTextEdit { background: #272b32; color: #e4e8ee; border: 1px solid #5f6978; }
+                QCheckBox { color: #e4e8ee; }
+                QGroupBox { border: 1px solid #5d6776; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: 600; background-color: #2b2f37; }
+                QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #e9edf2; }
+                QScrollArea { background: #2f333b; border: none; }
+            """)
+            sub_c = "#e3e8ee"; muted = "#c5ced8"; hint = "#b7c2cf"; pos_c = "#d2deea"
+        else:
+            # Light "old skool" style: only DICOM image areas stay dark.
+            self.setStyleSheet("""
+                QWidget { background-color: #f5f7fa; color: #1f2a33; font-size: 12px; }
+                QLabel { background: transparent; color: #1f2a33; }
+                QFrame#mprBottom { background: #eef2f6; border: 1px solid #ccd7e3; border-radius: 4px; }
+                QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #ffffff; color: #1f2a33; border: 1px solid #bfcad7; border-radius: 4px; padding: 4px 6px; }
+                QPushButton { background: #f2f5f8; color: #1f2a33; border: 1px solid #bfcad7; border-radius: 4px; padding: 6px 10px; }
+                QPushButton:hover { background: #e6eef8; border-color: #4a90e2; }
+                QSlider::groove:horizontal { height: 5px; background: #c8d5e3; border-radius: 2px; }
+                QSlider::handle:horizontal { background: #ffffff; border: 2px solid #4a90e2; width: 12px; margin: -5px 0; border-radius: 7px; }
+                QTextEdit, QPlainTextEdit { background: #ffffff; color: #1f2a33; border: 1px solid #bfcad7; }
+                QCheckBox { color: #1f2a33; }
+                QGroupBox { border: 1px solid #ccd7e3; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: 600; background-color: #fbfcfe; }
+                QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #243242; }
+                QScrollArea { background: #f5f7fa; border: none; }
+            """)
+            sub_c = "#243242"; muted = "#5f6f82"; hint = "#6b7c90"; pos_c = "#4f6b86"
+
+        # DICOM image viewports remain dark.
+        for view in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+            if view is None:
+                continue
+            try:
+                view.image_label.setStyleSheet("background: #000; border: 1px solid #3a3a3a;")
+                view.title_label.setStyleSheet(f"font-weight: 700; color: {sub_c}; font-size: 12px; background: transparent;")
+                view.pos_label.setStyleSheet(f"color: {pos_c}; font-size: 11px; background: transparent;")
+                view.hint_label.setStyleSheet(f"color: {hint}; font-size: 10px; margin-left: 8px; background: transparent;")
+                view.info_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+            except Exception:
+                pass
+
+        # Best-effort fix for other hardcoded dark label colors.
+        dark_to_light = {
+            '#e8f3ff': '#1f2a33',
+            '#d7ecff': sub_c,
+            '#9aa3af': muted,
+            '#89a0b5': muted,
+            '#6f8498': hint,
+            '#8fb6d8': pos_c,
+            '#c8d8e8': '#334455',
+            '#dce7f2': '#1f2a33',
+        }
+        if not dark:
+            try:
+                from PySide6.QtWidgets import QLabel as _QLabel
+                for lbl in self.findChildren(_QLabel):
+                    ss = lbl.styleSheet()
+                    if not ss or 'background: #000' in ss or 'background:#000' in ss:
+                        continue
+                    new_ss = ss
+                    for old_c, new_c in dark_to_light.items():
+                        new_ss = new_ss.replace(old_c, new_c)
+                    if new_ss != ss:
+                        lbl.setStyleSheet(new_ss)
+            except Exception:
+                pass
+        else:
+            try:
+                from PySide6.QtWidgets import QLabel as _QLabel
+                light_to_dark = {v: k for k, v in dark_to_light.items() if k != v}
+                for lbl in self.findChildren(_QLabel):
+                    ss = lbl.styleSheet()
+                    if not ss or 'background: #000' in ss or 'background:#000' in ss:
+                        continue
+                    new_ss = ss
+                    for old_c, new_c in light_to_dark.items():
+                        new_ss = new_ss.replace(old_c, new_c)
+                    if new_ss != ss:
+                        lbl.setStyleSheet(new_ss)
+            except Exception:
+                pass
 
     def _wrap_slider(self, slider: QSlider, label: QLabel) -> QWidget:
         w = QWidget()
@@ -696,6 +897,32 @@ class MPRWorkstation(QWidget):
         label.setMinimumWidth(62)
         l.addWidget(label)
         return w
+
+    def _plane_name_from_normal(self, normal) -> str:
+        try:
+            a = np.abs(np.asarray(normal, dtype=float)).reshape(3)
+            idx = int(np.argmax(a))
+            return ['Sagittal', 'Coronal', 'Axial'][idx]
+        except Exception:
+            return ''
+
+    def _update_view_orientation_labels(self):
+        g = getattr(self, '_geometry', None)
+        if g is None:
+            return
+        try:
+            axial_name = self._plane_name_from_normal(g.slice_dir)
+            coronal_name = self._plane_name_from_normal(g.col_dir)
+            sagittal_name = self._plane_name_from_normal(g.row_dir)
+            # Update display labels only (internal keys remain axial/coronal/sagittal)
+            if axial_name and hasattr(self.axial, 'title_label'):
+                self.axial.title_label.setText(axial_name)
+            if coronal_name and hasattr(self.coronal, 'title_label'):
+                self.coronal.title_label.setText(coronal_name)
+            if sagittal_name and hasattr(self.sagittal, 'title_label'):
+                self.sagittal.title_label.setText(sagittal_name)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ volume/engine
     def _build_volume(self) -> None:
@@ -721,6 +948,7 @@ class MPRWorkstation(QWidget):
         self._volume = volume
         self._geometry = geometry
         self.engine = MPREngine(volume, geometry)
+        self._update_view_orientation_labels()
 
         # Initial W/L from middle slice
         mid = filtered[len(filtered) // 2]
@@ -964,6 +1192,15 @@ class MPRWorkstation(QWidget):
         self.engine.crosshair_patient = np.asarray(patient_point, dtype=np.float64)
         self._sync_slice_sliders()
         self._schedule_refresh(immediate=False)
+
+    def set_external_tool(self, tool: str) -> None:
+        self._external_tool = str(tool or 'select')
+        for v in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+            if v is not None and hasattr(v, 'set_external_tool'):
+                try:
+                    v.set_external_tool(tool)
+                except Exception:
+                    pass
 
     def _toggle_right_panel(self, checked: bool):
         if hasattr(self, '_right_panel') and self._right_panel is not None:

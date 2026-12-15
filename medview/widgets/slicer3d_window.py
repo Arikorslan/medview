@@ -326,19 +326,117 @@ class Slicer3DWindow(QWidget):
         self._refresh_all()
         self._init_3d()
 
-        self._apply_style()
+        self._theme = "light"
+        self.apply_theme("light")
 
     def _apply_style(self) -> None:
-        self.setStyleSheet("""
-            QWidget { background-color: #11161c; color: #dce7f2; font-size: 12px; }
-            QLabel { background: transparent; }
-            QSlider::groove:horizontal { height: 5px; background: #344454; border-radius: 2px; }
-            QSlider::handle:horizontal { background: #d7ecff; border: 2px solid #4ea1ff; width: 12px; margin: -5px 0; border-radius: 7px; }
-            QComboBox, QSpinBox { background: #0f141a; color: #dce7f2; border: 1px solid #344454; border-radius: 4px; padding: 4px 6px; }
-            QPushButton { background: #1f2b38; color: #e4eef8; border: 1px solid #3a4f66; border-radius: 4px; padding: 6px 10px; }
-            QPushButton:hover { background: #2a3a4d; border-color: #5ea8f0; }
-            QSplitter::handle { background: #243241; }
-        """)
+        # Backward-compatible name.
+        self.apply_theme(getattr(self, "_theme", "light"))
+
+    def apply_theme(self, theme: str) -> None:
+        """Apply dark/light theme. DICOM/3D image areas remain dark."""
+        self._theme = "light" if str(theme).lower() == "light" else "dark"
+        dark = self._theme == "dark"
+        if dark:
+            self.setStyleSheet("""
+                QWidget { background-color: #2f333b; color: #e4e8ee; font-size: 12px; }
+                QLabel { background: transparent; color: #e4e8ee; }
+                QSlider::groove:horizontal { height: 5px; background: #5e6875; border-radius: 2px; }
+                QSlider::handle:horizontal { background: #f3f7fb; border: 2px solid #7fb2e8; width: 12px; margin: -5px 0; border-radius: 7px; }
+                QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #272b32; color: #e6eaef; border: 1px solid #5f6978; border-radius: 4px; padding: 4px 6px; }
+                QPushButton { background: #3d4450; color: #e6eaef; border: 1px solid #6a7585; border-radius: 4px; padding: 6px 10px; }
+                QPushButton:hover { background: #4a5260; border-color: #8ab7e6; }
+                QSplitter::handle { background: #596373; }
+                QGroupBox { border: 1px solid #5d6776; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: 600; background-color: #2b2f37; }
+                QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #f5f7fa; }
+                QTextEdit, QPlainTextEdit { background: #272b32; color: #e4e8ee; border: 1px solid #5f6978; }
+                QScrollArea { background: #2f333b; border: none; }
+            """)
+            muted = "#c5ced8"; sub_c = "#e3e8ee"; hint = "#b7c2cf"; info_c = "#dbe2ea"; pos_c = "#d2deea"; coord_c = "#c5dbf5"
+            panel_bg = "#2b2f37"; panel_border = "#596373"
+        else:
+            self.setStyleSheet("""
+                QWidget { background-color: #f5f7fa; color: #1f2a33; font-size: 12px; }
+                QLabel { background: transparent; color: #1f2a33; }
+                QSlider::groove:horizontal { height: 5px; background: #c8d5e3; border-radius: 2px; }
+                QSlider::handle:horizontal { background: #ffffff; border: 2px solid #4a90e2; width: 12px; margin: -5px 0; border-radius: 7px; }
+                QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #ffffff; color: #1f2a33; border: 1px solid #bfcad7; border-radius: 4px; padding: 4px 6px; }
+                QPushButton { background: #f2f5f8; color: #1f2a33; border: 1px solid #bfcad7; border-radius: 4px; padding: 6px 10px; }
+                QPushButton:hover { background: #e6eef8; border-color: #4a90e2; }
+                QSplitter::handle { background: #ccd7e3; }
+                QGroupBox { border: 1px solid #ccd7e3; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: 600; background-color: #fbfcfe; }
+                QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #243242; }
+                QTextEdit, QPlainTextEdit { background: #ffffff; color: #1f2a33; border: 1px solid #bfcad7; }
+                QScrollArea { background: #f5f7fa; border: none; }
+            """)
+            muted = "#5f6f82"; sub_c = "#243242"; hint = "#6b7c90"; info_c = "#44566b"; pos_c = "#4f6b86"; coord_c = "#2f5f8f"
+            panel_bg = "#fbfcfe"; panel_border = "#ccd7e3"
+
+        # Keep DICOM/volume viewports dark.
+        for view in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None), getattr(self, 'volume_view', None)):
+            if view is None:
+                continue
+            try:
+                view.image_label.setStyleSheet("background: #000; border: 1px solid #3a3a3a;")
+                if hasattr(view, 'title_label'):
+                    view.title_label.setStyleSheet(f"font-weight: 700; color: {sub_c}; font-size: 12px; background: transparent;")
+                if hasattr(view, 'pos_label'):
+                    view.pos_label.setStyleSheet(f"color: {pos_c}; font-size: 11px; background: transparent;")
+                if hasattr(view, 'hint_label'):
+                    view.hint_label.setStyleSheet(f"color: {hint}; font-size: 10px; margin-left: 8px; background: transparent;")
+                if hasattr(view, 'info_label'):
+                    view.info_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+                if hasattr(view, 'index_label'):
+                    view.index_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+            except Exception:
+                pass
+
+        # Side panel
+        try:
+            if hasattr(self, 'info_text'):
+                self.info_text.setStyleSheet(f"color: {info_c}; font-size: 11px; background: transparent;")
+            if hasattr(self, 'seg_info'):
+                self.seg_info.setStyleSheet(f"color: {info_c}; font-size: 11px; background: transparent;")
+            if hasattr(self, 'coord_label'):
+                self.coord_label.setStyleSheet(f"color: {coord_c}; font-size: 11px; background: transparent;")
+            if hasattr(self, 'status'):
+                self.status.setStyleSheet(f"color: {muted}; padding: 4px; background: transparent;")
+        except Exception:
+            pass
+
+        # Best-effort update for hardcoded label colors.
+        dark_to_light = {
+            '#e8f3ff': '#1f2a33',
+            '#d7ecff': sub_c,
+            '#9fb3c8': muted,
+            '#8fb6d8': pos_c,
+            '#89a0b5': muted,
+            '#6f8498': hint,
+            '#b8c8d8': info_c,
+            '#9fd0ff': coord_c,
+        }
+        try:
+            from PySide6.QtWidgets import QLabel as _QLabel, QFrame as _QFrame
+            for lbl in self.findChildren(_QLabel):
+                ss = lbl.styleSheet()
+                if not ss or 'background: #000' in ss or 'background:#000' in ss:
+                    continue
+                new_ss = ss
+                mapping = dark_to_light if not dark else {v: k for k, v in dark_to_light.items() if k != v}
+                for old_c, new_c in mapping.items():
+                    new_ss = new_ss.replace(old_c, new_c)
+                if new_ss != ss:
+                    lbl.setStyleSheet(new_ss)
+            for frm in self.findChildren(_QFrame):
+                ss = frm.styleSheet()
+                if not ss:
+                    continue
+                if '#151a20' in ss or '#263241' in ss or panel_bg in ss or panel_border in ss:
+                    # normalize side panel style
+                    if 'background:' in ss or 'background-color:' in ss:
+                        frm.setStyleSheet(f"QFrame {{ background: {panel_bg}; border: 1px solid {panel_border}; border-radius: 6px; }} QLabel {{ border: none; background: transparent; }}")
+        except Exception:
+            pass
 
     def _current_crosshair_zyx(self) -> tuple[int, int, int]:
         if self.volume is None:

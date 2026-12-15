@@ -1,24 +1,57 @@
-# Build MedView as a Windows EXE (Nuitka)
+# MedView Compile / Build Guide (Nuitka)
 
-This project is set up to build a standalone Windows application with **Nuitka**.
+This guide explains how to compile MedView into a standalone desktop application using **Nuitka**.
 
-> Note: a Windows `.exe` must be built on Windows (Nuitka compiles for the host OS). Building from this Linux workspace produces a Linux binary instead.
+> **Important:** A Windows `.exe` must be built **on Windows**. Building on Linux/macOS produces a Linux/macOS binary. This Linux workspace cannot produce a Windows `.exe`.
 
-## 1) Prerequisites (Windows)
+## 1) Prerequisites
 
-- Python 3.10+ (3.11/3.12 recommended)
-- A C compiler (Nuitka will prompt to download MSVC/MinGW if needed)
-- Project dependencies:
+### Windows (for MedView.exe)
+- **Python 3.10+** (3.11/3.12 recommended)
+- **pip** (latest)
+- **C compiler** (Nuitka can download MSVC/MinGW automatically if prompted)
+- Enough disk space (Nuitka builds can use several GB temporarily)
 
+### All platforms
+- Project source (folder containing `run.py`, `requirements.txt`, `medview/`)
+- Internet access for first-time dependency downloads
+
+## 2) Set up the build environment
+
+Open a terminal in the project root (where `run.py` is).
+
+### Windows (CMD)
 ```bat
+python -m venv .venv
+.venv\Scripts\activate
 python -m pip install -U pip
 python -m pip install -r requirements.txt
 python -m pip install -U nuitka ordered-set zstandard
 ```
 
-## 2) Build a standalone one-file EXE
+### Windows (PowerShell)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -U pip
+python -m pip install -r requirements.txt
+python -m pip install -U nuitka ordered-set zstandard
+```
 
-From the project root (the folder containing `run.py`):
+### Linux (for a Linux binary)
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip
+python -m pip install -r requirements.txt
+python -m pip install -U nuitka ordered-set zstandard
+# Nuitka on Linux may also require: patchelf ccache (distro packages)
+# Ubuntu/Debian: sudo apt-get install -y patchelf ccache
+```
+
+## 3) Compile (Windows) — one-file EXE
+
+### Option A: build script (recommended)
 
 **CMD:**
 ```bat
@@ -30,7 +63,26 @@ build_windows_nuitka.cmd
 powershell -ExecutionPolicy Bypass -File .\build_windows_nuitka.ps1
 ```
 
-Output:
+### Option B: manual Nuitka command
+
+```bat
+python -m nuitka ^
+  --standalone ^
+  --onefile ^
+  --enable-plugin=pyside6 ^
+  --windows-console-mode=disable ^
+  --windows-icon-from-ico=medview\resources\app_icon.ico ^
+  --include-data-dir=medview\resources=medview\resources ^
+  --include-data-dir=sample_data=sample_data ^
+  --include-package=medview ^
+  --include-package-data=medview ^
+  --output-dir=build ^
+  --output-filename=MedView.exe ^
+  --assume-yes-for-downloads ^
+  run.py
+```
+
+### Output
 - `build\MedView.exe`
 
 The EXE is built with:
@@ -38,34 +90,66 @@ The EXE is built with:
 - GUI mode (no console window)
 - App icon: `medview/resources/app_icon.ico`
 - Bundled resources: `medview/resources`, `sample_data`
+- Included packages: `medview`, `pydicom`, `numpy` (and optional `pynetdicom` if installed)
 
-## 3) Optional: build a standalone folder (instead of onefile)
+## 4) Optional: standalone folder build (easier to debug)
 
-Edit the build script and remove `--onefile` (keep `--standalone`). Folder builds start faster and can be easier to debug.
+Remove `--onefile` (keep `--standalone`) in the build script/command.
 
-## 4) Make an installable Windows installer (optional)
+Pros:
+- faster startup
+- easier to inspect missing files
+- less likely to trigger antivirus false positives
+
+Output will be a folder under `build\` containing `MedView.exe` and dependencies.
+
+## 5) Optional: Windows installer (Inno Setup)
 
 After building `build\MedView.exe`:
 
 1. Install [Inno Setup](https://jrsoftware.org/isinfo.php)
-2. Open `installer_windows.iss` in Inno Setup
+2. Open `installer_windows.iss`
 3. Compile
 
 Output:
 - `build\installer\MedView-Setup-0.2.0.exe`
 
-## 5) Linux build (optional)
+## 6) Linux build (optional)
 
 ```bash
-python3 -m pip install -U nuitka ordered-set zstandard
 bash build_linux_nuitka.sh
 ```
 
 Output:
 - `build/MedView`
 
-## Notes
+Notes:
+- Install `patchelf` if Nuitka reports it missing.
+- The produced binary is for Linux, not Windows.
 
-- For a true Windows installer/signing workflow, build on a Windows machine (or CI runner) with code signing configured.
-- If Nuitka asks to download a dependency (e.g. Dependency Walker / C compiler), allow it (`--assume-yes-for-downloads` is already set).
-- If your antivirus flags a freshly built onefile EXE, prefer the standalone-folder build or sign the executable.
+## 7) What to test after compiling
+
+- App launches (no console window)
+- Open a DICOM file/folder/ZIP/DICOMDIR
+- W/L, pan, zoom, measurements
+- MPR tab (axial/coronal/sagittal)
+- Segmentation tab (draw/rotate/flip, export mask)
+- PACS dialog opens (if `pynetdicom` installed)
+- AI service panel opens (AI service itself runs as separate Python process; see `AI_SERVICE.md`)
+
+## 8) Troubleshooting
+
+- **Nuitka asks to download a compiler/tool:** allow it (`--assume-yes-for-downloads` is already set in scripts).
+- **Missing module at runtime:** add `--include-package=<module>` to the build command.
+- **Antivirus flags onefile EXE:** use standalone-folder build or sign the executable.
+- **Build is slow:** use `ccache` (Linux) or keep the Nuitka cache between builds.
+- **`patchelf` missing (Linux):** install it via your distro package manager.
+- **AI service not included in EXE:** by design the AI service is a separate local Python service/process; run it from a Python environment (`.venv-ai`) as documented in `SETUP_ENVIRONMENT.md` / `AI_SERVICE.md`.
+
+## 9) Source/package verification (this workspace)
+
+Before building, you can sanity-check the source compiles:
+
+```bash
+python -m py_compile run.py medview/main_window.py medview/widgets/segmentation_dialog.py medview/widgets/mpr_workstation.py
+```

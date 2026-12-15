@@ -209,12 +209,73 @@ def collect_dicom_files(root: Path) -> list[Path]:
     return files
 
 
+def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 20000, max_total_bytes: int = 2 * 1024 * 1024 * 1024) -> None:
+    """Safely extract a ZIP file, preventing zip-slip/path traversal and basic zip bombs."""
+    extract_dir = Path(extract_dir).resolve()
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    file_count = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"ZIP contains too many entries ({len(infos)} > {max_files})")
+        for info in infos:
+            name = info.filename or ""
+            # Reject absolute paths and drive-letter style paths.
+            if name.startswith("/") or name.startswith("\\"):
+                raise ValueError(f"Unsafe ZIP entry (absolute path): {name!r}")
+            # Normalize and ensure target stays within extract_dir.
+            target = (extract_dir / name).resolve()
+            try:
+                target.relative_to(extract_dir)
+            except Exception:
+                raise ValueError(f"Unsafe ZIP entry (path traversal): {name!r}")
+            # Skip directory entries after validation.
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            # Best-effort symlink rejection (Unix symlink mode in external attrs).
+            mode = (int(getattr(info, 'external_attr', 0) or 0) >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"Unsafe ZIP entry (symlink): {name!r}")
+            file_count += 1
+            if file_count > max_files:
+                raise ValueError(f"ZIP contains too many files ({file_count} > {max_files})")
+            # Guard against absurd declared sizes (zip bomb / corrupted metadata).
+            declared = int(getattr(info, "file_size", 0) or 0)
+            if declared < 0:
+                raise ValueError(f"Unsafe ZIP entry size: {name!r}")
+            total_bytes += declared
+            if total_bytes > max_total_bytes:
+                raise ValueError("ZIP extracted size exceeds safety limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Extract file contents ourselves (no extractall).
+            with zf.open(info, "r") as src, open(target, "wb") as out:
+                remaining = max_total_bytes - (total_bytes - declared)
+                written = 0
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max(0, declared) + (1024 * 1024) and declared > 0:
+                        # Allow small metadata mismatch, but not huge overrun.
+                        pass
+                    if (total_bytes - declared + written) > max_total_bytes:
+                        raise ValueError("ZIP extracted size exceeds safety limit")
+                    out.write(chunk)
+                # adjust total_bytes to actual bytes when declaration was missing/underreported
+                if declared == 0:
+                    total_bytes += written
+                elif written != declared:
+                    total_bytes += (written - declared)
+
+
 def _collect_from_zip(zip_path: Path) -> list[Path]:
     """Extract ZIP to a temp directory and collect DICOM files."""
     extract_dir = Path(tempfile.mkdtemp(prefix="medview_zip_"))
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
+        _safe_extract_zip(zip_path, extract_dir)
     except Exception:
         return []
     files: list[Path] = []

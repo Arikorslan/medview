@@ -1,5 +1,159 @@
-"""NIfTI/labelmap export placeholder.
+"""NIfTI labelmap/volume IO.
 
-True NIfTI requires nibabel/SimpleITK. We export NPZ with geometry metadata.
+Uses SimpleITK when available, falls back to nibabel for reading/writing basic NIfTI.
+Preserves spacing/origin/direction when metadata is provided.
 """
-from ...segmentation_model import export_labelmap_nifti_like_npz
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+import json
+import numpy as np
+
+
+def _require_volume(arr: np.ndarray) -> np.ndarray:
+    arr = np.asarray(arr)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected 3D volume (z,y,x), got shape {arr.shape}")
+    return arr
+
+
+def _geometry_to_sitk(geometry: dict | None, shape_zyx: tuple[int, int, int]):
+    spacing_zyx = (1.0, 1.0, 1.0)
+    origin_xyz = (0.0, 0.0, 0.0)
+    direction = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    if geometry:
+        sp = geometry.get("spacing_zyx_mm") or geometry.get("spacing_zyx") or spacing_zyx
+        spacing_zyx = (float(sp[0]), float(sp[1]), float(sp[2]))
+        org = geometry.get("origin_xyz_mm") or geometry.get("origin") or origin_xyz
+        origin_xyz = (float(org[0]), float(org[1]), float(org[2]))
+        rd = geometry.get("row_dir_xyz") or [1.0, 0.0, 0.0]
+        cd = geometry.get("col_dir_xyz") or [0.0, 1.0, 0.0]
+        sd = geometry.get("slice_dir_xyz") or [0.0, 0.0, 1.0]
+        direction = (
+            float(rd[0]), float(rd[1]), float(rd[2]),
+            float(cd[0]), float(cd[1]), float(cd[2]),
+            float(sd[0]), float(sd[1]), float(sd[2]),
+        )
+    spacing_xyz = (float(spacing_zyx[2]), float(spacing_zyx[1]), float(spacing_zyx[0]))
+    return spacing_xyz, origin_xyz, direction
+
+
+def save_nifti(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | None = None, metadata: dict | None = None) -> str:
+    """Save a 3D volume/mask as NIfTI (.nii or .nii.gz)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = _require_volume(volume_zyx)
+
+    # Prefer SimpleITK for correct spacing/origin/direction handling.
+    try:
+        import SimpleITK as sitk  # type: ignore
+        img = sitk.GetImageFromArray(arr.astype(np.float32))
+        spacing_xyz, origin_xyz, direction = _geometry_to_sitk(geometry, arr.shape)
+        img.SetSpacing(spacing_xyz)
+        img.SetOrigin(origin_xyz)
+        img.SetDirection(direction)
+        # Store compact metadata in NIfTI header comments where possible.
+        if metadata:
+            try:
+                img.SetMetaData("medview_metadata_json", json.dumps(metadata))
+            except Exception:
+                pass
+        sitk.WriteImage(img, str(path))
+        return str(path)
+    except Exception:
+        pass
+
+    # Fallback: nibabel (affine approximation)
+    try:
+        import nibabel as nib  # type: ignore
+        # NIfTI expects (x,y,z) data; our array is (z,y,x)
+        data_xyz = np.transpose(arr, (2, 1, 0))
+        affine = np.eye(4, dtype=np.float32)
+        spacing_xyz, origin_xyz, direction = _geometry_to_sitk(geometry, arr.shape)
+        # direction is column vectors for x,y,z axes in LPS/physical space
+        d = np.array(direction, dtype=np.float32).reshape(3, 3)
+        affine[:3, 0] = d[:, 0] * spacing_xyz[0]
+        affine[:3, 1] = d[:, 1] * spacing_xyz[1]
+        affine[:3, 2] = d[:, 2] * spacing_xyz[2]
+        affine[:3, 3] = np.array(origin_xyz, dtype=np.float32)
+        img = nib.Nifti1Image(data_xyz, affine)
+        nib.save(img, str(path))
+        # Sidecar metadata
+        if metadata or geometry:
+            sidecar = {"geometry": geometry, "metadata": metadata}
+            Path(str(path) + ".json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+        return str(path)
+    except Exception as e:
+        raise RuntimeError(f"Cannot save NIfTI (install SimpleITK or nibabel): {e}")
+
+
+def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load NIfTI as (volume_zyx, meta)."""
+    path = Path(path)
+    try:
+        import SimpleITK as sitk  # type: ignore
+        img = sitk.ReadImage(str(path))
+        arr = sitk.GetArrayFromImage(img).astype(np.float32)  # z,y,x
+        spacing_xyz = tuple(float(x) for x in img.GetSpacing())
+        origin_xyz = tuple(float(x) for x in img.GetOrigin())
+        direction = tuple(float(x) for x in img.GetDirection())
+        meta = {
+            "format": "nifti",
+            "path": str(path),
+            "spacing_xyz": list(spacing_xyz),
+            "origin_xyz": list(origin_xyz),
+            "direction": list(direction),
+            "spacing_zyx_mm": [spacing_xyz[2], spacing_xyz[1], spacing_xyz[0]],
+            "origin_xyz_mm": list(origin_xyz),
+        }
+        # recover medview metadata if present
+        try:
+            md = img.GetMetaData("medview_metadata_json")
+            if md:
+                meta["medview_metadata"] = json.loads(md)
+        except Exception:
+            pass
+        return arr, meta
+    except Exception:
+        pass
+
+    try:
+        import nibabel as nib  # type: ignore
+        img = nib.load(str(path))
+        data = np.asarray(img.get_fdata()).astype(np.float32)
+        # (x,y,z) -> (z,y,x)
+        if data.ndim == 3:
+            arr = np.transpose(data, (2, 1, 0))
+        else:
+            arr = data
+        affine = np.asarray(img.affine)
+        spacing_xyz = np.sqrt((affine[:3, :3] ** 2).sum(axis=0)).tolist()
+        origin_xyz = affine[:3, 3].tolist()
+        meta = {
+            "format": "nifti",
+            "path": str(path),
+            "spacing_xyz": [float(x) for x in spacing_xyz],
+            "origin_xyz": [float(x) for x in origin_xyz],
+            "affine": affine.tolist(),
+            "spacing_zyx_mm": [float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0])],
+            "origin_xyz_mm": [float(x) for x in origin_xyz],
+        }
+        sidecar = Path(str(path) + ".json")
+        if sidecar.exists():
+            try:
+                meta["sidecar"] = json.loads(sidecar.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return arr.astype(np.float32), meta
+    except Exception as e:
+        raise RuntimeError(f"Cannot load NIfTI (install SimpleITK or nibabel): {e}")
+
+
+def export_labelmap_nifti(path: str | Path, labels_zyx: np.ndarray, *, geometry: dict | None = None, metadata: dict | None = None) -> str:
+    return save_nifti(path, np.asarray(labels_zyx).astype(np.uint16), geometry=geometry, metadata=metadata)
+
+
+def import_labelmap_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
+    arr, meta = load_nifti(path)
+    return arr.astype(np.int16), meta

@@ -1,5 +1,446 @@
-"""DICOM SEG export placeholder.
+"""DICOM SEG export/import.
 
-A standards-compliant implementation should use highdicom/pydicom-seg and
-preserve source references, FrameOfReferenceUID, and geometry.
+Uses highdicom + pydicom when available. This is a best-effort implementation that
+preserves source references and basic geometry metadata. It should be validated on
+real clinical data/PACS before clinical use.
 """
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+import numpy as np
+
+
+def export_dicom_seg(
+    path: str | Path,
+    labels_zyx: np.ndarray,
+    *,
+    source_datasets: list[Any],
+    label_map: dict[int, str] | None = None,
+    geometry: dict | None = None,
+    series_description: str = "MedView Segmentation",
+) -> str:
+    """Export a 3D labelmap as DICOM SEG.
+
+    `source_datasets` should be pydicom Datasets (or objects with `.dataset`) in the
+    same slice order as `labels_zyx` axis 0.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    labels = np.asarray(labels_zyx)
+    if labels.ndim != 3:
+        raise ValueError(f"Expected 3D labels (z,y,x), got shape {labels.shape}")
+
+    try:
+        import pydicom  # type: ignore
+        import highdicom as hd  # type: ignore
+        from pydicom.sr.codedict import codes  # type: ignore
+    except Exception as e:
+        raise RuntimeError(
+            "DICOM SEG export requires 'highdicom' and 'pydicom'. "
+            f"Install them in the environment (pip install highdicom pydicom). Original error: {e}"
+        )
+
+    # Normalize source datasets
+    src = []
+    for item in source_datasets:
+        ds = getattr(item, "dataset", item)
+        src.append(ds)
+    if not src:
+        raise ValueError("source_datasets is required for DICOM SEG export")
+    if len(src) != labels.shape[0]:
+        # Best effort: if counts mismatch, fail loudly (geometry would be unreliable).
+        raise ValueError(
+            f"Source slice count ({len(src)}) does not match label volume Z ({labels.shape[0]}). "
+            "Provide one source dataset per slice in the same order as the label volume."
+        )
+
+    # Build segment descriptions for labels present.
+    present = [int(v) for v in np.unique(labels) if int(v) != 0]
+    if not present:
+        present = [1]
+    label_map = label_map or {}
+
+    segment_descriptions = []
+    for i, label_val in enumerate(present, start=1):
+        name = label_map.get(label_val, f"Segment {label_val}")
+        # Generic category/type; users should refine for clinical use.
+        try:
+            category = codes.SCT.Tissue
+        except Exception:
+            category = hd.sr.CodedConcept("85756007", "SCT", "Tissue")
+        try:
+            seg_type = codes.SCT.Tissue
+        except Exception:
+            seg_type = hd.sr.CodedConcept("85756007", "SCT", "Tissue")
+        segment_descriptions.append(
+            hd.seg.SegmentDescription(
+                segment_number=i,
+                segment_label=str(name)[:64],
+                segmented_property_category=category,
+                segmented_property_type=seg_type,
+                algorithm_type=hd.seg.SegmentAlgorithmTypeValues.MANUAL,
+            )
+        )
+
+    # Pixel array for highdicom: list/array of per-frame masks or 4D? For binary segments,
+    # highdicom expects (frames, rows, cols) for single segment or (frames, rows, cols) with segment_number mapping.
+    # We'll create a simple multi-segment mask as (num_segments, slices, rows, cols) then pass.
+    mask_4d = np.zeros((len(present), labels.shape[0], labels.shape[1], labels.shape[2]), dtype=np.uint8)
+    for idx, label_val in enumerate(present):
+        mask_4d[idx] = (labels == label_val).astype(np.uint8)
+
+    # highdicom expects pixel_array shaped (slices, rows, cols, segments?) depending on version;
+    # use Segmentation constructor with omit_empty_frames=False for simplicity.
+    try:
+        seg = hd.seg.Segmentation(
+            source_images=src,
+            pixel_array=np.moveaxis(mask_4d, 0, -1).astype(np.uint8),  # (z, y, x, segments)
+            segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
+            segment_descriptions=segment_descriptions,
+            series_instance_uid=hd.UID(),
+            series_number=999,
+            sop_instance_uid=hd.UID(),
+            instance_number=1,
+            manufacturer="MedView",
+            manufacturer_model_name="MedView DICOM Viewer",
+            software_versions="0.2.0",
+            device_serial_number="0000",
+            series_description=series_description,
+            omit_empty_frames=False,
+        )
+        seg.save_as(str(path))
+        return str(path)
+    except Exception as e:
+        # Fallback: try older API shape (frames, rows, cols)
+        try:
+            # One segment only fallback
+            if len(present) == 1:
+                pixel_array = (labels == present[0]).astype(np.uint8)
+            else:
+                # merge into labeled single mask is not standards-correct for BINARY multi-segment;
+                # raise the original error for clarity.
+                raise e
+            seg = hd.seg.Segmentation(
+                source_images=src,
+                pixel_array=pixel_array,
+                segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
+                segment_descriptions=[segment_descriptions[0]],
+                series_instance_uid=hd.UID(),
+                series_number=999,
+                sop_instance_uid=hd.UID(),
+                instance_number=1,
+                manufacturer="MedView",
+                manufacturer_model_name="MedView DICOM Viewer",
+                software_versions="0.2.0",
+                device_serial_number="0000",
+                series_description=series_description,
+            )
+            seg.save_as(str(path))
+            return str(path)
+        except Exception:
+            raise
+
+
+def _safe_float_list(v, n=None):
+    try:
+        out = [float(x) for x in list(v)]
+        if n is not None and len(out) != n:
+            return None
+        return out
+    except Exception:
+        return None
+
+
+def import_dicom_seg(path: str | Path) -> dict[str, Any]:
+    """Import DICOM SEG. Returns dict with label volume and metadata.
+
+    Note: mapping SEG frames back to an arbitrary source volume requires matching
+    referenced SOP Instance UIDs / frame positions. This function returns the raw
+    pixel array and metadata; caller can map to volume.
+    """
+    path = Path(path)
+    try:
+        import pydicom  # type: ignore
+        import highdicom as hd  # type: ignore
+    except Exception as e:
+        raise RuntimeError(
+            "DICOM SEG import requires 'highdicom' and 'pydicom'. "
+            f"Install them in the environment. Original error: {e}"
+        )
+
+    ds = pydicom.dcmread(str(path))
+    seg = hd.seg.Segmentation.from_dataset(ds)
+    # pixel array shape depends; usually (frames, rows, cols) for BINARY
+    arr = np.asarray(seg.pixel_array)
+    num_segments = len(seg.segment_descriptions) if hasattr(seg, 'segment_descriptions') else 1
+    meta = {
+        "format": "dicom_seg",
+        "path": str(path),
+        "num_segments": num_segments,
+        "series_instance_uid": str(getattr(ds, "SeriesInstanceUID", "")),
+        "sop_instance_uid": str(getattr(ds, "SOPInstanceUID", "")),
+        "rows": int(getattr(ds, "Rows", 0) or 0),
+        "cols": int(getattr(ds, "Columns", 0) or 0),
+        "number_of_frames": int(getattr(ds, "NumberOfFrames", 0) or 0),
+        "segments": [],
+        "frame_mapping": [],
+    }
+    try:
+        for sd in seg.segment_descriptions:
+            meta["segments"].append({
+                "segment_number": int(getattr(sd, "segment_number", 0)),
+                "segment_label": str(getattr(sd, "segment_label", "")),
+            })
+    except Exception:
+        pass
+
+    # Best-effort per-frame mapping metadata (referenced SOP/position/segment).
+    try:
+        frames = list(getattr(ds, "PerFrameFunctionalGroupsSequence", []) or [])
+        shared = getattr(ds, "SharedFunctionalGroupsSequence", None)
+        shared_item = shared[0] if shared and len(shared) > 0 else None
+        shared_ori = None
+        shared_pos = None
+        try:
+            if shared_item is not None and hasattr(shared_item, "PlaneOrientationSequence") and shared_item.PlaneOrientationSequence:
+                shared_ori = _safe_float_list(shared_item.PlaneOrientationSequence[0].ImageOrientationPatient, 6)
+        except Exception:
+            shared_ori = None
+        try:
+            if shared_item is not None and hasattr(shared_item, "PlanePositionSequence") and shared_item.PlanePositionSequence:
+                shared_pos = _safe_float_list(shared_item.PlanePositionSequence[0].ImagePositionPatient, 3)
+        except Exception:
+            shared_pos = None
+
+        for i, fr in enumerate(frames):
+            entry: dict[str, Any] = {"frame_index": i}
+            # Segment identification
+            try:
+                if hasattr(fr, "SegmentIdentificationSequence") and fr.SegmentIdentificationSequence:
+                    entry["segment_number"] = int(getattr(fr.SegmentIdentificationSequence[0], "ReferencedSegmentNumber", 0) or 0)
+            except Exception:
+                pass
+            # Referenced source instance/frame
+            try:
+                if hasattr(fr, "DerivationImageSequence") and fr.DerivationImageSequence:
+                    deriv = fr.DerivationImageSequence[0]
+                    if hasattr(deriv, "SourceImageSequence") and deriv.SourceImageSequence:
+                        src = deriv.SourceImageSequence[0]
+                        entry["referenced_sop_instance_uid"] = str(getattr(src, "ReferencedSOPInstanceUID", "") or "")
+                        try:
+                            ref_frames = getattr(src, "ReferencedFrameNumber", None)
+                            if ref_frames is not None:
+                                # may be IS or list
+                                if isinstance(ref_frames, (list, tuple)):
+                                    entry["referenced_frame_numbers"] = [int(x) for x in ref_frames]
+                                else:
+                                    entry["referenced_frame_numbers"] = [int(ref_frames)]
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            # Plane position/orientation
+            try:
+                pos = None
+                ori = None
+                if hasattr(fr, "PlanePositionSequence") and fr.PlanePositionSequence:
+                    pos = _safe_float_list(fr.PlanePositionSequence[0].ImagePositionPatient, 3)
+                if hasattr(fr, "PlaneOrientationSequence") and fr.PlaneOrientationSequence:
+                    ori = _safe_float_list(fr.PlaneOrientationSequence[0].ImageOrientationPatient, 6)
+                if pos is None:
+                    pos = shared_pos
+                if ori is None:
+                    ori = shared_ori
+                if pos is not None:
+                    entry["image_position_patient"] = pos
+                if ori is not None:
+                    entry["image_orientation_patient"] = ori
+            except Exception:
+                pass
+            meta["frame_mapping"].append(entry)
+    except Exception:
+        # Keep import usable even if frame mapping extraction fails.
+        pass
+
+    return {"pixel_array": arr, "meta": meta, "dataset": ds}
+
+
+def map_dicom_seg_to_volume(seg_result: dict[str, Any], volume_images: list[Any], volume_shape: tuple[int, int, int]) -> dict[str, Any]:
+    """Best-effort map a DICOM SEG pixel array to a target volume labelmap.
+
+    Returns:
+      {
+        'labels': np.ndarray (z,y,x) uint16 or None,
+        'report': dict with mapping details/warnings,
+      }
+    """
+    arr = np.asarray(seg_result.get('pixel_array'))
+    meta = dict(seg_result.get('meta') or {})
+    frames_meta = list(meta.get('frame_mapping') or [])
+    zdim, ydim, xdim = [int(v) for v in volume_shape]
+    report: dict[str, Any] = {
+        'format': 'dicom_seg',
+        'mapped': False,
+        'mapping_mode': 'none',
+        'warnings': [],
+        'notes': [],
+        'frames_total': int(arr.shape[0]) if arr.ndim >= 3 else 0,
+        'frames_mapped': 0,
+        'frames_unmapped': 0,
+        'segments': list(meta.get('segments') or []),
+        'sop_matches': 0,
+        'position_matches': 0,
+        'unmapped_frame_indices': [],
+    }
+
+    if arr.ndim == 2:
+        arr = arr[np.newaxis, ...]
+    if arr.ndim not in (3, 4):
+        report['warnings'].append(f'Unsupported DICOM SEG pixel array shape: {arr.shape}')
+        return {'labels': None, 'report': report}
+
+    # Build lookup by SOP Instance UID -> z index from volume images.
+    sop_to_z: dict[str, int] = {}
+    pos_to_z: list[tuple[tuple[float, float, float], int]] = []
+    for i, img in enumerate(volume_images or []):
+        try:
+            sop = str(getattr(img, 'sop_instance_uid', '') or '')
+            if sop:
+                sop_to_z[sop] = i
+        except Exception:
+            pass
+        try:
+            ipp = getattr(img, 'image_position_patient', None)
+            if ipp is not None and len(ipp) == 3:
+                pos_to_z.append(((float(ipp[0]), float(ipp[1]), float(ipp[2])), i))
+        except Exception:
+            pass
+
+    def _match_pos(pos):
+        if not pos_to_z or not pos or len(pos) != 3:
+            return None
+        # Exact/near match on position (mm). Tolerance small.
+        best = None
+        best_d = 1e9
+        for p, zi in pos_to_z:
+            d = ((p[0]-pos[0])**2 + (p[1]-pos[1])**2 + (p[2]-pos[2])**2) ** 0.5
+            if d < best_d:
+                best_d = d
+                best = zi
+        if best is not None and best_d <= 2.0:  # 2mm tolerance
+            return best
+        return None
+
+    # Normalize to (frames, rows, cols, segments?) representation.
+    # Common: (frames, rows, cols) for BINARY with PerFrameFunctionalGroupsSequence indicating segment.
+    # Also handle (frames, rows, cols, segments) or (segments, frames, rows, cols) (some libs/shapes).
+    seg_count = int(meta.get('num_segments') or 1)
+
+    # Case A: (frames, rows, cols) binary frames with per-frame segment numbers.
+    if arr.ndim == 3:
+        nframes = arr.shape[0]
+        # Determine mapping for each frame
+        labels = np.zeros((zdim, ydim, xdim), dtype=np.uint16)
+        mapped = 0
+        unmapped = []
+        mode = 'none'
+        for fi in range(nframes):
+            fm = frames_meta[fi] if fi < len(frames_meta) else {}
+            seg_num = int(fm.get('segment_number') or 1)
+            ref_sop = str(fm.get('referenced_sop_instance_uid') or '')
+            z = None
+            if ref_sop and ref_sop in sop_to_z:
+                z = sop_to_z[ref_sop]
+                report['sop_matches'] += 1
+                mode = 'sop_instance_uid'
+            elif fm.get('image_position_patient') is not None:
+                z = _match_pos(fm.get('image_position_patient'))
+                if z is not None:
+                    report['position_matches'] += 1
+                    if mode == 'none':
+                        mode = 'image_position_patient'
+            if z is None:
+                # Fallback: if frame count == volume z count and no mapping metadata at all, assume direct order.
+                if nframes == zdim and not frames_meta:
+                    z = fi
+                    mode = 'direct_frame_order_assumed'
+                else:
+                    unmapped.append(fi)
+                    continue
+            if not (0 <= z < zdim):
+                unmapped.append(fi)
+                continue
+            frame = arr[fi]
+            if frame.shape != (ydim, xdim):
+                # try simple resize/crop is unsafe; report and skip
+                report['warnings'].append(f'Frame {fi} shape {frame.shape} != volume slice shape {(ydim, xdim)}; skipped.')
+                unmapped.append(fi)
+                continue
+            labels[z][frame > 0] = np.uint16(seg_num)
+            mapped += 1
+        report['frames_mapped'] = mapped
+        report['frames_unmapped'] = len(unmapped)
+        report['unmapped_frame_indices'] = unmapped[:50]
+        report['mapping_mode'] = mode
+        report['mapped'] = mapped > 0
+        if unmapped:
+            report['warnings'].append(f'{len(unmapped)} frame(s) could not be mapped to volume slices.')
+        if mode == 'direct_frame_order_assumed':
+            report['warnings'].append('No per-frame SOP/position mapping metadata found; assumed direct frame order matches volume slices. Verify geometry.')
+        if mapped == 0:
+            report['warnings'].append('No frames were mapped. Result may be unusable for this volume.')
+        return {'labels': labels, 'report': report}
+
+    # Case B: 4D array. Heuristics.
+    if arr.ndim == 4:
+        # (z, y, x, segments)
+        if arr.shape[0] == zdim and arr.shape[1] == ydim and arr.shape[2] == xdim:
+            labels = np.zeros((zdim, ydim, xdim), dtype=np.uint16)
+            for si in range(arr.shape[3]):
+                labels[arr[..., si] > 0] = np.uint16(si + 1)
+            report['mapped'] = True
+            report['mapping_mode'] = 'direct_zyx_segments'
+            report['frames_mapped'] = zdim
+            return {'labels': labels, 'report': report}
+        # (segments, z, y, x)
+        if arr.shape[0] <= max(seg_count, 32) and arr.shape[1] == zdim and arr.shape[2] == ydim and arr.shape[3] == xdim:
+            labels = np.zeros((zdim, ydim, xdim), dtype=np.uint16)
+            for si in range(arr.shape[0]):
+                labels[arr[si] > 0] = np.uint16(si + 1)
+            report['mapped'] = True
+            report['mapping_mode'] = 'direct_segments_zyx'
+            report['frames_mapped'] = zdim
+            return {'labels': labels, 'report': report}
+        # (frames, y, x, segments) - uncommon; try map frames by metadata
+        if arr.shape[1] == ydim and arr.shape[2] == xdim and arr.shape[0] != zdim:
+            nframes = arr.shape[0]
+            labels = np.zeros((zdim, ydim, xdim), dtype=np.uint16)
+            mapped = 0
+            unmapped = []
+            for fi in range(nframes):
+                fm = frames_meta[fi] if fi < len(frames_meta) else {}
+                ref_sop = str(fm.get('referenced_sop_instance_uid') or '')
+                z = sop_to_z.get(ref_sop) if ref_sop else None
+                if z is None and fm.get('image_position_patient') is not None:
+                    z = _match_pos(fm.get('image_position_patient'))
+                if z is None and nframes == zdim and not frames_meta:
+                    z = fi
+                if z is None or not (0 <= z < zdim):
+                    unmapped.append(fi)
+                    continue
+                for si in range(arr.shape[3]):
+                    labels[z][arr[fi, ..., si] > 0] = np.uint16(si + 1)
+                mapped += 1
+            report['mapped'] = mapped > 0
+            report['mapping_mode'] = 'frames_by_metadata_segments'
+            report['frames_mapped'] = mapped
+            report['frames_unmapped'] = len(unmapped)
+            report['unmapped_frame_indices'] = unmapped[:50]
+            if unmapped:
+                report['warnings'].append(f'{len(unmapped)} frame(s) could not be mapped to volume slices.')
+            return {'labels': labels, 'report': report}
+
+    report['warnings'].append(f'Could not map DICOM SEG shape {arr.shape} to volume shape {volume_shape}.')
+    return {'labels': None, 'report': report}
+
