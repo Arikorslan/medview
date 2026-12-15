@@ -2,15 +2,45 @@
 
 A desktop DICOM viewer built with **Python + PySide6**.
 
-It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive Qt UI inspired by common clinical viewer layouts: study browser, icon toolbar, central viewport, tool panel, window/level controls, metadata inspector, measurements, cine playback, MPR, and PACS query/retrieve.
+MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an interactive Qt UI inspired by common clinical viewer layouts: study browser, toolbars, central viewport, window/level controls, metadata inspector, measurements, cine playback, MPR, segmentation tools, and PACS query/retrieve.
 
 > **Note:** This is a prototype/learning viewer and is **not intended for clinical diagnosis**.
->
-> See `FEATURE_STATUS.md` for a detailed mapping against the full professional feature specification.
+
+## Documentation (Quick Links)
+
+- [Setup / Environment Guide](docs/SETUP_ENVIRONMENT.md) — Python/venv install, AI env setup, troubleshooting
+- [Build / Compile Guide](docs/BUILD_NUITKA.md) — Nuitka Windows EXE / Linux binary build
+- [Developer Guide](docs/DEVELOPER_GUIDE.md) — code architecture, extension points, MONAI bundle integration
+- [AI Service Guide](docs/AI_SERVICE.md) — local AI sidecar setup, API, safety notes
+- [Feature Status](docs/FEATURE_STATUS.md) — feature/spec status mapping
+- [Scripts README](scripts/README.md) — build + AI helper scripts
+
+## Table of Contents
+
+- [Documentation (Quick Links)](#documentation-quick-links)
+- [Features](#features)
+  - [Core Viewing](#core-viewing)
+  - [Series / Cine](#series--cine)
+  - [Measurements & ROI](#measurements--roi)
+  - [Image Tools](#image-tools)
+  - [MPR (Multi-Planar Reconstruction)](#mpr-multi-planar-reconstruction)
+  - [Segmentation (Experimental)](#segmentation-experimental)
+  - [PACS (DICOM Networking)](#pacs-dicom-networking)
+  - [Local AI Segmentation Service (MONAI, Experimental)](#local-ai-segmentation-service-monai-experimental)
+- [Project Structure](#project-structure)
+- [Requirements](#requirements)
+- [Quick Start](#quick-start)
+  - [1. Viewer Setup](#1-viewer-setup)
+  - [2. Run the Viewer](#2-run-the-viewer)
+  - [3. Optional: AI Service Setup](#3-optional-ai-service-setup)
+- [Controls](#controls)
+- [Build / Package](#build--package)
+- [App Icon](#app-icon)
+- [Safety / Disclaimer](#safety--disclaimer)
 
 ## Features
 
-### Core viewing
+### Core Viewing
 - Open a single DICOM file, folder, ZIP archive, or DICOMDIR (recursive scan)
 - Drag-and-drop files/folders/ZIPs into the window
 - Study/Series browser (Patient → Study → Series)
@@ -19,11 +49,11 @@ It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive
 - CT window presets (Brain, Subdural, Bone, Lung, Soft Tissue, Liver)
 - Invert grayscale, reset view, fit-to-window, 1:1 zoom
 - DICOM metadata/tag inspector (filterable)
-- Icon-based toolbar and tool panels (quick access to tools/actions)
-- Anatomical orientation labels (when ImageOrientationPatient is available)
+- Icon-based toolbar and tool panels
+- Anatomical orientation labels (when `ImageOrientationPatient` is available)
 - Duplicate detection and file-read error reporting
 
-### Series / cine
+### Series / Cine
 - Slice navigation (slider, spin box, Page Up/Down)
 - Mouse wheel scrolls slices (Ctrl+wheel zooms)
 - Cine playback (play/pause, adjustable FPS)
@@ -33,11 +63,11 @@ It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive
 - **Angle** measurement (3-point)
 - **Rectangle ROI** with stats (area, mean/min/max/std)
 - **Ellipse ROI** with stats (area, mean/min/max/std)
-- **Select/Move tool:** drag measurements to reposition; drag handles/endpoints/corners to resize/edit shapes (ellipse/rect/line/angle)
+- **Select/Move tool:** drag measurements to reposition; drag handles/endpoints/corners to resize/edit
 - Measurement info panel (shows last/selected measurement details)
 - Delete selected/last measurement (Delete/Backspace), clear all
 
-### Image tools
+### Image Tools
 - Rotate 90° CW/CCW
 - Flip horizontal / vertical
 - Export current view as PNG/JPEG (with overlays) or rendered image only
@@ -46,16 +76,24 @@ It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive
 - Overlay visibility toggle
 
 ### MPR (Multi-Planar Reconstruction)
-- Embedded MPR tab in main view (Axial / Coronal / Sagittal) + MPR action
+- Embedded MPR tab (Axial / Coronal / Sagittal) + MPR action
 - Spacing-aware aspect ratio (pixel spacing + estimated slice spacing)
-- Synchronized crosshairs across planes (click/drag in a view to move crosshair)
-- Double-click any MPR view to maximize/fullscreen it (double-click or Esc to restore)
+- Synchronized crosshairs across planes (click/drag)
+- Double-click any MPR view to maximize (double-click or Esc to restore)
 - Independent slice sliders per plane + W/L controls
 - MPR / MIP / MinIP / AIP projection modes with slab thickness control
 - Corrected coronal/sagittal orientation (superior at top)
-- No VTK dependency (numpy reslicing)
+- No VTK dependency (NumPy reslicing)
 
-### PACS (DICOM networking)
+### Segmentation (Experimental)
+- Embedded Segmentation tab and separate segmentation window
+- 2D slice views (axial/coronal/sagittal) with drawing tools (brush/erase/region tools, etc.)
+- Segment management (multi-segment labelmap, visibility/opacity controls)
+- Mask import/export workflows (including NIfTI/NPZ/DICOM SEG paths supported by the codebase)
+- Slice label annotations: right-click to add a label, store in local SQLite DB, optional export to CSV/XLSX, hover tooltip when label display is enabled
+- 3D preview for segmentation results
+
+### PACS (DICOM Networking)
 - PACS Query/Retrieve dialog (pynetdicom)
 - C-ECHO (verify connection)
 - C-FIND studies and series
@@ -64,49 +102,63 @@ It includes a real DICOM rendering pipeline (pydicom + numpy) and an interactive
 - C-STORE send current DICOM to PACS
 - Runs in background thread (UI stays responsive)
 
-### Performance / UX
-- **Lazy slice loading** (metadata indexed first, pixels decoded on demand)
-- **LRU pixel cache** (bounds memory usage for large series)
-- Background threaded folder loading
-- Bundled sample image: `sample_data/CT-MONO2-16-brain.dcm`
-
-### Local AI segmentation service (MONAI, experimental)
+### Local AI Segmentation Service (MONAI, Experimental)
 - Independent local FastAPI service (`ai_service/`) for AI inference (separate process/env; GUI stays responsive)
 - Viewer-side AI controls in **Segmentation > AI** tab (start/stop service, refresh models, run job, poll progress, import result)
 - File-based volume handoff (NPZ/NIfTI + JSON geometry manifest) to preserve DICOM geometry/provenance
 - Built-in `pipeline_test_threshold` dev pipeline for end-to-end validation (not AI)
 - MONAI bundle scaffold for `spleen_ct_segmentation` (requires MONAI/PyTorch + installed bundle)
-- One-command AI dependency setup: `scripts\setup_ai_env_windows.cmd` (Windows) / `scripts/setup_ai_env.py` (cross-platform)
-- See `AI_SERVICE.md` for setup and safety notes
+- One-command AI dependency setup scripts in `scripts/ai/`
 
-## Project structure
+See [AI Service Guide](docs/AI_SERVICE.md) for setup, API, and safety notes.
+
+## Project Structure
 
 ```text
 medview/
   README.md
+  .gitignore
   requirements.txt
   run.py
+  docs/
+    SETUP_ENVIRONMENT.md        # Environment/setup guide
+    BUILD_NUITKA.md             # Build/compile guide (Nuitka)
+    DEVELOPER_GUIDE.md          # Architecture + extension guide
+    AI_SERVICE.md               # Local AI service guide
+    FEATURE_STATUS.md           # Feature/spec status
+  scripts/
+    README.md
+    build/                      # Build/packaging scripts
+      scripts/build/build_windows_nuitka.cmd
+      scripts/build/build_windows_nuitka.ps1
+      scripts/build/build_linux_nuitka.sh
+      scripts/build/installer_windows.iss
+    ai/                         # AI env/service helper scripts
+      setup_ai_env.py
+      setup_ai_env.sh
+      setup_ai_env_windows.cmd
+      setup_ai_env_windows.ps1
+      start_ai_service.py
+      stop_ai_service.py
+      check_gpu.py
+      install_ai_model_bundle.py
   sample_data/
     CT-MONO2-16-brain.dcm
-  medview/
-    __init__.py
-    __main__.py
+  medview/                      # GUI application package
     app.py
     main_window.py
-    dicom_loader.py        # DICOM loading + pixel pipeline (lazy pixels, W/L, LUT)
-    series_model.py        # Patient/Study/Series grouping and sorting
-    viewport.py            # QGraphicsView 2D viewport (W/L, pan, zoom, measurements)
-    measurements.py        # Length/angle/ROI graphics items
-    icons.py               # Inline SVG icons for the UI
-    pacs.py                # PACS C-ECHO/C-FIND/C-GET helpers (pynetdicom)
-    widgets/
-      __init__.py
-      study_browser.py     # Study/series tree panel
-      tools_panel.py       # Icon tool panel (measurements/actions)
-      wl_panel.py          # Window/Level controls + presets
-      metadata_panel.py    # DICOM tag table
-      mpr_dialog.py        # Spacing-aware orthogonal MPR dialog
-      pacs_dialog.py       # PACS Query/Retrieve dialog
+    dicom_loader.py
+    series_model.py
+    viewport.py
+    measurements.py
+    label_store.py
+    recent_files.py
+    ai/                         # GUI-side AI service client/manager
+    segmentation/               # Segmentation IO/helpers
+    widgets/                    # UI panels/dialogs (MPR, segmentation, PACS, etc.)
+  ai_service/                   # Local FastAPI AI sidecar (separate process/env)
+  shared/                       # Shared schemas/contracts
+  data/                         # Local runtime/model data (gitignored where appropriate)
 ```
 
 ## Requirements
@@ -114,17 +166,15 @@ medview/
 - Python 3.10+
 - PySide6
 - pydicom
-- numpy
+- NumPy
 
 Optional:
 - `pynetdicom` (for PACS Query/Retrieve)
 - `pylibjpeg` (+ plugins) or `python-gdcm` (for compressed DICOM transfer syntaxes)
 
-## Setup / Environment Guide
+## Quick Start
 
-See **`SETUP_ENVIRONMENT.md`** for the full setup guide (Windows/Linux/macOS, AI service environment, troubleshooting).
-
-### Quick setup (viewer)
+### 1. Viewer Setup
 
 ```bash
 cd medview
@@ -147,30 +197,9 @@ python -m pip install pynetdicom
 python -m pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
 ```
 
-### Optional: AI segmentation environment (local MONAI service)
+For full setup details (including AI environments and troubleshooting), see [docs/SETUP_ENVIRONMENT.md](docs/SETUP_ENVIRONMENT.md).
 
-The AI service runs as a separate local process (FastAPI) so the GUI stays responsive.
-
-```bat
-:: Windows (recommended)
-scripts\setup_ai_env_windows.cmd --torch cuda121
-.venv-ai\Scripts\python.exe scripts\install_ai_model_bundle.py spleen_ct_segmentation
-.venv-ai\Scripts\python.exe scripts\check_gpu.py
-.venv-ai\Scripts\python.exe scripts\start_ai_service.py
-```
-
-Cross-platform:
-
-```bash
-python scripts/setup_ai_env.py --venv .venv-ai --torch cuda121
-.venv-ai/bin/python scripts/install_ai_model_bundle.py spleen_ct_segmentation
-.venv-ai/bin/python scripts/check_gpu.py
-.venv-ai/bin/python scripts/start_ai_service.py
-```
-
-See **`AI_SERVICE.md`** for details, safety notes, and troubleshooting.
-
-## Run
+### 2. Run the Viewer
 
 ```bash
 python -m medview
@@ -188,6 +217,30 @@ Open a specific file/folder on launch:
 python -m medview path/to/file.dcm
 python -m medview path/to/folder
 ```
+
+### 3. Optional: AI Service Setup
+
+The AI service runs as a separate local process (FastAPI) so the GUI stays responsive.
+
+**Windows (recommended):**
+
+```bat
+scripts\ai\setup_ai_env_windows.cmd --torch cuda121
+.venv-ai\Scripts\python.exe scripts\ai\install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai\Scripts\python.exe scripts\ai\check_gpu.py
+.venv-ai\Scripts\python.exe scripts\ai\start_ai_service.py
+```
+
+**Cross-platform:**
+
+```bash
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
+.venv-ai/bin/python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai/bin/python scripts/ai/check_gpu.py
+.venv-ai/bin/python scripts/ai/start_ai_service.py
+```
+
+See [docs/AI_SERVICE.md](docs/AI_SERVICE.md) for details, safety notes, and troubleshooting.
 
 ## Controls
 
@@ -214,16 +267,14 @@ python -m medview path/to/folder
 - **Ctrl+] / Ctrl+[**: rotate CW/CCW
 - **Ctrl+H / Ctrl+Shift+H:** flip horizontal/vertical
 
-### Segmentation / MPR view notes
+### Segmentation / MPR View Notes
 
-- **Segmentation:** right-click a view for Rotate/Flip/Reset; mouse wheel scrolls slices; Ctrl+wheel zooms; middle-drag pans; main toolbar Pan/Select/Length/ROI tools work in the segmentation tab.
+- **Segmentation:** right-click a view for Rotate/Flip/Reset and slice-label actions; mouse wheel scrolls slices; Ctrl+wheel zooms; middle-drag pans; main toolbar Pan/Select/Length/Angle/Rect ROI/Ellipse ROI tools work in segmentation views.
 - **MPR:** Select = crosshair navigation, Pan = drag pan, middle-drag pan, Ctrl+wheel zoom.
 
-## Compile / Build (Standalone EXE)
+## Build / Package
 
-See **`BUILD_NUITKA.md`** for the full compile/build guide.
-
-For codebase architecture and extension instructions (including adding MONAI bundles), see **`DEVELOPER_GUIDE.md`**.
+See [docs/BUILD_NUITKA.md](docs/BUILD_NUITKA.md) for the full build guide.
 
 ### Windows (Nuitka, one-file EXE)
 
@@ -231,7 +282,7 @@ For codebase architecture and extension instructions (including adding MONAI bun
 python -m pip install -U pip
 python -m pip install -r requirements.txt
 python -m pip install -U nuitka ordered-set zstandard
-build_windows_nuitka.cmd
+scripts\build\scripts/build/build_windows_nuitka.cmd
 ```
 
 Output:
@@ -242,34 +293,22 @@ build\MedView.exe
 
 Notes:
 - Build the Windows `.exe` on **Windows** (Nuitka compiles for the host OS).
-- The AI service is a separate local Python service/process (not bundled into the GUI exe). Run it from `.venv-ai` as documented in `SETUP_ENVIRONMENT.md` / `AI_SERVICE.md`.
-- Optional installer: `installer_windows.iss` (Inno Setup).
+- The AI service is a separate local Python service/process (not bundled into the GUI exe). Run it from `.venv-ai` as documented in [docs/SETUP_ENVIRONMENT.md](docs/SETUP_ENVIRONMENT.md) / [docs/AI_SERVICE.md](docs/AI_SERVICE.md).
+- Optional installer: `scripts/build/installer_windows.iss` (Inno Setup).
 
 ### Linux (optional)
 
 ```bash
 python3 -m pip install -U nuitka ordered-set zstandard
-bash build_linux_nuitka.sh
+bash scripts/build/build_linux_nuitka.sh
 ```
 
-## App icon
+## App Icon
 
 The app uses a radiological brain CT themed icon:
 - `medview/resources/app_icon.png`
 - `medview/resources/app_icon.ico` (Windows)
 
-## Notes / limitations
+## Safety / Disclaimer
 
-- MPR is orthogonal numpy reslicing with spacing-aware aspect ratio and crosshairs (no oblique MPR, no full 3D volume rendering).
-- PACS uses C-GET for retrieval (C-MOVE requires local SCP configuration and is not included in this dialog).
-- Multi-frame DICOMs are displayed as the first frame (MVP behavior).
-- Compressed transfer syntaxes require optional decoder packages.
-- The viewer is a prototype and **not for clinical diagnosis**.
-
-## Suggested next steps
-
-1. Full orientation-aware MPR/3D (VTK) with oblique reslicing.
-2. C-MOVE + local Storage SCP for broader PACS compatibility.
-3. Measurement persistence/export (CSV/JSON, DICOM SR/PR).
-4. Hanging protocols / multi-viewport compare layout.
-5. Segmentation overlays and ROI mask export.
+MedView is a prototype/learning project. It is **not a medical device** and is **not intended for clinical diagnosis or treatment decisions**. AI outputs (when enabled) are experimental and must be reviewed by qualified humans.

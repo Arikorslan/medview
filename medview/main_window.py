@@ -2125,6 +2125,7 @@ class MainWindow(QMainWindow):
             "ellipse": "Ellipse ROI: click two corners.",
         }
         self.status_left.setText(labels.get(tool, ""))
+        self._propagate_tool_to_segmentation(tool)
 
     def _propagate_tool_to_segmentation(self, tool: str) -> None:
         mapping = {
@@ -2144,10 +2145,26 @@ class MainWindow(QMainWindow):
                     w.set_external_tool(tool)
                 else:
                     setattr(w, "_external_tool", tool)
-                if mode_name and hasattr(w, "mode_combo"):
-                    idx = w.mode_combo.findText(mode_name)
-                    if idx >= 0:
-                        w.mode_combo.setCurrentIndex(idx)
+                if hasattr(w, "mode_combo"):
+                    if mode_name:
+                        idx = w.mode_combo.findText(mode_name)
+                        if idx >= 0:
+                            w.mode_combo.setCurrentIndex(idx)
+                    else:
+                        # Leaving a measurement tool: reset seg combo if it is stuck in a measurement mode.
+                        try:
+                            current = w.mode_combo.currentText()
+                        except Exception:
+                            current = ""
+                        if str(current).startswith("Measure "):
+                            # Restore last non-measure mode if known; else default to Threshold.
+                            last = str(getattr(w, "_last_non_measure_mode", "") or "")
+                            target = last if last and not last.startswith("Measure ") else "Threshold"
+                            idx = w.mode_combo.findText(target)
+                            if idx < 0:
+                                idx = w.mode_combo.findText("Threshold")
+                            if idx >= 0:
+                                w.mode_combo.setCurrentIndex(idx)
             except Exception:
                 pass
         # Also propagate to MPR workstation (pan/select/zoom).
@@ -2214,6 +2231,18 @@ class MainWindow(QMainWindow):
 
     def _on_invert(self) -> None:
         inverted = self.viewport.toggle_invert()
+        # Propagate to segmentation views
+        for name in ("_segmentation_window", "_seg_tab_widget"):
+            w = getattr(self, name, None)
+            if w is None:
+                continue
+            try:
+                if hasattr(w, 'set_invert'):
+                    w.set_invert(bool(inverted), refresh=True)
+                elif hasattr(w, 'toggle_invert'):
+                    w.toggle_invert()
+            except Exception:
+                pass
         self.status_left.setText("Invert: ON" if inverted else "Invert: OFF")
 
     def _on_reset(self) -> None:
@@ -2393,6 +2422,34 @@ class MainWindow(QMainWindow):
                     self._segmentation_window._refresh_all()
             except Exception:
                 pass
+        # Sync current WL/invert from main viewport
+        try:
+            state = getattr(self.viewport, '_state', None)
+            if state is not None:
+                self._segmentation_window.set_window_level(float(getattr(state, 'window_center', self._segmentation_window._wc)),
+                                                           float(getattr(state, 'window_width', self._segmentation_window._ww)),
+                                                           refresh=False)
+                if hasattr(self._segmentation_window, 'set_invert'):
+                    self._segmentation_window.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
+        except Exception:
+            pass
+        # Sync current toolbar tool to the seg window
+        try:
+            checked = self.tool_group.checkedAction() if hasattr(self, 'tool_group') else None
+            tool_map = {
+                getattr(self, 'act_tool_select', None): "select",
+                getattr(self, 'act_tool_wl', None): "wl",
+                getattr(self, 'act_tool_pan', None): "pan",
+                getattr(self, 'act_tool_zoom', None): "zoom",
+                getattr(self, 'act_tool_length', None): "length",
+                getattr(self, 'act_tool_angle', None): "angle",
+                getattr(self, 'act_tool_rect', None): "rect",
+                getattr(self, 'act_tool_ellipse', None): "ellipse",
+            }
+            tool = tool_map.get(checked, "wl")
+            self._propagate_tool_to_segmentation(tool)
+        except Exception:
+            pass
         self._segmentation_window.maskChanged.connect(self._on_segmentation_mask_changed)
         self._segmentation_window.show()
         self._segmentation_window.raise_()
@@ -2648,6 +2705,34 @@ class MainWindow(QMainWindow):
                     self._seg_tab_widget.mask = m.copy()
                     self._seg_tab_widget._update_stats()
                     self._seg_tab_widget._refresh_all()
+            # Sync current WL/invert from main viewport
+            try:
+                state = getattr(self.viewport, '_state', None)
+                if state is not None and self._seg_tab_widget is not None:
+                    self._seg_tab_widget.set_window_level(float(getattr(state, 'window_center', self._seg_tab_widget._wc)),
+                                                          float(getattr(state, 'window_width', self._seg_tab_widget._ww)),
+                                                          refresh=False)
+                    if hasattr(self._seg_tab_widget, 'set_invert'):
+                        self._seg_tab_widget.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
+            except Exception:
+                pass
+            # Sync current toolbar tool to the seg tab
+            try:
+                checked = self.tool_group.checkedAction() if hasattr(self, 'tool_group') else None
+                tool_map = {
+                    getattr(self, 'act_tool_select', None): "select",
+                    getattr(self, 'act_tool_wl', None): "wl",
+                    getattr(self, 'act_tool_pan', None): "pan",
+                    getattr(self, 'act_tool_zoom', None): "zoom",
+                    getattr(self, 'act_tool_length', None): "length",
+                    getattr(self, 'act_tool_angle', None): "angle",
+                    getattr(self, 'act_tool_rect', None): "rect",
+                    getattr(self, 'act_tool_ellipse', None): "ellipse",
+                }
+                tool = tool_map.get(checked, "wl")
+                self._propagate_tool_to_segmentation(tool)
+            except Exception:
+                pass
             self._seg_tab_widget.maskChanged.connect(self._on_segmentation_mask_changed)
             self._seg_tab_layout.addWidget(self._seg_tab_widget)
             # Ensure views render after layout settles (initial refresh may happen before widget has final size).

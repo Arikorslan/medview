@@ -12,7 +12,7 @@ This folder defines which models the MedView AI service exposes and how bundle-s
 
 1. **Install the bundle** into the models dir (`data/models` by default):
    ```bash
-   .venv-ai/Scripts/python scripts/install_ai_model_bundle.py <bundle_name>
+   .venv-ai/Scripts/python scripts/ai/install_ai_model_bundle.py <bundle_name>
    ```
 2. **Register it** in `model_registry.py` by adding a `ModelRecord` to `DEFAULT_MODELS`.
 3. **Create an adapter** in `adapters/<name>.py` (recommended) with:

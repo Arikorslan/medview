@@ -21,4 +21,7 @@ This folder contains the desktop viewer application (PySide6).
 - Segmentation behavior: `widgets/segmentation_dialog.py` + `segmentation/*`
 - AI workflow: `ai/*` and `ai_service/*` (separate process)
 
-See `../DEVELOPER_GUIDE.md` for the full architecture and extension guide.
+See the full docs:
+- [Developer Guide](../docs/DEVELOPER_GUIDE.md)
+- [AI Service Guide](../docs/AI_SERVICE.md)
+- [Setup Guide](../docs/SETUP_ENVIRONMENT.md)

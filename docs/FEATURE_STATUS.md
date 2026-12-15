@@ -1,5 +1,7 @@
 # Feature Status (vs. "Professional Desktop DICOM Viewer – Feature Specification")
 
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+
 This document maps the requested specification to the current MedView codebase status.
 
 Legend:

@@ -1,5 +1,7 @@
 # MedView Developer Guide
 
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+
 This guide explains the MedView codebase structure, runtime architecture, and how to extend it safely (including adding new MONAI model bundles/packages to the local AI service).
 
 > **Project status:** prototype/research/learning code. **Not for clinical diagnosis.**  
@@ -33,11 +35,31 @@ medview/                          # project root
   run.py                          # convenience launcher
   requirements.txt                # viewer dependencies
   README.md                       # user-facing overview
-  SETUP_ENVIRONMENT.md            # setup guide
-  BUILD_NUITKA.md                 # compile/build guide
-  AI_SERVICE.md                   # AI service usage/setup
-  DEVELOPER_GUIDE.md              # this file
-  FEATURE_STATUS.md               # feature/limitation mapping
+  .gitignore                      # ignores venvs/caches/build outputs
+
+  docs/                           # documentation
+    SETUP_ENVIRONMENT.md          # setup guide
+    BUILD_NUITKA.md               # compile/build guide
+    AI_SERVICE.md                 # AI service usage/setup
+    DEVELOPER_GUIDE.md            # this file
+    FEATURE_STATUS.md             # feature/limitation mapping
+
+  scripts/                        # helper scripts
+    README.md
+    build/                        # Nuitka/Inno Setup build scripts
+      build_windows_nuitka.cmd
+      build_windows_nuitka.ps1
+      build_linux_nuitka.sh
+      installer_windows.iss
+    ai/                           # AI env/service/bundle scripts
+      setup_ai_env.py
+      setup_ai_env_windows.cmd
+      setup_ai_env_windows.ps1
+      setup_ai_env.sh
+      start_ai_service.py
+      stop_ai_service.py
+      check_gpu.py
+      install_ai_model_bundle.py
 
   medview/                        # main Python package (GUI/viewer)
     app.py                        # QApplication startup / app icon
@@ -49,6 +71,8 @@ medview/                          # project root
     pacs.py                       # PACS C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE helpers
     localization.py               # body localization helpers
     segmentation_model.py         # segmentation data model used by UI
+    label_store.py                # SQLite/CSV/XLSX slice-label store
+    recent_files.py               # recent files/folders store
     icons.py                      # inline SVG icon generation (theme-aware)
 
     widgets/                      # dock panels and dialogs/windows
@@ -243,9 +267,9 @@ python -m medview
 
 ### Run AI service (separate env)
 ```bash
-python scripts/setup_ai_env.py --venv .venv-ai --torch cuda121
-.venv-ai/Scripts/python scripts/start_ai_service.py   # Windows
-# or .venv-ai/bin/python scripts/start_ai_service.py
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
+.venv-ai/Scripts/python scripts/ai/start_ai_service.py   # Windows
+# or .venv-ai/bin/python scripts/ai/start_ai_service.py
 ```
 
 ### Compile/sanity checks
@@ -299,7 +323,7 @@ This is the most common AI extension path.
 
 ### Overview of touchpoints
 To add a new MONAI bundle-backed model, you usually touch:
-- `scripts/install_ai_model_bundle.py` (usually no change needed; it downloads by bundle name)
+- `scripts/ai/install_ai_model_bundle.py` (usually no change needed; it downloads by bundle name)
 - `ai_service/models/model_registry.py` (register model metadata)
 - `ai_service/models/adapters/<new>.py` (optional but recommended: defaults/labels/param validation)
 - `ai_service/models/adapters/__init__.py` and/or `ai_service/engine/inference_engine.py` (wire adapter)
@@ -316,8 +340,8 @@ To add a new MONAI bundle-backed model, you usually touch:
 Use the AI env (`.venv-ai`) where MONAI is installed:
 
 ```bash
-.venv-ai/Scripts/python scripts/install_ai_model_bundle.py <bundle_name>   # Windows
-# .venv-ai/bin/python scripts/install_ai_model_bundle.py <bundle_name>     # Linux/macOS
+.venv-ai/Scripts/python scripts/ai/install_ai_model_bundle.py <bundle_name>   # Windows
+# .venv-ai/bin/python scripts/ai/install_ai_model_bundle.py <bundle_name>     # Linux/macOS
 ```
 
 This downloads into the configured models dir (`data/models` by default).

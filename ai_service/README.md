@@ -27,10 +27,12 @@ Base: `http://127.0.0.1:8009/api/v1`
 
 ## Add a new MONAI bundle
 
-1. Install bundle into `data/models/<bundle_name>` (use `scripts/install_ai_model_bundle.py`).
+1. Install bundle into `data/models/<bundle_name>` (use `scripts/ai/install_ai_model_bundle.py`).
 2. Add a `ModelRecord` in `models/model_registry.py`.
 3. Add an adapter in `models/adapters/` (recommended).
 4. Wire adapter in `engine/inference_engine.py`.
 5. Test with a real compatible volume.
 
-See `../DEVELOPER_GUIDE.md` for the full step-by-step guide.
+See also:
+- [AI Service Guide](../docs/AI_SERVICE.md)
+- [Developer Guide](../docs/DEVELOPER_GUIDE.md)

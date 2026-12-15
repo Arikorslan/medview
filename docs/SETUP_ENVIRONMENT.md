@@ -1,5 +1,7 @@
 # MedView Setup & Environment Guide
 
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+
 This guide explains how to set up MedView on a clean machine for development/running, and how to prepare the optional local AI segmentation service.
 
 > **Important:** MedView is a prototype/learning viewer and is **not intended for clinical diagnosis**. AI outputs (when enabled) are candidate masks and require human review.
@@ -126,13 +128,13 @@ The AI service runs as a **separate local process** (FastAPI) and the GUI commun
 From the project root:
 
 ```bat
-scripts\setup_ai_env_windows.cmd
+scripts\ai\setup_ai_env_windows.cmd
 ```
 
 This creates `.venv-ai` and installs AI dependencies. For NVIDIA CUDA (RTX series), use:
 
 ```bat
-scripts\setup_ai_env_windows.cmd --torch cuda121
+scripts\ai\setup_ai_env_windows.cmd --torch cuda121
 ```
 
 Options: `cuda121`, `cuda118`, `cuda124`, `cpu`, `skip`.
@@ -140,7 +142,7 @@ Options: `cuda121`, `cuda118`, `cuda124`, `cpu`, `skip`.
 ### 6.2 Create AI environment (cross-platform)
 
 ```bash
-python scripts/setup_ai_env.py --venv .venv-ai --torch cuda121
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
 ```
 
 Use `--torch cpu` for CPU-only, or `--torch skip` if you want to install PyTorch manually.
@@ -148,18 +150,18 @@ Use `--torch cpu` for CPU-only, or `--torch skip` if you want to install PyTorch
 ### 6.3 Install a MONAI bundle (example: spleen CT)
 
 ```bash
-.venv-ai\Scripts\python.exe scripts\install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai\Scripts\python.exe scripts\ai\install_ai_model_bundle.py spleen_ct_segmentation
 ```
 
 Linux/macOS:
 ```bash
-.venv-ai/bin/python scripts/install_ai_model_bundle.py spleen_ct_segmentation
+.venv-ai/bin/python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
 ```
 
 ### 6.4 Start the AI service
 
 ```bash
-.venv-ai\Scripts\python.exe scripts\start_ai_service.py
+.venv-ai\Scripts\python.exe scripts\ai\start_ai_service.py
 ```
 
 The service defaults to `http://127.0.0.1:8009`.
@@ -169,7 +171,7 @@ You can also start/stop it from the MedView GUI: **AI Service** menu / **Segment
 ### 6.5 Verify GPU / environment
 
 ```bash
-.venv-ai\Scripts\python.exe scripts\check_gpu.py
+.venv-ai\Scripts\python.exe scripts\ai\check_gpu.py
 ```
 
 This reports Python, torch, CUDA availability, GPU name, and MONAI availability.
@@ -190,7 +192,7 @@ This reports Python, torch, CUDA availability, GPU name, and MONAI availability.
 
 - **Service starts but model unavailable:** install the bundle (step 6.3) and click **Refresh Models** in the GUI.
 
-- **Port already in use / old service running:** stop the existing service (GUI Stop button, or `scripts/stop_ai_service.py`) and start again.
+- **Port already in use / old service running:** stop the existing service (GUI Stop button, or `scripts/ai/stop_ai_service.py`) and start again.
 
 - **Spleen model gives poor/no mask:** confirm the input is a compatible abdominal CT series; confirm GPU torch + MONAI bundle are installed; restart the AI service after updating code/deps. AI masks are experimental and must be reviewed manually.
 
@@ -204,7 +206,7 @@ Quick Windows build:
 
 ```bat
 python -m pip install -U nuitka ordered-set zstandard
-build_windows_nuitka.cmd
+scripts/build/build_windows_nuitka.cmd
 ```
 
 Output: `build\MedView.exe`

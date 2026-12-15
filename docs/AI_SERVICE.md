@@ -1,5 +1,7 @@
 # MedView Local AI Service (MONAI)
 
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+
 This is the **independent** local AI inference service for MedView. It runs as a separate process from the PySide6 GUI and communicates over localhost HTTP (`/api/v1`).
 
 ## Why a separate service
@@ -61,22 +63,22 @@ The easiest way is the setup script, which creates a dedicated `.venv-ai` and in
 
 **Windows (RTX 4050 / NVIDIA CUDA — recommended default):**
 ```bat
-scripts\setup_ai_env_windows.cmd
+scripts\ai\setup_ai_env_windows.cmd
 ```
 Or PowerShell:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\setup_ai_env_windows.ps1 -Torch cuda121
+powershell -ExecutionPolicy Bypass -File .\scripts\ai\setup_ai_env_windows.ps1 -Torch cuda121
 ```
 
 **CPU-only (no NVIDIA GPU):**
 ```bat
-python scripts/setup_ai_env.py --venv .venv-ai --torch cpu
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cpu
 ```
 
 **Linux/macOS:**
 ```bash
-./scripts/setup_ai_env.sh
-# or: python3 scripts/setup_ai_env.py --venv .venv-ai --torch cuda121
+./scripts/ai/setup_ai_env.sh
+# or: python3 scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
 ```
 
 **Manual install (if you prefer):**
@@ -96,17 +98,17 @@ python -m pip install -U monai
 
 Check status:
 ```bash
-python scripts/check_gpu.py
+python scripts/ai/check_gpu.py
 ```
 
 Start the service:
 ```bash
-python scripts/start_ai_service.py --host 127.0.0.1 --port 8765
+python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765
 ```
 
 Stop:
 ```bash
-python scripts/stop_ai_service.py
+python scripts/ai/stop_ai_service.py
 ```
 
 ## Built-in models / current status
@@ -116,7 +118,7 @@ python scripts/stop_ai_service.py
 
 To install the spleen bundle (in the activated AI env, with MONAI installed):
 ```bash
-python scripts/install_ai_model_bundle.py spleen_ct_segmentation
+python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
 ```
 Or from the GUI: Segmentation > AI tab > select `spleen_ct_segmentation` > **Install Selected Bundle**.
 
@@ -126,7 +128,7 @@ Verify the bundle downloaded into the service models directory (default: `%USERP
 
 1. Open a CT series and open **Segmentation**.
 2. Go to the **AI** tab.
-3. Click **Start Service** (or start it manually with `scripts/start_ai_service.py`).
+3. Click **Start Service** (or start it manually with `scripts/ai/start_ai_service.py`).
 4. Click **Refresh Models**, select a model, and (optionally) **Load Selected Model**.
 5. Click **Run AI Segmentation**. The job runs in the background (GUI stays responsive).
 6. When complete, click **Import Result to Mask**. The mask is imported only after confirmation and remains editable.

@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (
     QSizePolicy, QComboBox, QSpinBox, QPushButton, QGroupBox, QFormLayout,
     QFileDialog, QMessageBox, QDoubleSpinBox, QCheckBox, QSplitter, QFrame, QTabWidget, QLineEdit,
     QProgressBar, QTextEdit, QMenu, QProgressDialog, QApplication,
-    QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QScrollArea, QToolButton,
+    QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QScrollArea, QToolButton, QToolTip,
+    QInputDialog,
 )
 
 from ..dicom_loader import DicomImage
@@ -386,6 +387,52 @@ class _MaskSliceView(QWidget):
             except Exception:
                 pass
 
+            # Slice labels overlay (DB-backed point annotations)
+            try:
+                if dlg is not None and bool(getattr(dlg, '_show_slice_labels', False)) and plane is not None and slice_idx is not None:
+                    labels = dlg._labels_for_view(plane, slice_idx)
+                    if labels:
+                        w0, h0 = self._image_size
+                        rot, flip_h, flip_v = self._view_transform_params()
+
+                        def _to_disp_lbl(pt):
+                            px, py = float(pt[0]), float(pt[1])
+                            if flip_h:
+                                px = (w0 - 1) - px
+                            if flip_v:
+                                py = (h0 - 1) - py
+                            if rot == 90:
+                                tx, ty = (h0 - 1 - py), px
+                            elif rot == 180:
+                                tx, ty = (w0 - 1 - px), (h0 - 1 - py)
+                            elif rot == 270:
+                                tx, ty = py, (w0 - 1 - px)
+                            else:
+                                tx, ty = px, py
+                            return (int(tx * sx), int(ty * sy))
+
+                        for row in labels:
+                            try:
+                                lx = float(row.get('image_x', 0.0))
+                                ly = float(row.get('image_y', 0.0))
+                            except Exception:
+                                continue
+                            dx, dy = _to_disp_lbl((lx, ly))
+                            # marker
+                            pen_l = QPen(QColor(255, 215, 0))
+                            pen_l.setWidth(2)
+                            p.setPen(pen_l)
+                            p.setBrush(Qt.BrushStyle.NoBrush)
+                            p.drawEllipse(dx - 5, dy - 5, 10, 10)
+                            p.drawLine(dx - 8, dy, dx + 8, dy)
+                            p.drawLine(dx, dy - 8, dx, dy + 8)
+                            # text
+                            txt = str(row.get('text', 'Label'))
+                            p.setPen(QPen(QColor(255, 245, 180)))
+                            p.drawText(dx + 8, dy - 8, txt[:40])
+            except Exception:
+                pass
+
             # Brush cursor / size preview.
             try:
                 if has_brush_cursor and dlg is not None:
@@ -483,7 +530,7 @@ class _MaskSliceView(QWidget):
             except Exception:
                 pass
 
-    def _show_context_menu(self, global_pos):
+    def _show_context_menu(self, global_pos, image_point=None):
         # Non-blocking menu to avoid nested-event-loop freezes in the event filter.
         if getattr(self, '_context_menu_open', False):
             return
@@ -502,12 +549,60 @@ class _MaskSliceView(QWidget):
             a_flip_v = menu.addAction("Flip Vertical")
             menu.addSeparator()
             a_reset = menu.addAction("Reset View Transform")
+            menu.addSeparator()
+            a_add_label = menu.addAction("Add label here...")
+            a_add_label.setEnabled(image_point is not None and getattr(self, '_dialog', None) is not None)
+
+            # If near an existing label on this slice, offer delete.
+            near_label = None
+            try:
+                dlg = getattr(self, '_dialog', None)
+                if dlg is not None and image_point is not None and bool(getattr(dlg, '_show_slice_labels', False)):
+                    plane = str(getattr(self, '_plane', ''))
+                    slice_index = int(self.slider.value()) if hasattr(self, 'slider') else 0
+                    labels = dlg._labels_for_view(plane, slice_index)
+                    x, y = float(image_point[0]), float(image_point[1])
+                    best_d2 = None
+                    for row in labels:
+                        lx = float(row.get('image_x', 0.0)); ly = float(row.get('image_y', 0.0))
+                        d2 = (lx-x)*(lx-x) + (ly-y)*(ly-y)
+                        if d2 <= 12.0*12.0 and (best_d2 is None or d2 < best_d2):
+                            near_label = row
+                            best_d2 = d2
+            except Exception:
+                near_label = None
+            a_del_label = None
+            if near_label is not None:
+                nm = str(near_label.get('text', 'label'))
+                a_del_label = menu.addAction(f"Delete label '{nm[:30]}'")
 
             a_rot_cw.triggered.connect(self._menu_rotate_cw)
             a_rot_ccw.triggered.connect(self._menu_rotate_ccw)
             a_flip_h.triggered.connect(self._menu_flip_h)
             a_flip_v.triggered.connect(self._menu_flip_v)
             a_reset.triggered.connect(self._menu_reset_transform)
+
+            def _add_label(_checked=False, pt=image_point):
+                try:
+                    dlg = getattr(self, '_dialog', None)
+                    if dlg is not None and pt is not None:
+                        dlg._add_slice_label_at(self, pt)
+                except Exception:
+                    pass
+            a_add_label.triggered.connect(_add_label)
+
+            if near_label is not None:
+                def _del_label(_checked=False, row=near_label):
+                    try:
+                        dlg = getattr(self, '_dialog', None)
+                        if dlg is not None:
+                            dlg._delete_slice_label(row)
+                    except Exception:
+                        pass
+                try:
+                    a_del_label.triggered.connect(_del_label)
+                except Exception:
+                    pass
 
             def _closed(*_args):
                 self._context_menu_open = False
@@ -604,11 +699,11 @@ class _MaskSliceView(QWidget):
                 self._pan_last = None
                 return True
 
-            # Hover tracking for brush cursor preview (non-drag).
+            # Hover tracking for brush cursor preview (non-drag) + slice label tooltip.
             if et == event.Type.MouseMove and not self._dragging and not getattr(self, '_panning', False):
                 pt = self._image_point(event)
-                old = getattr(self, '_hover_img_point', None)
-                if pt != old:
+                old_pt = getattr(self, '_hover_img_point', None)
+                if pt != old_pt:
                     self._hover_img_point = pt
                     dlg = getattr(self, '_dialog', None)
                     try:
@@ -620,6 +715,17 @@ class _MaskSliceView(QWidget):
                             self._update_scaled()
                         except Exception:
                             pass
+                    # Tooltip for labeled structures.
+                    try:
+                        if dlg is not None and bool(getattr(dlg, '_show_slice_labels', False)):
+                            tip = dlg._slice_label_tooltip(self, pt) if pt is not None else None
+                            if tip:
+                                from PySide6.QtGui import QCursor
+                                QToolTip.showText(QCursor.pos(), tip, self.image_label)
+                            else:
+                                QToolTip.hideText()
+                    except Exception:
+                        pass
                 return False
 
             # Context menu (right-click) - show view transform options.
@@ -633,7 +739,12 @@ class _MaskSliceView(QWidget):
                         gp = event.globalPosition().toPoint()
                     except Exception:
                         gp = event.globalPos()
-                self._show_context_menu(gp)
+                img_pt = None
+                try:
+                    img_pt = self._image_point(event)
+                except Exception:
+                    img_pt = None
+                self._show_context_menu(gp, img_pt)
                 return True
             if et == event.Type.ContextMenu:
                 # Consume to prevent duplicate menu; primary trigger is right-button press.
@@ -651,8 +762,8 @@ class _MaskSliceView(QWidget):
                 is_draw_mode = any(k in mode_text for k in ('Brush', 'Freehand', 'Polygon Fill', 'Rectangle Fill', 'Ellipse Fill'))
                 is_measure_mode = mode_text.startswith('Measure ')
 
-                # Pan tool from main toolbar (middle-mouse pan always works; left-drag pan only when not in an active seg drawing mode).
-                if ext == 'pan' and not is_draw_mode and not is_measure_mode:
+                # Main toolbar explicit overrides take precedence over seg draw mode.
+                if ext == 'pan':
                     self._panning = True
                     try:
                         self._pan_last = event.position().toPoint()
@@ -660,9 +771,29 @@ class _MaskSliceView(QWidget):
                         self._pan_last = event.pos()
                     return True
 
-                # Measurement tool? (seg mode's own measurement mode takes precedence; external toolbar measurement only when not drawing)
-                tool = dlg._active_measurement_tool() if dlg is not None and hasattr(dlg, '_active_measurement_tool') else None
-                if tool is not None and (is_measure_mode or not is_draw_mode):
+                # Determine active measurement tool.
+                tool = None
+                if ext in ('length', 'angle', 'rect', 'ellipse'):
+                    tool = ext
+                elif ext in ('select', 'wl', 'zoom', None, ''):
+                    # Fall back to seg mode combo when main toolbar is not an explicit measurement/pan tool.
+                    if is_measure_mode:
+                        tool = {'Measure Length': 'length', 'Measure Angle': 'angle',
+                                'Measure Rect ROI': 'rect', 'Measure Ellipse ROI': 'ellipse'}.get(mode_text)
+                    else:
+                        tool = None
+                else:
+                    tool = None
+
+                # Continue in-progress angle measurement.
+                if dlg is not None and getattr(dlg, '_active_measurement', None) is not None:
+                    am = dlg._active_measurement
+                    if am.get('type') == 'angle' and int(am.get('_stage', 0)) == 1:
+                        # Don't steal from explicit pan tool.
+                        if ext != 'pan':
+                            tool = 'angle'
+
+                if tool is not None:
                     pt = self._image_point(event)
                     if pt is not None:
                         plane = getattr(self, '_plane', 'axial')
@@ -695,6 +826,8 @@ class _MaskSliceView(QWidget):
                         self._update_scaled()
                     return True
 
+                # Default: fall through to seg drawing/seed behavior (Select/WL/Zoom/unknown).
+                # (Pan and explicit measurement tools were already handled above.)
                 self._dragging = True
                 self._measuring = False
                 pt = self._image_point(event)
@@ -851,6 +984,7 @@ class SegmentationDialog(QWidget):
         self.mask: Optional[np.ndarray] = None  # uint8 (z,y,x) active segment (legacy compat)
         self._wc = 40.0
         self._ww = 400.0
+        self._invert = False
         self._spacing_row = 1.0
         self._spacing_col = 1.0
         self._slice_spacing = 1.0
@@ -863,6 +997,7 @@ class SegmentationDialog(QWidget):
         self._history_limit = 30
         self._polygon_points: list[tuple[int,int]] = []  # (x,y) in current slice coords
         self._freehand_points: list[tuple[int,int]] = []  # (col,row) in displayed slice coords
+        self._last_non_measure_mode = "Threshold"
         self._freehand_plane: Optional[str] = None
         self._freehand_slice_index: Optional[int] = None
         # Measurements (length/angle/rect/ellipse) in segmentation views
@@ -880,6 +1015,11 @@ class SegmentationDialog(QWidget):
         self._ai_poll_timer.timeout.connect(self._poll_ai_job)
         self._ai_thread = None
         self._ai_worker = None
+
+        # Slice label annotations (DB-backed)
+        self._label_store = None
+        self._slice_labels = []
+        self._show_slice_labels = False
         self._ai_poll_inflight = False
 
         root = QVBoxLayout(self)
@@ -1293,6 +1433,16 @@ class SegmentationDialog(QWidget):
         self.protect_other_labels_chk.setChecked(True)
         self.protect_other_labels_chk.setToolTip("When enabled, brush/shape edits only modify the active segment and do not overwrite other segment labels.")
         go.addWidget(self.protect_other_labels_chk)
+
+        self.chk_show_slice_labels = QCheckBox("Show slice labels (hover tooltip)")
+        self.chk_show_slice_labels.setChecked(False)
+        self.chk_show_slice_labels.setToolTip("When enabled, labeled points/structures on slices show a tooltip on hover. Right-click a slice to add a label.")
+        self.chk_show_slice_labels.toggled.connect(self._on_toggle_slice_labels)
+        go.addWidget(self.chk_show_slice_labels)
+
+        self.btn_export_slice_labels = QPushButton("Export Labels (CSV/XLSX)")
+        self.btn_export_slice_labels.clicked.connect(self._export_slice_labels)
+        go.addWidget(self.btn_export_slice_labels)
 
         fsegs.addWidget(sec_overlay)
 
@@ -2397,6 +2547,10 @@ class SegmentationDialog(QWidget):
         except Exception:
             self.seg_model = None
         self._update_view_orientation_labels()
+        try:
+            self._load_slice_labels()
+        except Exception:
+            self._slice_labels = []
 
     def _wire(self):
         self.axial.slider.valueChanged.connect(self._schedule_view_refresh)
@@ -2443,9 +2597,382 @@ class SegmentationDialog(QWidget):
             # Auto-check if service is already running.
             QTimer.singleShot(800, self._ai_refresh)
 
+    # ---------------------------- Slice labels (DB-backed) ----------------------------
+    def _ensure_label_store(self):
+        if self._label_store is None:
+            try:
+                from ..label_store import LabelStore
+                self._label_store = LabelStore()
+            except Exception:
+                self._label_store = None
+        return self._label_store
+
+    def _current_series_uid(self) -> str:
+        try:
+            imgs = self.images or []
+            if imgs:
+                return str(getattr(imgs[0], 'series_instance_uid', '') or '')
+        except Exception:
+            pass
+        return ''
+
+    def _current_study_uid(self) -> str:
+        try:
+            imgs = self.images or []
+            if imgs:
+                return str(getattr(imgs[0], 'study_instance_uid', '') or '')
+        except Exception:
+            pass
+        return ''
+
+    def _load_slice_labels(self):
+        store = self._ensure_label_store()
+        if store is None:
+            self._slice_labels = []
+            return
+        try:
+            self._slice_labels = store.list_labels(series_uid=self._current_series_uid())
+        except Exception:
+            self._slice_labels = []
+
+    def _on_toggle_slice_labels(self, checked: bool):
+        self._show_slice_labels = bool(checked)
+        if self._show_slice_labels:
+            # Always reload so labels from DB / other sessions are visible.
+            self._load_slice_labels()
+        else:
+            try:
+                QToolTip.hideText()
+            except Exception:
+                pass
+        self._refresh_all()
+
+    def _image_point_to_voxel(self, plane: str, x: int, y: int) -> Optional[tuple[int, int, int]]:
+        if self.volume is None:
+            return None
+        zdim, ydim, xdim = self.volume.shape
+        # x,y are in original image coordinates of the view (same as seed pick handlers use).
+        if plane == 'axial':
+            zi = int(self.axial.slider.value())
+            xi = int(max(0, min(xdim - 1, round(x))))
+            yi = int(max(0, min(ydim - 1, round(y))))
+            return (zi, yi, xi)
+        if plane == 'coronal':
+            yi = int(self.coronal.slider.value())
+            xi = int(max(0, min(xdim - 1, round(x))))
+            # y here is display-row in coronal image (0 top = max z). Convert to zi.
+            zi_display = int(max(0, min(zdim - 1, round(y))))
+            zi = int((zdim - 1) - zi_display)
+            return (zi, yi, xi)
+        if plane == 'sagittal':
+            xi = int(self.sagittal.slider.value())
+            yi = int(max(0, min(ydim - 1, round(x))))
+            zi_display = int(max(0, min(zdim - 1, round(y))))
+            zi = int((zdim - 1) - zi_display)
+            return (zi, yi, xi)
+        return None
+
+    def _add_slice_label_at(self, view, image_point: tuple[int, int]):
+        if self.volume is None:
+            return
+        plane = str(getattr(view, '_plane', 'axial'))
+        try:
+            slice_index = int(view.slider.value())
+        except Exception:
+            slice_index = 0
+        x, y = int(image_point[0]), int(image_point[1])
+        voxel = self._image_point_to_voxel(plane, x, y)
+        if voxel is None:
+            return
+
+        # Prefill with active segment name if any (helps accuracy/consistency).
+        default_text = ""
+        try:
+            if self.seg_model is not None:
+                seg = self.seg_model.get_active_segment()
+                if seg is not None and getattr(seg, 'name', ''):
+                    # Only prefill if this voxel belongs to that segment or if mask is present
+                    try:
+                        if self.mask is not None and tuple(voxel) < self.mask.shape and int(self.mask[voxel]) > 0:
+                            default_text = str(seg.name)
+                    except Exception:
+                        pass
+        except Exception:
+            default_text = ""
+        text, ok = QInputDialog.getText(self, "Add Slice Label", "Label text (structure name):", text=default_text)
+        if not ok:
+            return
+        text = str(text).strip()
+        if not text:
+            return
+
+        patient = None
+        try:
+            if self.geometry is not None:
+                z, yy, xx = voxel
+                p = self.geometry.voxel_to_patient(int(z), int(yy), int(xx))
+                patient = (float(p[0]), float(p[1]), float(p[2]))
+        except Exception:
+            patient = None
+
+        # Capture segment identity at the labeled voxel (for structure-hover accuracy).
+        seg_name = ""
+        seg_label_val = None
+        try:
+            if self.seg_model is not None:
+                seg = self.seg_model.get_active_segment()
+                if seg is not None:
+                    seg_name = str(getattr(seg, 'name', '') or '')
+                    try:
+                        seg_label_val = int(getattr(seg, 'label', None))
+                    except Exception:
+                        seg_label_val = None
+            # If the voxel is inside any nonzero mask, prefer that segment label for hover matching.
+            if self.mask is not None and voxel is not None:
+                z, yy, xx = voxel
+                if 0 <= z < self.mask.shape[0] and 0 <= yy < self.mask.shape[1] and 0 <= xx < self.mask.shape[2]:
+                    mv = int(self.mask[z, yy, xx])
+                    if mv > 0:
+                        seg_label_val = mv
+                        # try to resolve name from model
+                        try:
+                            if self.seg_model is not None:
+                                for s in (getattr(self.seg_model, 'segments', []) or []):
+                                    if int(getattr(s, 'label', -1)) == mv:
+                                        seg_name = str(getattr(s, 'name', '') or seg_name)
+                                        break
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        store = self._ensure_label_store()
+        row = None
+        if store is not None:
+            try:
+                row = store.add_label(
+                    text=text,
+                    plane=plane,
+                    slice_index=slice_index,
+                    image_x=float(x),
+                    image_y=float(y),
+                    voxel_zyx=voxel,
+                    patient_xyz=patient,
+                    series_uid=self._current_series_uid(),
+                    study_uid=self._current_study_uid(),
+                    source_path=str(getattr(self.images[0], 'path', '') if self.images else ''),
+                    segment_name=seg_name,
+                    segment_label=seg_label_val,
+                )
+            except Exception as e:
+                QMessageBox.warning(self, "Label save failed", str(e))
+                return
+        else:
+            row = {
+                'id': f"LBL_{len(self._slice_labels)+1}",
+                'text': text, 'plane': plane, 'slice_index': slice_index,
+                'image_x': float(x), 'image_y': float(y),
+                'voxel_z': voxel[0], 'voxel_y': voxel[1], 'voxel_x': voxel[2],
+                'patient_x': (patient[0] if patient else None),
+                'patient_y': (patient[1] if patient else None),
+                'patient_z': (patient[2] if patient else None),
+                'series_uid': self._current_series_uid(),
+                'study_uid': self._current_study_uid(),
+                'source_path': str(getattr(self.images[0], 'path', '') if self.images else ''),
+                'created_at': '',
+                'segment_name': seg_name,
+                'segment_label': seg_label_val,
+            }
+        self._slice_labels.insert(0, row)
+        # auto-enable display so user sees the label they just added
+        if hasattr(self, 'chk_show_slice_labels') and not self.chk_show_slice_labels.isChecked():
+            self.chk_show_slice_labels.setChecked(True)
+        else:
+            self._refresh_all()
+        self.status.setText(f"Label saved: '{text}' ({plane} slice {slice_index}, voxel z={voxel[0]} y={voxel[1]} x={voxel[2]})")
+
+    def _export_slice_labels(self):
+        store = self._ensure_label_store()
+        if store is None:
+            QMessageBox.warning(self, "Labels", "Label store is not available.")
+            return
+        path, selected = QFileDialog.getSaveFileName(self, "Export Slice Labels", "slice_labels.xlsx", "Excel (*.xlsx);;CSV (*.csv)")
+        if not path:
+            return
+        try:
+            if path.lower().endswith('.csv') or 'CSV' in str(selected):
+                out = store.export_csv(path, series_uid=self._current_series_uid())
+            else:
+                out = store.export_xlsx(path, series_uid=self._current_series_uid())
+            QMessageBox.information(self, "Labels exported", f"Saved labels to:\n{out}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+    def _delete_slice_label(self, row: dict) -> None:
+        if not row:
+            return
+        label_id = str(row.get('id', '') or '')
+        if not label_id:
+            return
+        try:
+            store = self._ensure_label_store()
+            if store is not None:
+                store.delete_label(label_id)
+        except Exception:
+            pass
+        self._slice_labels = [r for r in (self._slice_labels or []) if str(r.get('id', '')) != label_id]
+        try:
+            QToolTip.hideText()
+        except Exception:
+            pass
+        self._refresh_all()
+        try:
+            self.status.setText(f"Deleted label: {row.get('text', '')}")
+        except Exception:
+            pass
+
+    def _labels_for_view(self, plane: str, slice_index: int) -> list[dict]:
+        if not self._show_slice_labels:
+            return []
+        out = []
+        for row in (self._slice_labels or []):
+            try:
+                if str(row.get('plane')) != str(plane):
+                    continue
+                if int(row.get('slice_index', -999999)) != int(slice_index):
+                    continue
+                out.append(row)
+            except Exception:
+                continue
+        return out
+
+    def _slice_label_tooltip(self, view, image_point: tuple[int, int]) -> Optional[str]:
+        if not self._show_slice_labels or self.volume is None:
+            return None
+        plane = str(getattr(view, '_plane', ''))
+        try:
+            slice_index = int(view.slider.value())
+        except Exception:
+            return None
+        labels = self._labels_for_view(plane, slice_index)
+        x, y = float(image_point[0]), float(image_point[1])
+        # 1) Nearest explicit label marker on this slice/plane (most precise).
+        best = None
+        best_d2 = None
+        radius = 12.0
+        for row in labels:
+            try:
+                lx = float(row.get('image_x', 0.0))
+                ly = float(row.get('image_y', 0.0))
+            except Exception:
+                continue
+            d2 = (lx - x) * (lx - x) + (ly - y) * (ly - y)
+            if d2 <= radius * radius and (best_d2 is None or d2 < best_d2):
+                best = row
+                best_d2 = d2
+        if best is not None:
+            return self._format_label_tooltip(best)
+
+        # 2) Structure hover: if hovered voxel belongs to a labeled segment, show that label.
+        try:
+            voxel = self._image_point_to_voxel(plane, int(round(x)), int(round(y)))
+            if voxel is None:
+                return None
+            z, yy, xx = voxel
+            # Determine segment label at voxel (prefer composed model/mask).
+            seg_label_val = None
+            if self.mask is not None and 0 <= z < self.mask.shape[0] and 0 <= yy < self.mask.shape[1] and 0 <= xx < self.mask.shape[2]:
+                mv = int(self.mask[z, yy, xx])
+                if mv > 0:
+                    seg_label_val = mv
+            # If no mask hit, try seg_model active/label volumes (cheap-ish single voxel checks).
+            if seg_label_val is None and self.seg_model is not None:
+                try:
+                    for seg in (getattr(self.seg_model, 'segments', []) or []):
+                        if not bool(getattr(seg, 'visible', True)):
+                            continue
+                        m = getattr(seg, 'mask', None)
+                        if m is not None and 0 <= z < m.shape[0] and 0 <= yy < m.shape[1] and 0 <= xx < m.shape[2]:
+                            if int(m[z, yy, xx]) > 0:
+                                seg_label_val = int(getattr(seg, 'label', 0) or 0)
+                                break
+                except Exception:
+                    pass
+            if seg_label_val is None:
+                return None
+            # Find a label record for this segment (prefer same series; most recent).
+            candidates = []
+            series_uid = self._current_series_uid()
+            for row in (self._slice_labels or []):
+                try:
+                    sl = row.get('segment_label', None)
+                    if sl is None:
+                        continue
+                    if int(sl) != int(seg_label_val):
+                        continue
+                    # Prefer same series
+                    row_series = str(row.get('series_uid', '') or '')
+                    if series_uid and row_series and row_series != series_uid:
+                        continue
+                    candidates.append(row)
+                except Exception:
+                    continue
+            if candidates:
+                # Prefer one from same plane+slice, else most recent (list is already desc by created_at)
+                same_slice = [r for r in candidates if str(r.get('plane')) == plane and int(r.get('slice_index', -1)) == slice_index]
+                chosen = same_slice[0] if same_slice else candidates[0]
+                return self._format_label_tooltip(chosen, voxel=voxel)
+            # No explicit user label, but maybe show segment name as fallback? No: only user labels.
+            return None
+        except Exception:
+            return None
+
+    def _format_label_tooltip(self, row: dict, *, voxel: Optional[tuple[int, int, int]] = None) -> str:
+        parts = [str(row.get('text', 'Label'))]
+        seg_name = str(row.get('segment_name', '') or '').strip()
+        if seg_name and seg_name.lower() != str(row.get('text', '')).strip().lower():
+            parts.append(f"Segment: {seg_name}")
+        try:
+            vz = row.get('voxel_z'); vy = row.get('voxel_y'); vx = row.get('voxel_x')
+            if voxel is not None:
+                vz, vy, vx = voxel
+            if vz is not None and vy is not None and vx is not None:
+                parts.append(f"voxel(z={int(vz)}, y={int(vy)}, x={int(vx)})")
+        except Exception:
+            pass
+        return "\n".join(parts)
+
     def set_external_tool(self, tool: str) -> None:
         """Receive tool selection from main window (pan/select/zoom/wl/length/etc.)."""
-        self._external_tool = str(tool or 'select')
+        new_tool = str(tool or 'select')
+        old_tool = str(getattr(self, '_external_tool', 'select') or 'select')
+        self._external_tool = new_tool
+        # Cancel in-progress measurement when switching tools.
+        if new_tool != old_tool:
+            try:
+                am = getattr(self, '_active_measurement', None)
+                if am is not None:
+                    # Keep only if same tool is still active and it's an angle mid-way? No - be safe and clear.
+                    self._active_measurement = None
+                    self._refresh_all()
+            except Exception:
+                self._active_measurement = None
+
+    def set_invert(self, inverted: bool, *, refresh: bool = True) -> None:
+        self._invert = bool(inverted)
+        if refresh:
+            try:
+                self._refresh_all()
+            except Exception:
+                pass
+
+    def toggle_invert(self) -> bool:
+        self._invert = not bool(getattr(self, '_invert', False))
+        try:
+            self._refresh_all()
+        except Exception:
+            pass
+        return bool(self._invert)
 
     def _active_measurement_tool(self):
         # Main toolbar tool takes precedence for pan/select; measurement modes via combo.
@@ -2501,6 +3028,9 @@ class SegmentationDialog(QWidget):
         self._freehand_slice_index = None
         self._active_measurement = None
         mode = self.mode_combo.currentText()
+        # Remember last non-measure mode so toolbar tool toggles can restore it.
+        if mode and not str(mode).startswith("Measure "):
+            self._last_non_measure_mode = str(mode)
         if "Freehand" in mode:
             self.status.setText("Freehand draw: press and drag on any slice view to draw around a lesion, then release to fill the contour with the active segment color.")
         elif "Polygon" in mode:
@@ -4842,6 +5372,8 @@ class SegmentationDialog(QWidget):
     def _compose_multi(self, base_slice: np.ndarray, index: int, axis: str, alpha: float) -> QImage:
         # Compose base image and all visible segment masks for the given slice.
         gray = _normalize_to_u8(base_slice, self._wc, self._ww)
+        if bool(getattr(self, '_invert', False)):
+            gray = (255 - gray).astype(np.uint8)
         h, w = gray.shape
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         rgba[..., 0] = gray; rgba[..., 1] = gray; rgba[..., 2] = gray; rgba[..., 3] = 255
@@ -4968,7 +5500,7 @@ class SegmentationDialog(QWidget):
             self.ai_status_label.setText(f"Service: exited (code {code}). See log.")
             self._ai_log_msg(f"AI service process exited before becoming ready (code {code}).")
             self._ai_log_msg("Common causes: port 8765 already in use, missing dependencies in the AI env, or import error.")
-            self._ai_log_msg("Try starting manually: .venv-ai\\Scripts\\activate  then  python scripts/start_ai_service.py --host 127.0.0.1 --port 8765")
+            self._ai_log_msg("Try starting manually: .venv-ai\\Scripts\\activate  then  python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765")
 
     def _run_io_with_progress(self, title: str, label: str, fn, on_done=None, on_error=None, max_value: int = 0):
         """Run an import/export task in a background thread with a progress dialog.
@@ -5432,7 +5964,7 @@ class SegmentationDialog(QWidget):
         def failed(msg):
             self.ai_status_label.setText("Service: not connected")
             self._ai_log_msg(f"AI service not reachable: {msg}")
-            self._ai_log_msg("Tip: click 'Start Service' (uses .venv-ai if present), or run manually: python scripts/start_ai_service.py --host 127.0.0.1 --port 8765")
+            self._ai_log_msg("Tip: click 'Start Service' (uses .venv-ai if present), or run manually: python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765")
 
         self._run_ai_call(work, on_done=done, on_error=failed)
 

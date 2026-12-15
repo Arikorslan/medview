@@ -6,7 +6,7 @@ numpy>=1.24
 httpx>=0.27
 python-multipart>=0.0.9
 
-# AI/runtime dependencies (install in the AI env; see scripts/setup_ai_env.py)
+# AI/runtime dependencies (install in the AI env; see scripts/ai/setup_ai_env.py)
 # torch            # install the CUDA/CPU build matching your machine
 # monai            # MONAI bundle/runtime
 # fire             # required by `python -m monai.bundle run` (bundle CLI)

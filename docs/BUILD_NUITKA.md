@@ -1,5 +1,7 @@
 # MedView Compile / Build Guide (Nuitka)
 
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+
 This guide explains how to compile MedView into a standalone desktop application using **Nuitka**.
 
 > **Important:** A Windows `.exe` must be built **on Windows**. Building on Linux/macOS produces a Linux/macOS binary. This Linux workspace cannot produce a Windows `.exe`.
@@ -55,12 +57,12 @@ python -m pip install -U nuitka ordered-set zstandard
 
 **CMD:**
 ```bat
-build_windows_nuitka.cmd
+scripts/build/build_windows_nuitka.cmd
 ```
 
 **PowerShell:**
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build_windows_nuitka.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\build\build_windows_nuitka.ps1
 ```
 
 ### Option B: manual Nuitka command
@@ -108,7 +110,7 @@ Output will be a folder under `build\` containing `MedView.exe` and dependencies
 After building `build\MedView.exe`:
 
 1. Install [Inno Setup](https://jrsoftware.org/isinfo.php)
-2. Open `installer_windows.iss`
+2. Open `scripts/build/installer_windows.iss`
 3. Compile
 
 Output:
@@ -117,7 +119,7 @@ Output:
 ## 6) Linux build (optional)
 
 ```bash
-bash build_linux_nuitka.sh
+bash scripts/build/build_linux_nuitka.sh
 ```
 
 Output:
