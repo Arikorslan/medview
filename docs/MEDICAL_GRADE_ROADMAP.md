@@ -198,16 +198,16 @@ Measured facts from the current tree (December 2026):
 
 | Finding | Evidence | Recommendation |
 |---|---|---|
-| `segmentation_dialog.py` is 6,464 lines / 241 methods; `main_window.py` 3,075 lines / 117 methods | `wc -l`, `grep -c "    def "` | Split into modules: slice-view widget, segment panel, export/import, measurements, AI bridge. Do it incrementally with tests to avoid regression |
-| **597 `except Exception`** handlers, **325** of them silently `pass` | grep counts | In medical software a swallowed exception can silently corrupt a mask or misreport a measurement. Replace with specific exception types + `logging`; audit every `pass` (keep only for truly optional niceties) |
+| `segmentation_dialog.py` is 7,050 lines / 257 methods; `main_window.py` 3,054 lines / 117 methods (measured after scan round #2) | `wc -l`, `grep -c "    def "` | Split into modules: slice-view widget, segment panel, export/import, measurements, AI bridge. Do it incrementally with tests to avoid regression |
+| **~719 broad `except`** handlers, **~383** of them silently `pass` (measured after scan round #2) | grep counts | In medical software a swallowed exception can silently corrupt a mask or misreport a measurement. Replace with specific exception types + `logging`; audit every `pass` (keep only for truly optional niceties) |
 | Duplicated helpers: `_normalize_to_u8` defined twice (`mpr_dialog.py`, `mpr_workstation.py`); `_np_to_qimage` also duplicated; `numpy_to_qimage` in `dicom_loader.py` keeps numpy buffer attached, the others `.copy()` | grep | One `medview/imaging_utils.py`; one QImage conversion policy (avoid double copy in hot paths: `qimg.copy()` copies the whole frame every compose) |
 | Full-volume algorithms run **synchronously on the GUI thread**: threshold, region grow, fill holes (looped per slice), morphology | `_apply_threshold` (~3928), `_apply_region_grow` (~3940) | Reuse the existing `_run_io_with_progress` QThread pattern for algorithms too; chunk by slices; show cancel |
-| Undo snapshots copy the whole volume ×30 | §2.3 | Delta/compressed snapshots, memory budget |
+| Undo snapshots copy the whole volume ×30 | §2.3 | ✅ Done in roadmap pass: snapshots are compressed (zlib packed dicts) with a 512 MB budget; 30-step limit retained |
 | Volume held as float32 in the dialog (~314 MB for 512×512×300) plus uint8 mask plus uint8 labels | `np.stack([im.modality_pixels ...])` | Keep the volume in its native dtype (int16 + slope/intercept) and cast per slice when compositing; store masks as packed bits where possible |
 | `mpr2d` inline panel decodes **all** slices synchronously on first open | `_ensure_mpr2d_volume` | Move to the same background indexing used for loading |
-| Dependencies are lower-bounded only (`PySide6>=6.5`, `pydicom>=2.4`, `numpy>=1.24`) | `requirements.txt` | Pin exact versions for reproducible builds; record them in the About/diagnostics output and in a SBOM |
+| Dependencies are lower-bounded only (`PySide6>=6.5`, `pydicom>=3.0.1`, `numpy>=1.24`, `highdicom>=0.29`) | `requirements.txt` | Pin exact versions for reproducible builds; record them in the About/diagnostics output and in a SBOM |
 | No CI configuration, no `pyproject.toml`, no linter/type config found | repo root | Add `pyproject.toml` + ruff + mypy (core modules) + GitHub Actions running `pytest` (offscreen) on Linux/Windows |
-| `FEATURE_STATUS.md` is stale vs code (e.g. segmentation and DICOM SEG shown as ⬜ "not implemented" but are implemented) | docs | For an audit trail, documentation drift is a finding. Update or auto-check the doc against capability flags |
+| `FEATURE_STATUS.md` is stale vs code (e.g. segmentation and DICOM SEG shown as ⬜ "not implemented" but are implemented) | docs | ✅ Updated in scan round #2: segmentation section, oblique MPR, CPR, 3D rendering/surface rows and anonymisation rows reconciled with the code. Auto-checking docs against capability flags remains open |
 
 Also worth keeping as-is: the background-thread retention helper (`background.py::retain_thread`) is a good
 pattern — it prevented exactly the class of Qt crash that bites medical apps in the field.

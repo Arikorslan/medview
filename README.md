@@ -37,6 +37,7 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
   - [1. Viewer Setup](#1-viewer-setup)
   - [2. Run the Viewer](#2-run-the-viewer)
   - [3. Optional: AI Service Setup](#3-optional-ai-service-setup)
+  - [4. Run the Tests](#4-run-the-tests)
 - [Controls](#controls)
 - [Build / Package](#build--package)
 - [App Icon](#app-icon)
@@ -251,6 +252,19 @@ python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
 ```
 
 See [docs/AI_SERVICE.md](docs/AI_SERVICE.md) for details, safety notes, and troubleshooting.
+
+### 4. Run the Tests
+
+```bash
+# GUI/viewer suite (offscreen Qt — works headless)
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q
+
+# AI service suite
+python -m pytest ai_service/tests/ -q
+```
+
+Requires `pytest` (and SimpleITK for the NIfTI/direction tests — they skip if missing).
+Deep-scan audit reports and their fix tables live in [docs/scan_reports/](docs/scan_reports/README.md).
 
 ## Controls
 

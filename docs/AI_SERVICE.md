@@ -32,7 +32,7 @@ This is the **independent** local AI inference service for MedView. It runs as a
 - `GET /api/v1/jobs/{id}/result`
 - `WS /api/v1/ws/jobs/{id}` (progress stream)
 
-The service binds to `127.0.0.1` by default. If `MEDVIEW_AI_TOKEN` is set, requests must include `X-MedView-AI-Token`.
+The service binds to `127.0.0.1` by default. If `MEDVIEW_AI_TOKEN` is set, requests must include `X-MedView-AI-Token` (missing/wrong token → HTTP 401). The WebSocket stream accepts the token either as the same header or as a `?token=` query parameter (rejected connections close with code 4401). `GET /api/v1/health` is always reachable without a token.
 
 When started from the GUI, MedView will prefer `.venv-ai` (if present in the project root) or the `MEDVIEW_AI_PYTHON` environment variable; otherwise it uses the current Python interpreter.
 

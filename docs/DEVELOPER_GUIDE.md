@@ -183,6 +183,15 @@ When adding features that transform/resample volumes, preserve:
 - origin/direction/orientation metadata
 - source DICOM UIDs/provenance
 
+**Direction convention (easy to get wrong):** the manifest's
+`direction_cosines` and `row_dir_xyz` / `col_dir_xyz` / `slice_dir_xyz` are
+the voxel-axis directions listed as **rows**. SimpleITK/NIfTI store the
+direction matrix **transposed** (axis directions are *columns*:
+`physical = origin + D @ (spacing * index)`). Always convert with
+`itk_direction_cosines()` from `medview/ai/volume_export.py` when calling
+`SetDirection` or building a NIfTI affine — passing the row-layout directly
+silently mis-orients coronal/sagittal/oblique volumes.
+
 ---
 
 ## 4) Main GUI modules (where to change what)
@@ -279,11 +288,18 @@ python -m py_compile run.py medview/main_window.py medview/widgets/segmentation_
 
 ### Tests
 ```bash
-python -m pytest ai_service/tests/test_api_smoke.py -v
-python -m pytest ai_service/tests/test_io_and_adapters.py -v
-```
+# Viewer / GUI suite (offscreen Qt; no display needed)
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q
 
-Some IO tests skip when optional deps (SimpleITK/nibabel) are missing.
+# AI service suite
+python -m pytest ai_service/tests/ -v
+```
+The GUI tests spawn offscreen-Qt subprocesses (see `tests/test_medical_grade_fixes.py`
+and `tests/test_deep_scan_round2.py` for the fixture helpers). Some IO tests skip
+when optional deps (SimpleITK/nibabel) are missing.
+
+Deep-scan findings and their regression tests are archived under
+`docs/scan_reports/`.
 
 ---
 

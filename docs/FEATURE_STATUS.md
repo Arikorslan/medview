@@ -1,6 +1,6 @@
 # Feature Status (vs. "Professional Desktop DICOM Viewer – Feature Specification")
 
-> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Roadmap](MEDICAL_GRADE_ROADMAP.md) · [Scan Reports](scan_reports/README.md) · [Scripts](../scripts/README.md)
 
 This document maps the requested specification to the current MedView codebase status.
 
@@ -22,7 +22,7 @@ Legend:
 - ✅ Duplicate detection (SOPInstanceUID/path)
 - 🟡 Corrupted/incomplete study identification (file-level read errors reported; deeper study completeness checks pending)
 - 🟡 Study search/filtering (study browser filter); favourites/recent studies ⬜
-- ✅ Patient anonymisation (basic anonymize & export DICOM)
+- ✅ Patient anonymisation (removes direct identifiers, scrubs nested sequences, zeroes dates/times, regenerates UIDs, strips private tags; not a full PS3.15 profile — review before sharing)
 - ✅ Reliable image ordering using DICOM spatial metadata (ImagePositionPatient/SliceLocation/InstanceNumber)
 
 ## 2. Diagnostic Image Viewing
@@ -57,29 +57,29 @@ Legend:
 ## 4. Advanced Image Reconstruction
 - ✅ Multiplanar Reconstruction (MPR) (orthogonal, numpy-based)
 - ✅ Axial, coronal and sagittal reconstruction
-- 🟡 Oblique MPR ⬜ (orthogonal implemented)
-- 🟡 3D volume rendering ⬜ (VTK/PyVista integration path planned; not enabled by default in this environment)
+- ✅ Oblique MPR (in-plane rotation + coronal/sagittal tilt via the MPR workstation oblique viewport)
+- 🟡 3D volume rendering (VTK-based volume view with presets, isosurface, clip planes and mask-surface overlay, available from the segmentation "3D preview" and when VTK is installed; the main-window 3D tab is not wired in this build)
 - ✅ Maximum Intensity Projection (MIP)
 - ✅ Minimum Intensity Projection (MinIP)
 - ✅ Average Intensity Projection (AIP)
 - ✅ Slab reconstruction (slab thickness control)
-- ⬜ Curved Planar Reconstruction (CPR)
+- 🟡 Curved Planar Reconstruction (CPR) (centreline-point CPR workflow in the MPR workstation oblique viewport; basic — validate)
 - 🟡 Volume cropping and clipping ⬜
-- ⬜ 3D surface rendering
+- 🟡 3D surface rendering (STL/OBJ/PLY/VTK export via marching cubes; requires scikit-image)
 
 ## 5. Segmentation and Image Processing
-- ⬜ Manual segmentation with brush and eraser
-- ⬜ Threshold-based segmentation
-- ⬜ Region growing and connected component analysis
-- ⬜ Watershed segmentation
-- ⬜ Multiple segmentation labels and masks
-- ⬜ 3D surface generation
-- ⬜ Segmentation volume calculations
-- 🟡 DICOM SEG import and export (export/import implemented with highdicom; per-segment algorithm provenance MANUAL/SEMIAUTOMATIC/AUTOMATIC recorded in export and preserved on import)
-- ⬜ Future AI-assisted organ, bone, lesion and tumour segmentation
+- ✅ Manual segmentation with brush and eraser (slice + 3D brush, freehand/polygon/rectangle/ellipse fill, undo/redo with compressed budgeted history)
+- ✅ Threshold-based segmentation (presets + ROI; morphology: fill holes, keep largest)
+- ✅ Region growing and connected component analysis (seed region growing, connected components)
+- ✅ Watershed segmentation (gradient watershed on seeded ROI; morphological Chan–Vese active contour also available)
+- ✅ Multiple segmentation labels and masks (per-label visibility, opacity, lock, rename, merge/delete, colour)
+- ✅ 3D surface generation (STL / OBJ / PLY / VTK export via marching cubes when scipy/skimage available)
+- ✅ Segmentation volume calculations (mm³ / cm³, voxel counts, bounding box, centroid in patient space — uses the volume geometry)
+- 🟡 DICOM SEG import and export (export/import implemented with highdicom; per-segment algorithm provenance MANUAL/SEMIAUTOMATIC/AUTOMATIC recorded in export and preserved on import; frame mapping by SOP UID or ImagePositionPatient)
+- 🟡 AI-assisted organ, bone, lesion and tumour segmentation (local AI service + MONAI bundles; spleen bundle adapter + threshold dev pipeline; more models installable)
 
 ## 6. DICOM Networking and PACS Integration
-- 🟡 DICOM C-STORE ✅ (send current DICOM), C-FIND ✅, C-MOVE ✅ (function/UI basic), C-GET ✅
+- 🟡 DICOM C-STORE ✅ (send current DICOM), C-FIND ✅, C-MOVE ✅ (function/UI basic; final DIMSE status now checked — failures no longer report success), C-GET ✅
 - ⬜ DICOMweb QIDO-RS, WADO-RS and STOW-RS
 - ✅ Remote PACS server configuration (AE/host/port)
 - ✅ AE Title, IP address and port configuration
@@ -107,7 +107,7 @@ Legend:
 - 🟡 Configurable DICOM storage directories (download folder configurable in PACS dialog; global settings pending)
 - ✅ Patient and study search/filter
 - ⬜ Patient merging with safeguards
-- ✅ Data anonymisation (basic DICOM anonymize & export)
+- ✅ Data anonymisation (identifiers removed, nested sequences scrubbed, dates zeroed, UIDs regenerated, private tags stripped; basic — not a full PS3.15 profile)
 - ⬜ User accounts and role-based access control
 - ⬜ Audit trails and activity logging
 - ⬜ Database backup and restoration
@@ -198,4 +198,4 @@ Legend:
 
 ## Notes on "all features met"
 The codebase now includes working implementations for the core viewer workflow and several advanced features (lazy loading/LRU, MPR+MIP/MinIP/AIP, PACS C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE, anonymization, exports, icon UI).  
-Some items in the full professional spec (3D volume rendering, segmentation, DICOMweb, SR/SEG, RBAC/audit DB, hanging protocols, full automated QA validation, regulatory-grade GSDF/calibration) are **not fully implemented yet** and require additional development and formal validation.
+Some items in the full professional spec (full 3D volume rendering in the main window, DICOMweb, SR export, RBAC/audit DB, hanging protocols, full automated QA validation, regulatory-grade GSDF/calibration) are **not fully implemented yet** and require additional development and formal validation. Status entries above were reconciled with the code in the deep-scan round #2 pass — see [scan_reports/SCAN_ROUND2_FINDINGS.md](scan_reports/SCAN_ROUND2_FINDINGS.md).
