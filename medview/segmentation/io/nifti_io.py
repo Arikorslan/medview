@@ -6,7 +6,7 @@ Preserves spacing/origin/direction when metadata is provided.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 import json
 import numpy as np
 
@@ -16,6 +16,21 @@ def _require_volume(arr: np.ndarray) -> np.ndarray:
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D volume (z,y,x), got shape {arr.shape}")
     return arr
+
+
+def _itk_direction(rd, cd, sd) -> tuple[float, ...]:
+    """ITK direction matrix (row-major) from volume axis direction vectors.
+
+    ITK stores direction cosines row-major with the image-axis directions as
+    **columns**: ``physical = origin + D @ (spacing * index)``. ``row_dir`` /
+    ``col_dir`` / ``slice_dir`` are those columns (voxel x/y/z axes), so the
+    flat row-major list is their transpose.
+    """
+    return (
+        float(rd[0]), float(cd[0]), float(sd[0]),
+        float(rd[1]), float(cd[1]), float(sd[1]),
+        float(rd[2]), float(cd[2]), float(sd[2]),
+    )
 
 
 def _geometry_to_sitk(geometry: dict | None, shape_zyx: tuple[int, int, int]):
@@ -30,11 +45,7 @@ def _geometry_to_sitk(geometry: dict | None, shape_zyx: tuple[int, int, int]):
         rd = geometry.get("row_dir_xyz") or [1.0, 0.0, 0.0]
         cd = geometry.get("col_dir_xyz") or [0.0, 1.0, 0.0]
         sd = geometry.get("slice_dir_xyz") or [0.0, 0.0, 1.0]
-        direction = (
-            float(rd[0]), float(rd[1]), float(rd[2]),
-            float(cd[0]), float(cd[1]), float(cd[2]),
-            float(sd[0]), float(sd[1]), float(sd[2]),
-        )
+        direction = _itk_direction(rd, cd, sd)
     spacing_xyz = (float(spacing_zyx[2]), float(spacing_zyx[1]), float(spacing_zyx[0]))
     return spacing_xyz, origin_xyz, direction
 
@@ -85,7 +96,7 @@ def save_nifti(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | Non
             Path(str(path) + ".json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
         return str(path)
     except Exception as e:
-        raise RuntimeError(f"Cannot save NIfTI (install SimpleITK or nibabel): {e}")
+        raise RuntimeError(f"Cannot save NIfTI (install SimpleITK or nibabel): {e}") from e
 
 
 def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
@@ -147,7 +158,7 @@ def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
                 pass
         return arr.astype(np.float32), meta
     except Exception as e:
-        raise RuntimeError(f"Cannot load NIfTI (install SimpleITK or nibabel): {e}")
+        raise RuntimeError(f"Cannot load NIfTI (install SimpleITK or nibabel): {e}") from e
 
 
 def export_labelmap_nifti(path: str | Path, labels_zyx: np.ndarray, *, geometry: dict | None = None, metadata: dict | None = None) -> str:

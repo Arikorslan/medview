@@ -1,17 +1,19 @@
 """PACS Query/Retrieve dialog (C-ECHO / C-FIND / C-GET) using pynetdicom."""
 from __future__ import annotations
 
+from .. import notifications
+
+
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal, QObject, QThread
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
-    QFileDialog, QGroupBox, QWidget, QSplitter, QSizePolicy,
+    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QGroupBox, QSplitter,
 )
 
-from ..pacs import PacsConfig, echo, find_studies, find_series, get_series, move_series, store_files, PacsResult
+from ..pacs import PacsConfig, echo, find_studies, find_series, get_series, move_series, PacsResult
 
 
 class _PacsWorker(QObject):
@@ -181,17 +183,44 @@ class PacsDialog(QDialog):
 
     def _run_worker(self, fn, *args, on_done=None, **kwargs) -> None:
         if self._thread is not None and self._thread.isRunning():
-            QMessageBox.information(self, "Busy", "A PACS operation is already running.")
+            notifications.information(self, "Busy", "A PACS operation is already running.")
             return
-        self._thread = QThread(self)
-        self._worker = _PacsWorker(fn, *args, **kwargs)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(on_done)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._thread.finished.connect(self._thread.deleteLater)
-        self._thread.start()
+        # Signals connected to plain Python callables run in the emitting
+        # (worker) thread; route the result through a GUI-thread bridge so
+        # on_done can safely update widgets and show notifications.
+        class _Bridge(QObject):
+            done = Signal(object)
+
+        bridge = _Bridge(self)
+        self._bridge = bridge
+        thread = QThread(self)
+        worker = _PacsWorker(fn, *args, **kwargs)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        if on_done is not None:
+            bridge.done.connect(on_done)
+            worker.finished.connect(bridge.done)
+        # Quit the thread even if the dialog (and bridge) is destroyed first.
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread._medview_keepalive = worker  # worker must outlive dialog close
+        self._thread = thread
+        self._worker = worker
+        from ..background import retain_thread
+        retain_thread(thread)  # never destroy a QThread while it is running
+        thread.start()
+
+    def shutdown_background(self, timeout_ms: int = 3000) -> None:
+        from ..background import stop_thread
+        stop_thread(getattr(self, '_thread', None), timeout_ms=timeout_ms)
+        self._thread = None
+
+    def closeEvent(self, event):
+        try:
+            self.shutdown_background()
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _browse_download_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select Download Folder", self.download_dir_edit.text().strip() or str(Path.home()))
@@ -207,9 +236,9 @@ class PacsDialog(QDialog):
             self._set_busy(False)
             self.status_label.setText(result.message)
             if result.success:
-                QMessageBox.information(self, "C-ECHO", result.message)
+                notifications.information(self, "C-ECHO", result.message)
             else:
-                QMessageBox.warning(self, "C-ECHO failed", result.message)
+                notifications.warning(self, "C-ECHO failed", result.message)
 
         self._run_worker(echo, cfg, on_done=done)
 
@@ -221,7 +250,7 @@ class PacsDialog(QDialog):
             self._set_busy(False)
             self.status_label.setText(result.message)
             if not result.success:
-                QMessageBox.warning(self, "C-FIND failed", result.message)
+                notifications.warning(self, "C-FIND failed", result.message)
                 return
             self._studies = result.datasets
             self._populate_studies()
@@ -271,7 +300,7 @@ class PacsDialog(QDialog):
     def _do_find_series(self) -> None:
         study_uid = self._selected_study_uid()
         if not study_uid:
-            QMessageBox.information(self, "Select a study", "Select a study in the table first.")
+            notifications.information(self, "Select a study", "Select a study in the table first.")
             return
         cfg = self._read_config()
         self._set_busy(True, "Searching series (C-FIND)...")
@@ -280,7 +309,7 @@ class PacsDialog(QDialog):
             self._set_busy(False)
             self.status_label.setText(result.message)
             if not result.success:
-                QMessageBox.warning(self, "C-FIND series failed", result.message)
+                notifications.warning(self, "C-FIND series failed", result.message)
                 return
             self._series = result.datasets
             self._populate_series()
@@ -307,7 +336,7 @@ class PacsDialog(QDialog):
         study_uid = self._selected_study_uid()
         series_uid = self._selected_series_uid()
         if not study_uid or not series_uid:
-            QMessageBox.information(self, "Select series", "Select a study and a series first.")
+            notifications.information(self, "Select series", "Select a study and a series first.")
             return
         cfg = self._read_config()
         out_dir = Path(cfg.download_dir) / study_uid / series_uid
@@ -318,9 +347,9 @@ class PacsDialog(QDialog):
             self._set_busy(False)
             self.status_label.setText(result.message)
             if not result.success:
-                QMessageBox.warning(self, "C-GET failed", result.message)
+                notifications.warning(self, "C-GET failed", result.message)
                 return
-            QMessageBox.information(self, "Retrieve complete", result.message)
+            notifications.information(self, "Retrieve complete", result.message)
             if result.files:
                 # Emit the folder containing files
                 self.seriesDownloaded.emit(str(out_dir))
@@ -331,7 +360,7 @@ class PacsDialog(QDialog):
         study_uid = self._selected_study_uid()
         series_uid = self._selected_series_uid()
         if not study_uid or not series_uid:
-            QMessageBox.information(self, "Select series", "Select a study and a series first.")
+            notifications.information(self, "Select series", "Select a study and a series first.")
             return
         cfg = self._read_config()
         from PySide6.QtWidgets import QInputDialog
@@ -344,8 +373,8 @@ class PacsDialog(QDialog):
             self._set_busy(False)
             self.status_label.setText(result.message)
             if result.success:
-                QMessageBox.information(self, "C-MOVE", result.message)
+                notifications.information(self, "C-MOVE", result.message)
             else:
-                QMessageBox.warning(self, "C-MOVE failed", result.message)
+                notifications.warning(self, "C-MOVE failed", result.message)
 
         self._run_worker(move_series, cfg, study_uid, series_uid, dest_aet.strip(), on_done=done)

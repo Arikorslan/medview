@@ -37,6 +37,12 @@ class SegmentDef:
     locked: bool = False
     category: str = "General"
     note: str = ""
+    # DICOM SEG algorithm/provenance tracking (Segment Algorithm Type 0062,0008).
+    # Values: "MANUAL" (hand-drawn), "SEMIAUTOMATIC" (built-in tool/refined),
+    # "AUTOMATIC" (e.g. AI model output). Recorded per segment so exports do not
+    # present algorithmic output as manual contours.
+    algorithm_type: str = "MANUAL"
+    provenance: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -56,6 +62,31 @@ class SegmentStats:
     intensity_max: Optional[float] = None
     intensity_mean: Optional[float] = None
     intensity_std: Optional[float] = None
+
+
+def _compress_labels(labels: np.ndarray) -> dict:
+    """Compressed undo snapshot of a label volume (lossless)."""
+    a = np.array(labels, copy=True, order="C")
+    raw = a.tobytes()
+    if len(raw) < 1_048_576:
+        return {"raw": a}
+    import zlib
+    return {"z": zlib.compress(raw, 1), "shape": tuple(int(v) for v in a.shape), "dtype": str(a.dtype)}
+
+
+def _decompress_labels(snap, shape=None) -> np.ndarray:
+    """Restore a snapshot produced by :func:`_compress_labels`."""
+    if isinstance(snap, dict):
+        if "raw" in snap:
+            return np.array(snap["raw"], copy=True)
+        if "z" in snap:
+            import zlib
+            raw = zlib.decompress(snap["z"])
+            arr_shape = tuple(snap.get("shape") or shape or ())
+            dt = np.dtype(str(snap.get("dtype") or "uint8"))
+            return np.frombuffer(raw, dtype=dt).reshape(arr_shape).copy()
+    # Legacy plain arrays
+    return np.array(snap, copy=True)
 
 
 def color_to_rgba(color: str, opacity: float = 1.0) -> tuple[float, float, float, float]:
@@ -124,6 +155,15 @@ class SegmentationModel:
         lbl = self.ensure_active()
         return (self.labels == lbl).astype(np.uint8)
 
+    def set_labels(self, labels: np.ndarray) -> None:
+        """Replace the full multi-label volume (validated, copied)."""
+        arr = np.asarray(labels)
+        if arr.shape != self.labels.shape:
+            raise ValueError(
+                f"Label volume shape mismatch: got {arr.shape}, expected {self.labels.shape}"
+            )
+        self.labels = np.array(arr, copy=True).astype(self.labels.dtype, copy=False)
+
     def set_active_mask(self, mask: np.ndarray) -> None:
         lbl = self.ensure_active()
         m = np.asarray(mask) > 0
@@ -133,14 +173,17 @@ class SegmentationModel:
         self.labels[(~m) & (self.labels == lbl)] = 0
 
     def push_history(self) -> None:
-        self._history.append(self.labels.copy())
+        # Store a compressed copy: full-volume label copies grow quickly
+        # (512x512x300 uint8 is ~78 MB per snapshot).
+        self._history.append(_compress_labels(self.labels))
         if len(self._history) > self._history_limit:
             self._history = self._history[-self._history_limit:]
 
     def undo(self) -> bool:
         if not self._history:
             return False
-        self.labels = self._history.pop()
+        snap = self._history.pop()
+        self.labels = _decompress_labels(snap, self.labels.shape)
         return True
 
     def clear_active(self) -> None:

@@ -1,20 +1,23 @@
 """Advanced 3D slicer window: Axial/Coronal/Sagittal MPR + VTK 3D volume."""
 from __future__ import annotations
 
+from .. import notifications
+
+
 from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, QPoint, Signal
-from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QMouseEvent
+from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QGridLayout,
     QSizePolicy, QComboBox, QSpinBox, QPushButton, QSplitter, QFrame,
-    QFileDialog, QMessageBox, QGroupBox,
+    QFileDialog, QMenu,
 )
 
 from ..dicom_loader import DicomImage
 from .mpr_dialog import _normalize_to_u8, _np_to_qimage, _estimate_slice_spacing
-from .volume_view import VolumeViewWidget, vtk_available
+from .volume_view import VolumeViewWidget
 from .body_localizer import BodyLocalizerWidget
 from ..localization import LocalizationStore
 from ..mpr.volume_geometry import geometry_from_images
@@ -36,6 +39,13 @@ class _InteractiveSliceView(QWidget):
         self._image_size = (0, 0)
         self._display_rect = None  # QRect of pixmap inside label
         self._dragging = False
+        # Manual width/height size factors (1.0 = fitted) for correcting the
+        # displayed aspect ratio of derived views.
+        self._size_w = 1.0
+        self._size_h = 1.0
+        self._context_menu_open = False
+        self._context_menu_last_close = 0.0
+        self._ctx_global_pos = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
@@ -96,7 +106,16 @@ class _InteractiveSliceView(QWidget):
             self.image_label.clear()
             return
         target = self.image_label.size()
-        scaled = self._pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        base = self._pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        size_w = max(0.25, min(4.0, float(getattr(self, '_size_w', 1.0) or 1.0)))
+        size_h = max(0.25, min(4.0, float(getattr(self, '_size_h', 1.0) or 1.0)))
+        if abs(size_w - 1.0) > 1e-3 or abs(size_h - 1.0) > 1e-3:
+            sw = max(1, int(round(base.width() * size_w)))
+            sh = max(1, int(round(base.height() * size_h)))
+            scaled = self._pixmap.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+        else:
+            scaled = base
         # compute display rect (pixmap is centered in label)
         xoff = (self.image_label.width() - scaled.width()) // 2
         yoff = (self.image_label.height() - scaled.height()) // 2
@@ -121,11 +140,69 @@ class _InteractiveSliceView(QWidget):
             scaled = pm
         self.image_label.setPixmap(scaled)
 
+    # ---------- manual size / aspect adjustment ----------
+    def set_view_size_scale(self, sx: float, sy: float) -> None:
+        """Set manual width/height scale factors (1.0 = fitted) and repaint."""
+        self._size_w = max(0.25, min(4.0, float(sx)))
+        self._size_h = max(0.25, min(4.0, float(sy)))
+        self._update_scaled()
+
+    def reset_view_size(self) -> None:
+        self.set_view_size_scale(1.0, 1.0)
+
+    def _menu_adjust_size(self, _checked=False):
+        from .view_size_popup import show_view_size_popup
+        show_view_size_popup(self, getattr(self, '_ctx_global_pos', None))
+
+    def _menu_reset_size(self, _checked=False):
+        self.reset_view_size()
+
+    def _show_context_menu(self, event=None):
+        if getattr(self, '_context_menu_open', False):
+            return
+        import time
+        now = time.monotonic()
+        if now - float(getattr(self, '_context_menu_last_close', 0.0) or 0.0) < 0.25:
+            return
+        try:
+            from PySide6.QtGui import QCursor
+            gp = QCursor.pos()
+        except Exception:
+            gp = None
+        self._ctx_global_pos = gp
+        self._context_menu_open = True
+        try:
+            menu = QMenu(self)
+            self._context_menu = menu
+            a_size = menu.addAction("Adjust Size\u2026")
+            a_size.setToolTip("Width / height sliders to correct the image size and aspect ratio")
+            a_reset = menu.addAction("Reset Size (100%)")
+            a_reset.setEnabled(abs(self._size_w - 1.0) > 1e-3 or abs(self._size_h - 1.0) > 1e-3)
+            a_size.triggered.connect(self._menu_adjust_size)
+            a_reset.triggered.connect(self._menu_reset_size)
+
+            def _closed(*_args):
+                self._context_menu_open = False
+                try:
+                    self._context_menu_last_close = time.monotonic()
+                except Exception:
+                    self._context_menu_last_close = 0.0
+
+            menu.aboutToHide.connect(_closed)
+            menu.popup(gp)
+        except Exception:
+            self._context_menu_open = False
+
     def eventFilter(self, obj, event):
         if obj is self.image_label:
             et = event.type()
             if et == event.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.doubleClicked.emit()
+                return True
+            if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+                self._show_context_menu(event)
+                return True
+            if et == event.Type.ContextMenu:
                 return True
             if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self._dragging = True
@@ -482,8 +559,7 @@ class Slicer3DWindow(QWidget):
 
     def _export_landmarks(self):
         if not self.localization.landmarks and not self.localization.lesions:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.information(self, "Export landmarks", "No landmarks to export.")
+            notifications.information(self, "Export landmarks", "No landmarks to export.")
             return
         path, selected = QFileDialog.getSaveFileName(self, "Export landmarks", "landmarks.json", "JSON (*.json);;CSV (*.csv)")
         if not path:
@@ -495,8 +571,7 @@ class Slicer3DWindow(QWidget):
                 self.localization.save_json(path)
             self.status.setText(f"Landmarks exported: {path}")
         except Exception as e:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def _build_volume(self) -> None:
         imgs = [im for im in self.images if im.modality_pixels is not None and im.modality_pixels.ndim == 2]
@@ -513,7 +588,10 @@ class Slicer3DWindow(QWidget):
         def key(im: DicomImage):
             loc = im.slice_location if im.slice_location is not None else float("inf")
             inst = im.instance_number if im.instance_number is not None else 10**9
-            return (loc, inst)
+            # Multi-frame series: every frame of a file shares instance_number,
+            # so frame_index is the tie-breaker that preserves frame order.
+            fidx = int(getattr(im, "frame_index", 0) or 0)
+            return (loc, inst, fidx)
         filtered.sort(key=key)
         self.volume = np.stack([im.modality_pixels for im in filtered], axis=0)
         mid = filtered[len(filtered)//2]
@@ -586,7 +664,7 @@ class Slicer3DWindow(QWidget):
                     v.btn_max.setText("Maximize")
         else:
             self._maximized_view = view
-            for v, (r, c, rs, cs) in self._view_positions.items():
+            for v, _pos in self._view_positions.items():
                 if v is view:
                     self._mpr_grid.removeWidget(v)
                     self._mpr_grid.addWidget(v, 0, 0, 2, 2)
@@ -620,19 +698,37 @@ class Slicer3DWindow(QWidget):
         self.ww_label.setText(str(int(self._ww)))
         self._refresh_all()
 
+    def _view_point_to_volume(self, view, x: int, y: int, nx: int, ny: int) -> tuple[int, int]:
+        """Convert a view click (display-image pixels) to volume voxel indices.
+
+        The slice views display a spacing-stretched QImage (``_scale_image``),
+        so display pixels are not voxels for anisotropic series.  Rescale by
+        (volume dims / displayed image dims), matching the crosshair placement
+        in ``_refresh_all``.
+        """
+        try:
+            iw, ih = getattr(view, "_image_size", (0, 0)) or (0, 0)
+        except Exception:
+            iw, ih = 0, 0
+        sx = (nx / float(iw)) if iw else 1.0
+        sy = (ny / float(ih)) if ih else 1.0
+        vx = int(max(0, min(nx - 1, round(x * sx))))
+        vy = int(max(0, min(ny - 1, round(y * sy))))
+        return vx, vy
+
     def _on_axial_pick(self, x: int, y: int) -> None:
         # axial image coords: x=col(X), y=row(Y)
         if self.volume is None: return
         z,y_dim,x_dim = self.volume.shape
-        self.sagittal.slider.setValue(max(0, min(x_dim-1, x)))
-        self.coronal.slider.setValue(max(0, min(y_dim-1, y)))
+        xi, yi = self._view_point_to_volume(self.axial, x, y, x_dim, y_dim)
+        self.sagittal.slider.setValue(max(0, min(x_dim-1, xi)))
+        self.coronal.slider.setValue(max(0, min(y_dim-1, yi)))
 
     def _on_coronal_pick(self, x: int, y: int) -> None:
         # coronal: x = X, y = Z_display (flipped)
         if self.volume is None: return
         z,y_dim,x_dim = self.volume.shape
-        xi = max(0, min(x_dim-1, x))
-        zi_display = max(0, min(z-1, y))
+        xi, zi_display = self._view_point_to_volume(self.coronal, x, y, x_dim, z)
         zi = (z - 1 - zi_display)
         self.sagittal.slider.setValue(xi)
         self.axial.slider.setValue(zi)
@@ -641,8 +737,7 @@ class Slicer3DWindow(QWidget):
         # sagittal: x = Y, y = Z_display (flipped)
         if self.volume is None: return
         z,y_dim,x_dim = self.volume.shape
-        yi = max(0, min(y_dim-1, x))
-        zi_display = max(0, min(z-1, y))
+        yi, zi_display = self._view_point_to_volume(self.sagittal, x, y, y_dim, z)
         zi = (z - 1 - zi_display)
         self.coronal.slider.setValue(yi)
         self.axial.slider.setValue(zi)
@@ -680,15 +775,22 @@ class Slicer3DWindow(QWidget):
                     z_positions = []
                     for im in self.images:
                         zv = None
-                        try:
-                            ipp = getattr(im.dataset, 'ImagePositionPatient', None)
-                            if ipp is not None and len(ipp) >= 3:
-                                zv = float(ipp[2])
-                        except Exception:
-                            zv = None
+                        if getattr(im, 'frame_index', 0):
+                            # Multi-frame: the dataset IPP is shared, use the
+                            # per-frame position instead.
+                            zv = im.slice_location
+                        else:
+                            try:
+                                ipp = getattr(im.dataset, 'ImagePositionPatient', None)
+                                if ipp is not None and len(ipp) >= 3:
+                                    zv = float(ipp[2])
+                            except Exception:
+                                zv = None
+                            if zv is None and im.slice_location is not None:
+                                zv = float(im.slice_location)
                         if zv is None:
-                            zv = float(im.slice_location) if im.slice_location is not None else 0.0
-                        z_positions.append(zv)
+                            zv = 0.0
+                        z_positions.append(float(zv))
                 self.body_localizer.set_scan(
                     body_part=body_part,
                     description=desc_text,
@@ -826,4 +928,4 @@ class Slicer3DWindow(QWidget):
             if pm.save(path):
                 self.status.setText(f"Saved window screenshot: {path}")
             else:
-                QMessageBox.warning(self, "Export failed", "Could not save screenshot.")
+                notifications.warning(self, "Export failed", "Could not save screenshot.")

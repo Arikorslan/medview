@@ -4,6 +4,8 @@ Stores recently opened DICOM files and folders for the main window menu.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +36,27 @@ class RecentFilesStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    @contextmanager
+    def _db(self):
+        """Context manager yielding a connection that is committed/rolled back
+        and always closed (sqlite3's own context manager only handles the
+        transaction; connections were leaked)."""
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self.db_path), timeout=2.0)
         con.execute("PRAGMA journal_mode=WAL;")
@@ -41,7 +64,7 @@ class RecentFilesStore:
         return con
 
     def _init_db(self) -> None:
-        with self._connect() as con:
+        with self._db() as con:
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS recent_items (
@@ -67,7 +90,7 @@ class RecentFilesStore:
         item_type = "folder" if str(item_type).lower() == "folder" else "file"
         name = p_resolved.name or path_str
         ts = _utc_now_iso()
-        with self._connect() as con:
+        with self._db() as con:
             con.execute(
                 """
                 INSERT INTO recent_items(path, item_type, display_name, last_opened)
@@ -91,7 +114,7 @@ class RecentFilesStore:
 
     def get_recent(self, limit: int = 15, existing_only: bool = False) -> list[RecentItem]:
         limit = max(1, min(int(limit), 100))
-        with self._connect() as con:
+        with self._db() as con:
             rows = con.execute(
                 """
                 SELECT path, item_type, display_name, last_opened
@@ -117,11 +140,11 @@ class RecentFilesStore:
             p = str(Path(path).expanduser().resolve(strict=False))
         except Exception:
             p = str(path)
-        with self._connect() as con:
+        with self._db() as con:
             con.execute("DELETE FROM recent_items WHERE path = ?", (p,))
 
     def clear(self) -> None:
-        with self._connect() as con:
+        with self._db() as con:
             con.execute("DELETE FROM recent_items")
 
 

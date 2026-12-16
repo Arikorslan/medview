@@ -169,3 +169,27 @@ def icon_settings() -> QIcon:
         "<circle cx='12' cy='12' r='3'/>"
         "<path d='M19.4 15a1 1 0 0 0 .2 1.8l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1 1 0 0 0-1.8.2 1 1 0 0 0-.2.6V21a2 2 0 0 1-4 0v-.1a1 1 0 0 0-1.8-.2 1 1 0 0 0-1.8-.2l-.1.1a2 2 0 0 1-2.8-2.8l.1-.1a1 1 0 0 0-.2-1.8 1 1 0 0 0-.6-.2H3a2 2 0 0 1 0-4h.1a1 1 0 0 0 .2-1.8 1 1 0 0 0-.2-1.8l-.1-.1a2 2 0 0 1 2.8-2.8l.1.1a1 1 0 0 0 1.8-.2 1 1 0 0 0 .2-.6V3a2 2 0 0 1 4 0v.1a1 1 0 0 0 1.8.2 1 1 0 0 0 1.8.2l.1-.1a2 2 0 0 1 2.8 2.8l-.1.1a1 1 0 0 0 .2 1.8 1 1 0 0 0 .6.2H21a2 2 0 0 1 0 4h-.1a1 1 0 0 0-.2 1.8z'/>"
     ))
+
+
+def _chevron(path_body: str, color: str | None = None, size: int = 16) -> QIcon:
+    """Render a crisp chevron at the requested pixel size (plus @2x)."""
+    c = color or _ICON_COLOR
+    svg = _svg(path_body, size=24).replace("stroke='currentColor'", f"stroke='{c}'")
+    icon = QIcon()
+    for scale in (1, 2):
+        pix = QPixmap(size * scale, size * scale)
+        pix.fill("transparent")
+        painter = QPainter(pix)
+        QSvgRenderer(QByteArray(svg.encode("utf-8"))).render(painter)
+        painter.end()
+        pix.setDevicePixelRatio(scale)
+        icon.addPixmap(pix)
+    return icon
+
+
+def icon_chevron_left(color: str | None = None, size: int = 16) -> QIcon:
+    return _chevron("<path d='M15 5l-7 7 7 7'/>", color, size)
+
+
+def icon_chevron_right(color: str | None = None, size: int = 16) -> QIcon:
+    return _chevron("<path d='M9 5l7 7-7 7'/>", color, size)

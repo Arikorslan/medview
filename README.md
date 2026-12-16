@@ -8,11 +8,15 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 
 ## Documentation (Quick Links)
 
+- [Alerts and Diagnostic Logs](docs/DIAGNOSTICS.md) — local logs, privacy and troubleshooting
+
 - [Setup / Environment Guide](docs/SETUP_ENVIRONMENT.md) — Python/venv install, AI env setup, troubleshooting
 - [Build / Compile Guide](docs/BUILD_NUITKA.md) — Nuitka Windows EXE / Linux binary build
 - [Developer Guide](docs/DEVELOPER_GUIDE.md) — code architecture, extension points, MONAI bundle integration
 - [AI Service Guide](docs/AI_SERVICE.md) — local AI sidecar setup, API, safety notes
 - [Feature Status](docs/FEATURE_STATUS.md) — feature/spec status mapping
+- [Medical-Grade Roadmap](docs/MEDICAL_GRADE_ROADMAP.md) — accuracy-critical defects and remediation status
+- [Deep-Scan Reports](docs/scan_reports/README.md) — archived audit reports per scan round (findings, evidence, fixes)
 - [Scripts README](scripts/README.md) — build + AI helper scripts
 
 ## Table of Contents
@@ -126,6 +130,11 @@ medview/
     DEVELOPER_GUIDE.md          # Architecture + extension guide
     AI_SERVICE.md               # Local AI service guide
     FEATURE_STATUS.md           # Feature/spec status
+    DIAGNOSTICS.md              # Diagnostic logs & troubleshooting
+    MEDICAL_GRADE_ROADMAP.md    # Accuracy-critical defects & status
+    scan_reports/               # Archived deep-scan audit reports
+      README.md                 #   index of scan rounds
+      SCAN_ROUND2_FINDINGS.md   #   round #2 findings + fix table
   scripts/
     README.md
     build/                      # Build/packaging scripts
@@ -165,8 +174,9 @@ medview/
 
 - Python 3.10+
 - PySide6
-- pydicom
+- pydicom >= 3.0.1
 - NumPy
+- highdicom >= 0.29 (DICOM SEG import/export in the segmentation workspace)
 
 Optional:
 - `pynetdicom` (for PACS Query/Retrieve)
@@ -269,7 +279,7 @@ See [docs/AI_SERVICE.md](docs/AI_SERVICE.md) for details, safety notes, and trou
 
 ### Segmentation / MPR View Notes
 
-- **Segmentation:** right-click a view for Rotate/Flip/Reset and slice-label actions; mouse wheel scrolls slices; Ctrl+wheel zooms; middle-drag pans; main toolbar Pan/Select/Length/Angle/Rect ROI/Ellipse ROI tools work in segmentation views.
+- **Segmentation:** right-click a view for Play/Pause Cine (with a Cine Speed submenu), Rotate/Flip/Reset and slice-label actions; the cine animates only the view you right-clicked; mouse wheel scrolls slices; Ctrl+wheel zooms; middle-drag pans; main toolbar Pan/Select/Length/Angle/Rect ROI/Ellipse ROI tools work in segmentation views.
 - **MPR:** Select = crosshair navigation, Pan = drag pan, middle-drag pan, Ctrl+wheel zoom.
 
 ## Build / Package

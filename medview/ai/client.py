@@ -5,7 +5,7 @@ All methods are blocking and should be called from a worker thread, not the GUI 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 import json
 import urllib.request
 import urllib.error

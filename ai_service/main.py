@@ -1,7 +1,7 @@
 """FastAPI app for MedView AI service."""
 from __future__ import annotations
 
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import load_config
@@ -45,7 +45,11 @@ def create_app() -> FastAPI:
             if request.url.path.endswith("/health"):
                 return await call_next(request)
             if provided != token:
-                raise HTTPException(status_code=401, detail="Unauthorized")
+                # Return a response directly: raising HTTPException inside a
+                # Starlette BaseHTTPMiddleware is not passed through FastAPI's
+                # exception handlers and surfaces as HTTP 500, not 401.
+                from fastapi.responses import JSONResponse
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
         return await call_next(request)
 
     api_prefix = "/api/v1"
@@ -53,7 +57,7 @@ def create_app() -> FastAPI:
     app.include_router(system_router, prefix=api_prefix, tags=["system"])
     app.include_router(models_router, prefix=api_prefix, tags=["models"])
     app.include_router(jobs_router, prefix=api_prefix, tags=["jobs"])
-    mount_ws_routes(app, jobs)
+    mount_ws_routes(app, jobs, auth_token=cfg.auth_token)
 
     @app.get("/")
     def root():

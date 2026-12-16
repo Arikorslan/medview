@@ -7,8 +7,132 @@ real clinical data/PACS before clinical use.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 import numpy as np
+
+# DICOM Segment Algorithm Type values (Coded Entry 0062,0008)
+_ALGORITHM_TYPES = ("MANUAL", "SEMIAUTOMATIC", "AUTOMATIC")
+
+# Default algorithm family (CID 7162) for each algorithm type when the caller
+# does not supply one.
+_DEFAULT_ALGORITHM_FAMILY = {
+    "AUTOMATIC": "ArtificialIntelligence",
+    "SEMIAUTOMATIC": "MorphologicalOperations",
+}
+
+
+def _normalize_segment_provenance(prov: Any) -> dict:
+    """Normalize a per-segment provenance record to a full dict."""
+    out = {
+        "algorithm_type": "MANUAL",
+        "name": "",
+        "version": "",
+        "source": "",
+        "family": "",
+        "parameters": {},
+        "job_id": "",
+        "model_id": "",
+        "model_hash": "",
+    }
+    if isinstance(prov, str):
+        # Allow a bare algorithm type string.
+        prov = {"algorithm_type": prov}
+    if not isinstance(prov, dict):
+        return out
+    at = str(prov.get("algorithm_type") or "MANUAL").upper().strip()
+    if at not in _ALGORITHM_TYPES:
+        # Treat unknown non-empty values conservatively as semiautomatic (never
+        # silently downgrade algorithmic output to MANUAL).
+        at = "SEMIAUTOMATIC" if at else "MANUAL"
+    out["algorithm_type"] = at
+    for key in ("name", "version", "source", "family", "job_id", "model_id", "model_hash"):
+        try:
+            v = prov.get(key)
+            if v is not None:
+                out[key] = str(v)
+        except Exception:
+            pass
+    try:
+        params = prov.get("parameters")
+        if isinstance(params, dict):
+            out["parameters"] = {str(k): str(v) for k, v in params.items() if v is not None}
+    except Exception:
+        pass
+    return out
+
+
+def _segment_algorithm_type_enum(hd, algorithm_type: str):
+    """Map a provenance string to highdicom's SegmentAlgorithmTypeValues."""
+    try:
+        return hd.seg.SegmentAlgorithmTypeValues(str(algorithm_type or "MANUAL").upper())
+    except Exception:
+        return hd.seg.SegmentAlgorithmTypeValues.MANUAL
+
+
+def _build_algorithm_identification(hd, codes, prov: dict):
+    """Build an AlgorithmIdentificationSequence for non-manual segments.
+
+    Returns None for MANUAL segments (highdicom forbids the sequence there).
+    """
+    if prov.get("algorithm_type") == "MANUAL":
+        return None
+    family_name = str(prov.get("family") or "").strip()
+    default_family = _DEFAULT_ALGORITHM_FAMILY.get(prov.get("algorithm_type"), "ArtificialIntelligence")
+    family = None
+    for cand in (family_name, default_family):
+        if not cand:
+            continue
+        try:
+            family = getattr(codes.cid7162, cand)
+            break
+        except Exception:
+            family = None
+    if family is None:
+        return None
+    try:
+        name = str(prov.get("name") or "MedView segmentation algorithm")
+        version = str(prov.get("version") or "0.2.0")
+        source = str(prov.get("source") or "MedView")
+        params = dict(prov.get("parameters") or {})
+        if prov.get("model_id"):
+            params.setdefault("model_id", str(prov["model_id"]))
+        if prov.get("model_hash"):
+            params.setdefault("model_hash", str(prov["model_hash"]))
+        if prov.get("job_id"):
+            params.setdefault("job_id", str(prov["job_id"]))
+        return hd.AlgorithmIdentificationSequence(
+            name=name,
+            version=version,
+            family=family,
+            source=source or None,
+            parameters=params or None,
+        )
+    except Exception:
+        return None
+
+
+def _describe_segment_provenance(label_val: int, name: str, prov: dict) -> str:
+    """One-line provenance summary for DerivationDescription."""
+    try:
+        at = prov.get("algorithm_type", "MANUAL")
+        parts = [f"Segment {label_val} '{name}': {at}"]
+        if at != "MANUAL":
+            algo_bits = []
+            if prov.get("name"):
+                algo_bits.append(str(prov["name"]))
+            if prov.get("version"):
+                algo_bits.append("v" + str(prov["version"]))
+            if prov.get("model_id"):
+                algo_bits.append(f"model={prov['model_id']}")
+            if prov.get("job_id"):
+                algo_bits.append(f"job={prov['job_id']}")
+            if prov.get("model_hash"):
+                algo_bits.append(f"hash={prov['model_hash']}")
+            if algo_bits:
+                parts.append("(" + ", ".join(algo_bits) + ")")
+        return " ".join(parts)
+    except Exception:
+        return ""
 
 
 def export_dicom_seg(
@@ -19,11 +143,29 @@ def export_dicom_seg(
     label_map: dict[int, str] | None = None,
     geometry: dict | None = None,
     series_description: str = "MedView Segmentation",
+    provenance: dict[int, dict] | None = None,
 ) -> str:
     """Export a 3D labelmap as DICOM SEG.
 
     `source_datasets` should be pydicom Datasets (or objects with `.dataset`) in the
     same slice order as `labels_zyx` axis 0.
+
+    ``provenance`` maps a label value (the value stored in ``labels_zyx``) to a
+    provenance record, recorded per segment in the DICOM SEG:
+
+    - ``algorithm_type``: ``"MANUAL"``, ``"SEMIAUTOMATIC"`` or ``"AUTOMATIC"``
+      (Segment Algorithm Type 0062,0008). Defaults to ``"MANUAL"``.
+    - ``name`` / ``version`` / ``source`` / ``family`` / ``parameters``: used to
+      build the ``AlgorithmIdentificationSequence`` (required for non-MANUAL
+      segments). ``family`` is a CID 7162 keyword (e.g. ``ArtificialIntelligence``,
+      ``MorphologicalOperations``); unknown values fall back to an appropriate
+      default for the algorithm type.
+    - ``job_id`` / ``model_id`` / ``model_hash``: optional free-form identifiers,
+      written into the SEG ``DerivationDescription`` for auditability.
+
+    Masks imported from an AI model must be recorded as ``AUTOMATIC`` (with the
+    model name/version) so the export never presents algorithmic output as
+    manual contours.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,14 +174,13 @@ def export_dicom_seg(
         raise ValueError(f"Expected 3D labels (z,y,x), got shape {labels.shape}")
 
     try:
-        import pydicom  # type: ignore
         import highdicom as hd  # type: ignore
         from pydicom.sr.codedict import codes  # type: ignore
     except Exception as e:
         raise RuntimeError(
             "DICOM SEG export requires 'highdicom' and 'pydicom'. "
             f"Install them in the environment (pip install highdicom pydicom). Original error: {e}"
-        )
+        ) from e
 
     # Normalize source datasets
     src = []
@@ -60,8 +201,11 @@ def export_dicom_seg(
     if not present:
         present = [1]
     label_map = label_map or {}
+    provenance = provenance or {}
 
     segment_descriptions = []
+    provenance_summary = []
+    algorithm_types_seen = []
     for i, label_val in enumerate(present, start=1):
         name = label_map.get(label_val, f"Segment {label_val}")
         # Generic category/type; users should refine for clinical use.
@@ -73,15 +217,30 @@ def export_dicom_seg(
             seg_type = codes.SCT.Tissue
         except Exception:
             seg_type = hd.sr.CodedConcept("85756007", "SCT", "Tissue")
-        segment_descriptions.append(
-            hd.seg.SegmentDescription(
-                segment_number=i,
-                segment_label=str(name)[:64],
-                segmented_property_category=category,
-                segmented_property_type=seg_type,
-                algorithm_type=hd.seg.SegmentAlgorithmTypeValues.MANUAL,
-            )
+        prov = _normalize_segment_provenance(provenance.get(label_val) or provenance.get(str(label_val)))
+        algo_type = _segment_algorithm_type_enum(hd, prov["algorithm_type"])
+        algorithm_types_seen.append(prov["algorithm_type"])
+        algo_id = _build_algorithm_identification(hd, codes, prov)
+        kwargs = dict(
+            segment_number=i,
+            segment_label=str(name)[:64],
+            segmented_property_category=category,
+            segmented_property_type=seg_type,
+            algorithm_type=algo_type,
         )
+        if algo_id is not None:
+            kwargs["algorithm_identification"] = algo_id
+        segment_descriptions.append(hd.seg.SegmentDescription(**kwargs))
+        provenance_summary.append(_describe_segment_provenance(label_val, name, prov))
+
+    # Provenance/derivation text on the SEG instance (audit trail for AI output).
+    derivation_description = ""
+    try:
+        derivation_description = "; ".join(
+            s for s in provenance_summary if s
+        )[:1024]
+    except Exception:
+        derivation_description = ""
 
     # Pixel array for highdicom: list/array of per-frame masks or 4D? For binary segments,
     # highdicom expects (frames, rows, cols) for single segment or (frames, rows, cols) with segment_number mapping.
@@ -92,6 +251,14 @@ def export_dicom_seg(
 
     # highdicom expects pixel_array shaped (slices, rows, cols, segments?) depending on version;
     # use Segmentation constructor with omit_empty_frames=False for simplicity.
+    # ContentDescription is VR LO (max 64 chars): keep a short summary there and
+    # the full per-segment provenance in DerivationDescription (VR LT).
+    content_description = None
+    try:
+        ats = sorted(set(algorithm_types_seen))
+        content_description = (f"MedView seg ({len(present)}): " + ",".join(ats))[:64]
+    except Exception:
+        content_description = None
     try:
         seg = hd.seg.Segmentation(
             source_images=src,
@@ -107,8 +274,10 @@ def export_dicom_seg(
             software_versions="0.2.0",
             device_serial_number="0000",
             series_description=series_description,
+            content_description=content_description,
             omit_empty_frames=False,
         )
+        _attach_derivation_description(seg, derivation_description)
         seg.save_as(str(path))
         return str(path)
     except Exception as e:
@@ -135,11 +304,23 @@ def export_dicom_seg(
                 software_versions="0.2.0",
                 device_serial_number="0000",
                 series_description=series_description,
+                content_description=content_description,
             )
+            _attach_derivation_description(seg, derivation_description)
             seg.save_as(str(path))
             return str(path)
         except Exception:
             raise
+
+
+def _attach_derivation_description(seg, text: str) -> None:
+    """Record the provenance summary in DerivationDescription (0008,2111)."""
+    if not text:
+        return
+    try:
+        seg.DerivationDescription = str(text)[:1024]
+    except Exception:
+        pass
 
 
 def _safe_float_list(v, n=None):
@@ -167,13 +348,14 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
         raise RuntimeError(
             "DICOM SEG import requires 'highdicom' and 'pydicom'. "
             f"Install them in the environment. Original error: {e}"
-        )
+        ) from e
 
     ds = pydicom.dcmread(str(path))
     seg = hd.seg.Segmentation.from_dataset(ds)
     # pixel array shape depends; usually (frames, rows, cols) for BINARY
     arr = np.asarray(seg.pixel_array)
-    num_segments = len(seg.segment_descriptions) if hasattr(seg, 'segment_descriptions') else 1
+    seg_seq = list(getattr(ds, "SegmentSequence", None) or [])
+    num_segments = len(seg_seq) if seg_seq else int(getattr(seg, 'number_of_segments', 1) or 1)
     meta = {
         "format": "dicom_seg",
         "path": str(path),
@@ -186,12 +368,37 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
         "segments": [],
         "frame_mapping": [],
     }
+    # Segment metadata + provenance from the SEG's SegmentSequence
+    # (highdicom 0.29's from_dataset() object does not expose the list directly).
     try:
-        for sd in seg.segment_descriptions:
-            meta["segments"].append({
-                "segment_number": int(getattr(sd, "segment_number", 0)),
-                "segment_label": str(getattr(sd, "segment_label", "")),
-            })
+        for sd in seg_seq:
+            entry: dict[str, Any] = {
+                "segment_number": int(getattr(sd, "SegmentNumber", 0) or 0),
+                "segment_label": str(getattr(sd, "SegmentLabel", "") or ""),
+            }
+            alg_type = getattr(sd, "SegmentAlgorithmType", None)
+            if alg_type is not None:
+                entry["algorithm_type"] = str(alg_type)
+            alg_name = getattr(sd, "SegmentAlgorithmName", None)
+            if alg_name:
+                entry["algorithm_name"] = str(alg_name)
+            try:
+                aid = getattr(sd, "SegmentationAlgorithmIdentificationSequence", None)
+                if aid:
+                    item = aid[0]
+                    ident = {
+                        "name": str(getattr(item, "AlgorithmName", "") or ""),
+                        "version": str(getattr(item, "AlgorithmVersion", "") or ""),
+                        "source": str(getattr(item, "AlgorithmSource", "") or ""),
+                        "parameters": str(getattr(item, "AlgorithmParameters", "") or ""),
+                    }
+                    fam = getattr(item, "AlgorithmFamilyCodeSequence", None)
+                    if fam:
+                        ident["family"] = str(getattr(fam[0], "CodeMeaning", "") or "")
+                    entry["algorithm_identification"] = ident
+            except Exception:
+                pass
+            meta["segments"].append(entry)
     except Exception:
         pass
 
@@ -310,12 +517,38 @@ def map_dicom_seg_to_volume(seg_result: dict[str, Any], volume_images: list[Any]
                 sop_to_z[sop] = i
         except Exception:
             pass
+        # Position: DicomImage has no `image_position_patient` attribute.  Read
+        # the per-frame position (multi-frame), then the dataset IPP, then a
+        # SliceLocation-only fallback, mirroring the loader's precedence.
+        pos = None
         try:
-            ipp = getattr(img, 'image_position_patient', None)
-            if ipp is not None and len(ipp) == 3:
-                pos_to_z.append(((float(ipp[0]), float(ipp[1]), float(ipp[2])), i))
+            fm = getattr(img, 'frame_meta', None) or {}
+            if isinstance(fm, dict):
+                fipp = fm.get('image_position_patient')
+                if fipp is not None and len(fipp) >= 3:
+                    pos = (float(fipp[0]), float(fipp[1]), float(fipp[2]))
         except Exception:
-            pass
+            pos = None
+        if pos is None:
+            try:
+                ds = getattr(img, 'dataset', None)
+                ipp = getattr(ds, 'ImagePositionPatient', None) if ds is not None else None
+                if ipp is not None and len(ipp) >= 3:
+                    # Multi-frame frames share the dataset-level IPP; only
+                    # trust it for single-frame images.
+                    if not int(getattr(img, 'frame_index', 0) or 0):
+                        pos = (float(ipp[0]), float(ipp[1]), float(ipp[2]))
+            except Exception:
+                pos = None
+        if pos is None:
+            sl = getattr(img, 'slice_location', None)
+            if sl is not None:
+                try:
+                    pos = (0.0, 0.0, float(sl))
+                except Exception:
+                    pos = None
+        if pos is not None:
+            pos_to_z.append((pos, i))
 
     def _match_pos(pos):
         if not pos_to_z or not pos or len(pos) != 3:

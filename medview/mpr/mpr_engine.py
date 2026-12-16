@@ -5,13 +5,12 @@ patient-coordinate system (VolumeGeometry).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 import numpy as np
 
-from .volume_geometry import VolumeGeometry, geometry_from_images
-from .resampling import sample_plane, sample_slab, available_interpolations
+from .volume_geometry import VolumeGeometry
+from .resampling import sample_plane, sample_slab
 
 
 @dataclass

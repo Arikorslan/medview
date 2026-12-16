@@ -1,6 +1,11 @@
 """Main application window."""
 from __future__ import annotations
 
+from . import notifications
+import logging
+import threading
+
+
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -25,15 +30,12 @@ from PySide6.QtWidgets import (
     QFrame,
     QToolButton,
     QButtonGroup,
-    QSplitter,
-    QCheckBox,
-    QScrollArea,
     QComboBox,
     QGroupBox,
     QFormLayout,
 )
 
-from .dicom_loader import DicomImage, load_dicom, ensure_pixels_loaded
+from .dicom_loader import DicomImage, load_dicom_frames, ensure_pixels_loaded, value_units_label
 from .series_model import SeriesManager, SeriesNode, collect_dicom_files
 from .viewport import DicomViewport
 from .widgets import StudyBrowser, MetadataPanel, WindowLevelPanel
@@ -43,6 +45,75 @@ from .widgets.tools_panel import ToolsPanel
 from .widgets.segmentation_dialog import SegmentationDialog
 from .widgets.body_localizer import BodyLocalizerWidget
 from . import icons as app_icons
+
+
+class _PrefetchWorker(QObject):
+    """Decode upcoming cine slices off the GUI thread.
+
+    Once the pixel cache starts evicting (it holds only 128 decoded slices),
+    every cine frame beyond that point would otherwise be a fresh
+    file-read + decode on the GUI thread.  Decoding a window of upcoming
+    slices ahead of time keeps playback smooth for the whole series.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._jobs: list = []
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._stop = False
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def request(self, images) -> None:
+        """Replace the pending decode list with ``images`` (ordered)."""
+        with self._lock:
+            self._jobs = list(images)
+            self._generation += 1
+        self._kick()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._jobs = []
+            self._generation += 1
+
+    def stop(self) -> None:
+        self._stop = True
+        self.cancel()
+        self._wake.set()
+
+    def _kick(self) -> None:
+        t = self._thread
+        if t is None or not t.is_alive():
+            self._thread = threading.Thread(target=self._run, name="medview-cine-prefetch", daemon=True)
+            self._thread.start()
+        else:
+            self._wake.set()
+
+    def _run(self) -> None:
+        while not self._stop:
+            with self._lock:
+                jobs, self._jobs = self._jobs, []
+                generation = self._generation
+            if not jobs:
+                self._wake.wait(0.05)
+                self._wake.clear()
+                continue
+            for image in jobs:
+                if self._stop:
+                    break
+                # A newer request for a different slice window supersedes the
+                # rest of this batch; move on to it immediately.
+                with self._lock:
+                    if self._generation != generation:
+                        break
+                try:
+                    if not (image.pixels_loaded and image.modality_pixels is not None):
+                        ensure_pixels_loaded(image)
+                except Exception:
+                    # A slice that cannot be decoded is reported (not raised)
+                    # when the GUI tries to display it.
+                    pass
 
 
 class _LoadWorker(QObject):
@@ -69,8 +140,12 @@ class _LoadWorker(QObject):
             self.progress.emit(i, total, path.name)
             try:
                 # Defer pixel decoding for fast indexing; pixels are loaded on demand.
-                img = load_dicom(path, defer_pixels=True)
-                self.file_loaded.emit(img)
+                # Multi-frame files (PET, NM/SPECT, enhanced CT/MR) yield one
+                # image per frame so every frame is browsable and sliceable.
+                for img in load_dicom_frames(path, defer_pixels=True):
+                    if self._cancelled:
+                        break
+                    self.file_loaded.emit(img)
             except Exception as e:
                 self.error.emit(str(path), str(e))
         self.finished.emit()
@@ -108,12 +183,19 @@ class MainWindow(QMainWindow):
         self._cine_timer.timeout.connect(self._cine_step)
         self._cine_fps = 10
         self._cine_playing = False
+        # Consecutive slices that failed to display during playback; playback
+        # stops once this many fail in a row so a bad file cannot loop forever.
+        self._cine_decode_failures = 0
+        self._cine_max_failures = 3
+        # Background decoder that keeps the next slices ready for cine.
+        self._cine_prefetch = _PrefetchWorker()
 
         # Loader thread state
         self._loader_thread: Optional[QThread] = None
         self._loader_worker: Optional[_LoadWorker] = None
         self._load_generation: int = 0
         self._pending_load_count = 0
+        self._pending_load_paths: set[str] = set()
         self._pending_errors: list[tuple[str, str]] = []
         self._last_loaded_image: Optional[DicomImage] = None
 
@@ -617,6 +699,8 @@ class MainWindow(QMainWindow):
         window_menu.addAction(self.act_settings)
 
         help_menu = mb.addMenu("&Help")
+        copy_logs = help_menu.addAction("Copy session logs…")
+        copy_logs.triggered.connect(lambda: notifications.copy_session_logs(self))
         help_menu.addAction(self.act_about)
 
     def _build_toolbar(self) -> None:
@@ -810,12 +894,22 @@ class MainWindow(QMainWindow):
             self._apply_light_style()
         else:
             self._apply_dark_style()
+        self._style_tab_scroll_arrows(theme)
         try:
             self._refresh_icons()
         except Exception:
             pass
         try:
             self._propagate_theme_to_widgets()
+        except Exception:
+            pass
+
+    def _style_tab_scroll_arrows(self, theme: str) -> None:
+        """QTabBar scroll arrows are QToolButtons and lose their glyph to the
+        generic QToolButton stylesheet; give them themed styling/icons."""
+        try:
+            from .widgets.tab_scroll import style_tab_scroll_buttons
+            style_tab_scroll_buttons(self, theme)
         except Exception:
             pass
 
@@ -1160,7 +1254,7 @@ class MainWindow(QMainWindow):
 
             if hasattr(self, 'act_next_slice'): self.act_next_slice.setIcon(app_icons.icon_pan())  # fallback
             if hasattr(self, 'act_prev_slice'): self.act_prev_slice.setIcon(app_icons.icon_pan())
-            if hasattr(self, 'act_cine_toggle'): self.act_cine_toggle.setIcon(app_icons.icon_cine_play())
+            if hasattr(self, 'act_cine_toggle'): self.act_cine_toggle.setIcon(app_icons.icon_cine_pause() if getattr(self, '_cine_playing', False) else app_icons.icon_cine_play())
 
             if hasattr(self, 'act_delete_measurement'): self.act_delete_measurement.setIcon(app_icons.icon_delete())
             if hasattr(self, 'act_clear_measurements'): self.act_clear_measurements.setIcon(app_icons.icon_delete())
@@ -1423,7 +1517,7 @@ class MainWindow(QMainWindow):
     def open_recent_item(self, path: str, item_type: str) -> None:
         p = Path(path)
         if not p.exists():
-            QMessageBox.information(self, "Not found", f"This recent item no longer exists:\n{path}")
+            notifications.information(self, "Not found", f"This recent item no longer exists:\n{path}")
             # Remove missing entry
             store = getattr(self, "_recent_store", None)
             if store is not None:
@@ -1436,7 +1530,7 @@ class MainWindow(QMainWindow):
         if str(item_type).lower() == "folder" or p.is_dir():
             paths = collect_dicom_files(p)
             if not paths:
-                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
                 return
             self._remember_recent(p, "folder")
             self.load_paths(paths)
@@ -1446,7 +1540,7 @@ class MainWindow(QMainWindow):
         if name.endswith(".zip") or name == "dicomdir":
             paths = collect_dicom_files(p)
             if not paths:
-                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
                 return
             self._remember_recent(p, "file")
             self.load_paths(paths)
@@ -1467,7 +1561,6 @@ class MainWindow(QMainWindow):
 
     def close_current_study(self) -> None:
         """Close currently loaded DICOM files/series and reset viewer state."""
-        was_busy = bool(getattr(self, "_cine_playing", False)) or bool(self._loader_thread and self._loader_thread.isRunning())
         # Stop cine
         try:
             if getattr(self, "_cine_playing", False):
@@ -1521,17 +1614,6 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            # Extra safety reset for viewer state.
-            self.viewport.image = None
-            self.viewport.measurements = []
-            self.viewport._draft = None
-            if hasattr(self.viewport, "set_overlay_visible"):
-                self.viewport.set_overlay_visible(True)
-            if hasattr(self.viewport, "_update_overlay"):
-                self.viewport._update_overlay()
-        except Exception:
-            pass
-        try:
             self.metadata_panel.clear()
         except Exception:
             pass
@@ -1541,29 +1623,25 @@ class MainWindow(QMainWindow):
             self.slice_slider.setRange(0, 0)
             self.slice_slider.setValue(0)
             self.slice_slider.blockSignals(False)
+            self.slice_count_label.setText("/ 0")
+            self.slice_spin.setRange(0, 0)
+            self.slice_spin.setEnabled(False)
         except Exception:
             pass
         try:
-            self.slice_label.setText("Slice: - / -")
-        except Exception:
-            pass
-        try:
-            self.series_desc_label.setText("No series loaded")
+            self.slice_count_label.setText("/ 0")
+            self.status_slice.setText("Slice: 0 / 0")
         except Exception:
             pass
         try:
             self.status_left.setText("Closed current study. Ready to open files.")
-            self.status_pixel.setText("Pixel: -")
+            self.status_pixel.setText("X: -  Y: -  Value: -")
             self.status_zoom.setText("Zoom: 100%")
         except Exception:
             pass
         try:
             self._mpr2d_volume = None
             self._mpr2d_series_uid = None
-        except Exception:
-            pass
-        try:
-            self._sync_slice_ui()
         except Exception:
             pass
         # Keep recent store intact (user asked for recent files feature).
@@ -1582,7 +1660,7 @@ class MainWindow(QMainWindow):
             if name.endswith(".zip") or name == "dicomdir":
                 paths = collect_dicom_files(p)
                 if not paths:
-                    QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
+                    notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
                     return
                 self._remember_recent(p, "file")
                 self.load_paths(paths)
@@ -1596,7 +1674,7 @@ class MainWindow(QMainWindow):
             p = Path(folder)
             paths = collect_dicom_files(p)
             if not paths:
-                QMessageBox.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{folder}")
+                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{folder}")
                 return
             self._remember_recent(p, "folder")
             self.load_paths(paths)
@@ -1604,13 +1682,13 @@ class MainWindow(QMainWindow):
     def open_sample(self) -> None:
         sample = Path(__file__).resolve().parent.parent / "sample_data" / "CT-MONO2-16-brain.dcm"
         if not sample.exists():
-            QMessageBox.warning(self, "Sample not found", f"Sample file not found:\n{sample}")
+            notifications.warning(self, "Sample not found", f"Sample file not found:\n{sample}")
             return
         self.load_paths([sample])
 
     def export_png(self) -> None:
         if not self.viewport.image:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (self.viewport.image.path.stem or "dicom_view") + "_view.png"
         path, _ = QFileDialog.getSaveFileName(self, "Export View as PNG", str(Path.home() / default_name), "PNG Image (*.png)")
@@ -1620,11 +1698,11 @@ class MainWindow(QMainWindow):
             self.viewport.export_png(path, include_overlays=True)
             self.status_left.setText(f"Exported view to: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def export_image_only(self) -> None:
         if not self.viewport.image:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (self.viewport.image.path.stem or "dicom_image") + ".png"
         path, _ = QFileDialog.getSaveFileName(self, "Export Image as PNG", str(Path.home() / default_name), "PNG Image (*.png)")
@@ -1634,11 +1712,11 @@ class MainWindow(QMainWindow):
             self.viewport.export_png(path, include_overlays=False)
             self.status_left.setText(f"Exported image to: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def export_jpeg(self) -> None:
         if not self.viewport.image:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (self.viewport.image.path.stem or "dicom_view") + ".jpg"
         path, _ = QFileDialog.getSaveFileName(self, "Export View as JPEG", str(Path.home() / default_name), "JPEG Image (*.jpg *.jpeg)")
@@ -1650,27 +1728,31 @@ class MainWindow(QMainWindow):
                 raise RuntimeError("Failed to save JPEG.")
             self.status_left.setText(f"Exported JPEG to: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def export_dicom_copy(self) -> None:
         img = self.viewport.image
         if not img:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (img.path.stem or "dicom_copy") + "_copy.dcm"
         path, _ = QFileDialog.getSaveFileName(self, "Export DICOM Copy", str(Path.home() / default_name), "DICOM (*.dcm)")
         if not path:
             return
         try:
-            img.dataset.save_as(path, write_like_original=False)
+            import pydicom as _pydicom
+            # Re-read the full file: deferred loading keeps only metadata in
+            # memory, so image.dataset may not carry pixel data.
+            ds_full = _pydicom.dcmread(str(img.path), force=True)
+            ds_full.save_as(path, write_like_original=False)
             self.status_left.setText(f"Saved DICOM copy to: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def anonymize_current(self) -> None:
         img = self.viewport.image
         if not img:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (img.path.stem or "dicom") + "_anon.dcm"
         path, _ = QFileDialog.getSaveFileName(self, "Anonymize & Export DICOM", str(Path.home() / default_name), "DICOM (*.dcm)")
@@ -1680,15 +1762,16 @@ class MainWindow(QMainWindow):
             from .anonymize import anonymize_file
             anonymize_file(img.path, path)
             self.status_left.setText(f"Anonymized DICOM saved to: {path}")
-            QMessageBox.information(self, "Anonymized", f"Anonymized DICOM saved to:\n{path}")
+            notifications.information(self, "Anonymized", f"Anonymized DICOM saved to:\n{path}")
         except Exception as e:
-            QMessageBox.warning(self, "Anonymization failed", str(e))
+            notifications.warning(self, "Anonymization failed", str(e))
 
     # ------------------------------------------------------------------ Loading
     def load_paths(self, paths: list[Path]) -> None:
         """Load paths asynchronously (background thread) to keep UI responsive."""
         if not paths:
             return
+        logging.getLogger("medview.loading").info("DICOM load requested: %d selected item(s)", len(paths))
 
         # For a single small load, sync is fine and simpler.
         if len(paths) == 1:
@@ -1701,6 +1784,7 @@ class MainWindow(QMainWindow):
         before_dupes = self.manager.duplicates_skipped
         loaded, errors = self.manager.load_paths(paths, defer_pixels=True)
         dupes = self.manager.duplicates_skipped - before_dupes
+        logging.getLogger("medview.loading").info("DICOM load finished: %d loaded, %d failed, %d duplicates", len(loaded), len(errors), dupes)
         self.study_browser.refresh()
         if loaded:
             last = loaded[-1]
@@ -1709,7 +1793,11 @@ class MainWindow(QMainWindow):
                 self._show_series(series, index=series.images.index(last) if last in series.images else 0)
             else:
                 self._on_image_selected(last)
-            msg = f"Loaded {len(loaded)} DICOM file(s)."
+            n_files = len({str(im.path) for im in loaded})
+            if len(loaded) > n_files:
+                msg = f"Loaded {len(loaded)} images (frames) from {n_files} DICOM file(s)."
+            else:
+                msg = f"Loaded {len(loaded)} DICOM file(s)."
             if dupes:
                 msg += f"  ({dupes} duplicate(s) skipped.)"
             if errors:
@@ -1725,7 +1813,7 @@ class MainWindow(QMainWindow):
                 detail = "\n".join(f"- {p.name}: {err}" for p, err in errors[:8])
                 if len(errors) > 8:
                     detail += f"\n... and {len(errors) - 8} more"
-                QMessageBox.warning(self, "Could not load DICOM files", detail)
+                notifications.warning(self, "Could not load DICOM files", detail)
 
     def _start_async_load(self, paths: list[Path]) -> None:
         # Cancel any previous load and wait briefly for it to stop.
@@ -1734,11 +1822,17 @@ class MainWindow(QMainWindow):
         if self._loader_thread is not None and self._loader_thread.isRunning():
             self._loader_thread.quit()
             self._loader_thread.wait(2000)
+        # Pending cine prefetch belongs to the series being replaced.
+        try:
+            self._cine_prefetch.cancel()
+        except Exception:
+            pass
 
         self._load_generation += 1
         gen = self._load_generation
 
         self._pending_load_count = 0
+        self._pending_load_paths = set()
         self._pending_errors = []
         self._last_loaded_image = None
         self._pending_dupes_before = self.manager.duplicates_skipped
@@ -1758,7 +1852,11 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._on_load_finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        # Detach from the window and keep referenced: closing the window while a
+        # file is still loading must not destroy a running QThread (Qt aborts).
+        thread._medview_keepalive = (worker, self._loader_worker)
+        from .background import retain_thread
+        retain_thread(thread)
 
         thread.start()
 
@@ -1776,6 +1874,7 @@ class MainWindow(QMainWindow):
         assert isinstance(image, DicomImage)
         self.manager.add_image(image)
         self._pending_load_count += 1
+        self._pending_load_paths.add(str(image.path))
         self._last_loaded_image = image
         # Update tree periodically (every 10 images) to feel responsive
         if self._pending_load_count % 10 == 0:
@@ -1798,6 +1897,7 @@ class MainWindow(QMainWindow):
         count = self._pending_load_count
         errors = self._pending_errors
         dupes = self.manager.duplicates_skipped - getattr(self, "_pending_dupes_before", self.manager.duplicates_skipped)
+        logging.getLogger("medview.loading").info("DICOM load finished: %d loaded, %d failed, %d duplicates", count, len(errors), dupes)
         if count > 0 and self._last_loaded_image is not None:
             last = self._last_loaded_image
             series = self._find_series_for_image(last)
@@ -1806,7 +1906,11 @@ class MainWindow(QMainWindow):
                 self._select_series_in_tree(series)
             else:
                 self._on_image_selected(last)
-            msg = f"Loaded {count} DICOM file(s)."
+            n_files = len(getattr(self, '_pending_load_paths', ()) or ())
+            if n_files and count > n_files:
+                msg = f"Loaded {count} images (frames) from {n_files} DICOM file(s)."
+            else:
+                msg = f"Loaded {count} DICOM file(s)."
             if dupes:
                 msg += f"  ({dupes} duplicate(s) skipped.)"
             if errors:
@@ -1821,7 +1925,7 @@ class MainWindow(QMainWindow):
                 detail = "\n".join(f"- {Path(p).name}: {err}" for p, err in errors[:8])
                 if len(errors) > 8:
                     detail += f"\n... and {len(errors) - 8} more"
-                QMessageBox.warning(self, "Could not load DICOM files", detail)
+                notifications.warning(self, "Could not load DICOM files", detail)
 
         self._loader_worker = None
         self._loader_thread = None
@@ -1868,6 +1972,10 @@ class MainWindow(QMainWindow):
     def _show_series(self, series: SeriesNode, index: int = 0, reset_view: bool = True) -> None:
         if not series.images:
             return
+        # An explicit show resets the index/view, which would visually jump
+        # mid-playback: stop cine (the user can resume with Space).
+        if self._cine_playing:
+            self._stop_cine()
         series_changed = series is not self._current_series
         self._current_series = series
         index = max(0, min(index, len(series.images) - 1))
@@ -1878,17 +1986,15 @@ class MainWindow(QMainWindow):
         # Wheel behavior: scroll slices when multi-slice, zoom when single.
         self.viewport.set_wheel_scrolls_slices(len(series.images) > 1)
 
-        # Stop cine if series changed to a single-image series
-        if len(series.images) <= 1 and self._cine_playing:
-            self._stop_cine()
-
         # Invalidate embedded MPR for new series
         if series_changed:
             self._invalidate_mpr_tab()
 
     def _ensure_pixels(self, image: DicomImage) -> DicomImage:
         """Ensure pixel data is loaded, using an LRU cache to bound memory."""
-        key = str(image.path)
+        # Multi-frame files share one path across frames, so include the frame.
+        frame = int(getattr(image, "frame_index", 0) or 0)
+        key = f"{image.path}#{frame}" if frame else str(image.path)
         if image.pixels_loaded and image.modality_pixels is not None:
             self._pixel_cache.pop(key, None)
             self._pixel_cache[key] = image
@@ -1925,14 +2031,53 @@ class MainWindow(QMainWindow):
             old_img.modality_pixels = None
             old_img.pixels_loaded = False
 
-    def _display_image(self, image: DicomImage, reset_view: bool = True, cine_fast: bool = False) -> None:
+    def _display_failed(self, image: DicomImage, error: Exception, *, playback: bool, quiet: bool, stage: str = "decode") -> None:
+        """Report a slice that could not be displayed.
+
+        Never open a modal dialog while cine is playing: the dialog's nested
+        event loop keeps the cine timer running, so the slider keeps moving
+        while the image never updates and error dialogs stack up - which is
+        what made playback appear to freeze. During playback failures are
+        logged, shown in the status bar and counted; _cine_step stops playback
+        when slices fail repeatedly.
+        """
+        logging.getLogger("medview.display").warning(
+            "Could not display %s (frame %s): %s",
+            getattr(image.path, "name", str(image.path)),
+            getattr(image, "frame_index", 0),
+            error,
+        )
+        if playback or quiet:
+            if playback and not quiet:
+                self._cine_decode_failures = int(getattr(self, "_cine_decode_failures", 0)) + 1
+            try:
+                total = len(self._current_series.images) if self._current_series else 1
+                idx = self._current_index if self._current_series else 0
+                self.status_left.setText(
+                    f"Could not display slice {idx + 1} / {total} - skipping. ({error})"
+                )
+            except Exception:
+                pass
+            return
+        if stage == "render":
+            notifications.warning(self, "Display error", f"Could not display:\n{image.path.name}\n\n{error}")
+        else:
+            notifications.warning(self, "Pixel load error", f"Could not decode pixel data for:\n{image.path.name}\n\n{error}")
+
+    def _display_image(self, image: DicomImage, reset_view: bool = True, cine_fast: bool = False, quiet: bool = False) -> None:
+        playback = bool(cine_fast or getattr(self, "_cine_playing", False))
         try:
             self._ensure_pixels(image)
         except Exception as e:
-            QMessageBox.warning(self, "Pixel load error", f"Could not decode pixel data for:\n{image.path.name}\n\n{e}")
+            self._display_failed(image, e, playback=playback, quiet=quiet, stage="decode")
+            return
+        try:
+            self.viewport.set_image(image, reset_view=reset_view)
+        except Exception as e:
+            self._display_failed(image, e, playback=playback, quiet=quiet, stage="render")
             return
 
-        self.viewport.set_image(image, reset_view=reset_view)
+        self._cine_decode_failures = 0
 
         # During cine playback, skip heavy side-panel updates for speed.
         if not cine_fast:
@@ -1970,15 +2115,23 @@ class MainWindow(QMainWindow):
                         z_positions = []
                         for im in self._current_series.images:
                             z = None
-                            try:
-                                ipp = getattr(im.dataset, 'ImagePositionPatient', None)
-                                if ipp is not None and len(ipp) >= 3:
-                                    z = float(ipp[2])
-                            except Exception:
-                                z = None
+                            # Multi-frame images carry a per-frame position in
+                            # slice_location; only single-frame files should fall
+                            # back to the (shared) dataset ImagePositionPatient.
+                            if getattr(im, 'frame_index', 0):
+                                z = im.slice_location
+                            else:
+                                try:
+                                    ipp = getattr(im.dataset, 'ImagePositionPatient', None)
+                                    if ipp is not None and len(ipp) >= 3:
+                                        z = float(ipp[2])
+                                except Exception:
+                                    z = None
+                                if z is None and im.slice_location is not None:
+                                    z = float(im.slice_location)
                             if z is None:
-                                z = float(im.slice_location) if im.slice_location is not None else 0.0
-                            z_positions.append(z)
+                                z = 0.0
+                            z_positions.append(float(z))
                         self._bodyloc_z_cache = {'key': cache_key, 'z': z_positions}
                 self.body_localizer.set_scan(
                     body_part=body_part,
@@ -2027,6 +2180,21 @@ class MainWindow(QMainWindow):
         self.status_slice.setText(f"Slice: {index + 1} / {len(self._current_series.images)}")
         cine_fast = bool(getattr(self, '_cine_playing', False))
         self._display_image(self._current_series.images[index], reset_view=False, cine_fast=cine_fast)
+        if cine_fast:
+            self._cine_prefetch_ahead()
+
+    def _cine_prefetch_ahead(self, count: int = 24) -> None:
+        """Ask the background decoder to ready the next ``count`` cine slices."""
+        try:
+            series = self._current_series
+            if series is None:
+                return
+            n = len(series.images)
+            start = int(getattr(self, '_current_index', 0))
+            upcoming = [series.images[(start + k) % n] for k in range(1, min(count, n) + 1)]
+            self._cine_prefetch.request(upcoming)
+        except Exception:
+            pass
 
     def _on_slice_spin_changed(self, value: int) -> None:
         self.slice_slider.setValue(value - 1)
@@ -2068,21 +2236,48 @@ class MainWindow(QMainWindow):
             self.status_left.setText("Cine requires a multi-slice series.")
             return
         self._cine_playing = True
+        self._cine_decode_failures = 0
+        # Always start playback from the first slice, not from wherever the
+        # slider happens to be (after loading a series it sits on the last one).
+        self.slice_slider.setValue(0)
+        if self._current_index != 0:
+            self._on_slice_changed(0)
+        self._cine_prefetch_ahead()
         self._cine_timer.start(max(16, int(1000 / max(1, self._cine_fps))))
         self.act_cine_toggle.setText("Pause")
         self.act_cine_toggle.setToolTip("Pause cine loop (Space)")
+        try:
+            self.act_cine_toggle.setIcon(app_icons.icon_cine_pause())
+        except Exception:
+            pass
         self.status_left.setText(f"Cine playing ({self._cine_fps} fps). Press Space to pause.")
 
     def _stop_cine(self) -> None:
         self._cine_playing = False
         self._cine_timer.stop()
+        try:
+            self._cine_prefetch.cancel()
+        except Exception:
+            pass
         self.act_cine_toggle.setText("Cine")
         self.act_cine_toggle.setToolTip("Play/Pause cine loop (Space)")
+        try:
+            self.act_cine_toggle.setIcon(app_icons.icon_cine_play())
+        except Exception:
+            pass
         self.status_left.setText("Cine paused.")
-        # Refresh full panels after fast cine playback.
+        # Refresh full panels after fast cine playback.  This last display also
+        # re-emits windowLevelChanged now that playback has stopped, which
+        # propagates the settled window/level to the segmentation workspace
+        # (propagation is suppressed while playing).
         try:
             if self._current_series and 0 <= self._current_index < len(self._current_series.images):
-                self._display_image(self._current_series.images[self._current_index], reset_view=False, cine_fast=False)
+                self._display_image(
+                    self._current_series.images[self._current_index],
+                    reset_view=False,
+                    cine_fast=False,
+                    quiet=True,
+                )
         except Exception:
             pass
 
@@ -2090,9 +2285,16 @@ class MainWindow(QMainWindow):
         if not self._current_series or len(self._current_series.images) <= 1:
             self._stop_cine()
             return
+        if int(getattr(self, "_cine_decode_failures", 0)) >= int(getattr(self, "_cine_max_failures", 3)):
+            self._stop_cine()
+            self.status_left.setText("Cine stopped: slices could not be displayed.")
+            return
         n = len(self._current_series.images)
         next_idx = (self._current_index + 1) % n
-        self.slice_slider.setValue(next_idx)
+        try:
+            self.slice_slider.setValue(next_idx)
+        except Exception as e:
+            logging.getLogger("medview.cine").warning("Cine step failed: %s", e)
 
     def _on_cine_fps_changed(self, value: int) -> None:
         self._cine_fps = max(1, int(value))
@@ -2144,7 +2346,7 @@ class MainWindow(QMainWindow):
                 if hasattr(w, "set_external_tool"):
                     w.set_external_tool(tool)
                 else:
-                    setattr(w, "_external_tool", tool)
+                    w._external_tool = tool
                 if hasattr(w, "mode_combo"):
                     if mode_name:
                         idx = w.mode_combo.findText(mode_name)
@@ -2252,6 +2454,12 @@ class MainWindow(QMainWindow):
         self.viewport.fit_to_image()
 
     def _propagate_window_level_to_segmentation(self, wc: float, ww: float) -> None:
+        # During cine every frame emits windowLevelChanged; re-rendering the
+        # three segmentation views per frame made their refresh (and the
+        # per-frame decode after the pixel-cache eviction) compete with
+        # playback.  The final values are propagated when playback stops.
+        if getattr(self, "_cine_playing", False):
+            return
         for name in ("_segmentation_window", "_seg_tab_widget"):
             w = getattr(self, name, None)
             if w is None:
@@ -2286,7 +2494,7 @@ class MainWindow(QMainWindow):
 
     def _on_cursor_moved(self, x: int, y: int, modality_value: float, raw_value: float) -> None:
         img = self.viewport.image
-        label = "HU" if (img and img.modality.upper() == "CT") else "Val"
+        label = value_units_label(img) if img is not None else "Val"
         raw_str = f"{raw_value:.0f}" if raw_value == raw_value else "-"
         self.status_pixel.setText(f"X: {x}  Y: {y}  {label}: {modality_value:.0f}  Raw: {raw_str}")
 
@@ -2304,7 +2512,7 @@ class MainWindow(QMainWindow):
         self.status_left.setText("Overlays: ON" if checked else "Overlays: OFF")
 
     def open_3d_slicer(self) -> None:
-        QMessageBox.information(self, "3D viewer removed", "The VTK 3D viewer section is currently disabled in this build.")
+        notifications.information(self, "3D viewer removed", "The VTK 3D viewer section is currently disabled in this build.")
 
     # ------------------------------------------------------------------ AI service (local MONAI)
     def _ensure_ai_service_manager(self):
@@ -2322,9 +2530,9 @@ class MainWindow(QMainWindow):
             mgr = self._ensure_ai_service_manager()
             ok = mgr.start_service()
             if ok:
-                QMessageBox.information(self, "AI Service", f"AI service start requested on {mgr.config.base_url}.\n\nUse Segmentation > AI tab to refresh models and run jobs.")
+                notifications.information(self, "AI Service", f"AI service start requested on {mgr.config.base_url}.\n\nUse Segmentation > AI tab to refresh models and run jobs.")
         except Exception as e:
-            QMessageBox.warning(self, "AI Service", str(e))
+            notifications.warning(self, "AI Service", str(e))
 
     def _ai_service_stop(self) -> None:
         try:
@@ -2334,7 +2542,7 @@ class MainWindow(QMainWindow):
                 return
             mgr.stop_service()
         except Exception as e:
-            QMessageBox.warning(self, "AI Service", str(e))
+            notifications.warning(self, "AI Service", str(e))
 
     def _ai_service_check(self) -> None:
         # Run in background to avoid freezing UI on timeout.
@@ -2349,8 +2557,8 @@ class MainWindow(QMainWindow):
             fail = Signal(str)
 
         emitter = _Emitter(self)
-        emitter.done.connect(lambda msg: QMessageBox.information(self, "AI Service Status", msg))
-        emitter.fail.connect(lambda err: QMessageBox.warning(self, "AI Service Status", f"AI service not reachable.\n\n{err}"))
+        emitter.done.connect(lambda msg: notifications.information(self, "AI Service Status", msg))
+        emitter.fail.connect(lambda err: notifications.warning(self, "AI Service Status", f"AI service not reachable.\n\n{err}"))
         # keep reference until fired
         self._ai_check_emitter = emitter
 
@@ -2378,7 +2586,7 @@ class MainWindow(QMainWindow):
 
     def open_segmentation(self) -> None:
         if not self._current_series or len(self._current_series.images) < 2:
-            QMessageBox.information(
+            notifications.information(
                 self,
                 "Segmentation unavailable",
                 "Segmentation requires a series with at least 2 slices.\n\n"
@@ -2406,12 +2614,12 @@ class MainWindow(QMainWindow):
             self._segmentation_window.apply_theme(getattr(self, '_theme', 'light'))
         except Exception:
             pass
-        # provide geometry for patient-space exports / AI
-        try:
-            self._segmentation_window.geometry = getattr(self, 'geometry', None) or getattr(self.viewer, 'geometry', None)
-            self._segmentation_window.seg_model.spacing_zyx_mm = tuple(float(x) for x in self._segmentation_window._spacing()) if self._segmentation_window.volume is not None else (1.0,1.0,1.0)
-        except Exception:
-            pass
+        # NOTE: the dialog builds its own VolumeGeometry in _build_volume().
+        # Never assign to dialog.geometry from here: `getattr(self, 'geometry')`
+        # on a QMainWindow returns the QWidget.geometry() bound method (always
+        # truthy), which used to overwrite the dialog's VolumeGeometry with a
+        # builtin function — silently degrading every mm-based statistic and
+        # export to 1 mm isotropic spacing.
         # carry over existing mask if same shape
         if getattr(self, '_segmentation_mask', None) is not None:
             try:
@@ -2489,11 +2697,11 @@ class MainWindow(QMainWindow):
     def _on_pacs_series_downloaded(self, folder_path: str) -> None:
         path = Path(folder_path)
         if not path.exists():
-            QMessageBox.warning(self, "Download folder not found", str(path))
+            notifications.warning(self, "Download folder not found", str(path))
             return
         paths = collect_dicom_files(path)
         if not paths:
-            QMessageBox.information(self, "No DICOM files", f"No DICOM files found in:\n{path}")
+            notifications.information(self, "No DICOM files", f"No DICOM files found in:\n{path}")
             return
         self.status_left.setText(f"Loading retrieved series from {path} ...")
         self.load_paths(paths)
@@ -2501,33 +2709,35 @@ class MainWindow(QMainWindow):
     def store_current_to_pacs(self) -> None:
         img = self.viewport.image
         if not img:
-            QMessageBox.information(self, "No image", "Load a DICOM image first.")
+            notifications.information(self, "No image", "Load a DICOM image first.")
             return
         if self._pacs_dialog is None:
             self._pacs_dialog = PacsDialog(parent=self)
             self._pacs_dialog.seriesDownloaded.connect(self._on_pacs_series_downloaded)
         # Use config from dialog (user can open dialog to edit)
         cfg = self._pacs_dialog._read_config()
-        from PySide6.QtWidgets import QApplication
         from .pacs import store_files
         self.status_left.setText(f"Sending {img.path.name} via C-STORE to {cfg.host}:{cfg.port}...")
-        QApplication.processEvents()
-        try:
-            result = store_files(cfg, [img.path])
-        except Exception as e:
-            QMessageBox.warning(self, "C-STORE failed", str(e))
-            self.status_left.setText(f"C-STORE failed: {e}")
-            return
-        self.status_left.setText(result.message)
-        if result.success:
-            QMessageBox.information(self, "C-STORE", result.message)
-        else:
-            QMessageBox.warning(self, "C-STORE failed", result.message)
+
+        def done(result) -> None:
+            # Runs on the GUI thread via the dialog's bridge.
+            try:
+                self.status_left.setText(result.message)
+            except Exception:
+                pass
+            if result.success:
+                notifications.information(self, "C-STORE", result.message)
+            else:
+                notifications.warning(self, "C-STORE failed", result.message)
+
+        # Run the blocking network send off the GUI thread. The PACS dialog's
+        # runner shows a "Busy" notice if a PACS operation is already running.
+        self._pacs_dialog._run_worker(store_files, cfg, [img.path], on_done=done)
 
     # ------------------------------------------------------------------ MPR
     def open_mpr(self) -> None:
         if not self._current_series or len(self._current_series.images) < 2:
-            QMessageBox.information(
+            notifications.information(
                 self,
                 "MPR unavailable",
                 "MPR requires a series with at least 2 slices.\n\n"
@@ -2602,6 +2812,11 @@ class MainWindow(QMainWindow):
 
     def _invalidate_seg_tab(self) -> None:
         if getattr(self, '_seg_tab_widget', None) is not None:
+            try:
+                if hasattr(self._seg_tab_widget, 'shutdown_background'):
+                    self._seg_tab_widget.shutdown_background()
+            except Exception:
+                pass
             try:
                 self._seg_tab_layout.removeWidget(self._seg_tab_widget)
                 self._seg_tab_widget.deleteLater()
@@ -2680,6 +2895,11 @@ class MainWindow(QMainWindow):
 
         if getattr(self, '_seg_tab_widget', None) is not None:
             try:
+                if hasattr(self._seg_tab_widget, 'shutdown_background'):
+                    self._seg_tab_widget.shutdown_background()
+            except Exception:
+                pass
+            try:
                 self._seg_tab_layout.removeWidget(self._seg_tab_widget)
                 self._seg_tab_widget.deleteLater()
             except Exception:
@@ -2694,10 +2914,8 @@ class MainWindow(QMainWindow):
                 self._seg_tab_widget.apply_theme(getattr(self, '_theme', 'light'))
             except Exception:
                 pass
-            try:
-                self._seg_tab_widget.geometry = getattr(self, 'geometry', None) or getattr(self.viewer, 'geometry', None)
-            except Exception:
-                pass
+            # The dialog builds its own VolumeGeometry in _build_volume(); do not
+            # overwrite it here (see the note in open_segmentation).
             # carry over existing mask if same shape
             if getattr(self, '_segmentation_mask', None) is not None and self._seg_tab_widget.volume is not None:
                 m = self._segmentation_mask
@@ -2811,12 +3029,26 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
-        # Stop background loader politely
+        # Stop background loader politely; detach it if it cannot stop in time.
+        from .background import stop_thread
+        cancel = None
         if self._loader_worker is not None:
-            self._loader_worker.cancel()
-        if self._loader_thread is not None and self._loader_thread.isRunning():
-            self._loader_thread.quit()
-            self._loader_thread.wait(1000)
+            cancel = self._loader_worker.cancel
+        stop_thread(self._loader_thread, cancel=cancel, timeout_ms=2000)
+        self._loader_thread = None
+        self._loader_worker = None
+        # Dialogs with their own background threads.
+        for name in ("_segmentation_window", "_seg_tab_widget", "_pacs_dialog"):
+            w = getattr(self, name, None)
+            if w is not None and hasattr(w, "shutdown_background"):
+                try:
+                    w.shutdown_background()
+                except Exception:
+                    pass
         if self._cine_timer.isActive():
             self._cine_timer.stop()
+        try:
+            self._cine_prefetch.stop()
+        except Exception:
+            pass
         super().closeEvent(event)

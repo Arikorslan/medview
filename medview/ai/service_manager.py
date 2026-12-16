@@ -11,7 +11,7 @@ from typing import Optional
 import os
 import sys
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, Signal
 
 
 @dataclass
@@ -88,7 +88,6 @@ class AIServiceManager(QObject):
             proc.setArguments(["-u", "-m", "ai_service.main"])
         proc.setWorkingDirectory(project_root)
 
-        env = proc.processEnvironment()
         # inherit system env
         from PySide6.QtCore import QProcessEnvironment
         penv = QProcessEnvironment.systemEnvironment()

@@ -1,7 +1,7 @@
 """Window/Level control panel."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QGridLayout,
     QGroupBox,
-    QToolButton,
 )
 
 from .. import icons as app_icons

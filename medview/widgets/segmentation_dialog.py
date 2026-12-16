@@ -1,24 +1,29 @@
 """Segmentation window: threshold/region-grow segmentation with 3D preview."""
 from __future__ import annotations
 
+from .resizable_views import ResizableViews
+from .view_overlay import ImageOverlay, style_image_labels
+from .. import notifications
+import logging
+
+
 from typing import Optional
 import json
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal, QPoint, QObject, QThread, QTimer
+from PySide6.QtCore import Qt, Signal, QObject, QThread, QTimer
 from pathlib import Path
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QTransform
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QGridLayout,
-    QSizePolicy, QComboBox, QSpinBox, QPushButton, QGroupBox, QFormLayout,
-    QFileDialog, QMessageBox, QDoubleSpinBox, QCheckBox, QSplitter, QFrame, QTabWidget, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QFormLayout,
+    QFileDialog, QMessageBox, QCheckBox, QSplitter, QFrame, QTabWidget, QLineEdit,
     QProgressBar, QTextEdit, QMenu, QProgressDialog, QApplication,
     QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QScrollArea, QToolButton, QToolTip,
     QInputDialog,
 )
 
 from ..dicom_loader import DicomImage
-from .mpr_dialog import _normalize_to_u8, _np_to_qimage, _estimate_slice_spacing
+from .mpr_dialog import _normalize_to_u8, _estimate_slice_spacing
 from ..localization import LocalizationStore
 from ..segmentation_model import SegmentationModel, export_surface_mesh_stl, export_surface_mesh_obj, export_labelmap_nifti_like_npz
 from ..mpr.volume_geometry import geometry_from_images
@@ -34,6 +39,85 @@ except Exception:
     _SKIMAGE_OK = False
 
 
+# ---------------------------------------------------------------------------
+# Undo-history snapshot storage
+#
+# Snapshots used to hold uncompressed full-volume copies. A 512x512x300 CT
+# label volume is ~78 MB, so 30 snapshots could exceed 2 GB. Snapshots are now
+# stored compressed (zlib, lossless): small arrays stay raw, larger ones are
+# compressed and unpacked transparently on restore.
+# ---------------------------------------------------------------------------
+
+_HISTORY_COMPRESS_THRESHOLD = 1_048_576  # bytes; below this, keep arrays raw
+
+
+def _medview_version() -> str:
+    """Application version recorded in segment provenance."""
+    try:
+        from .. import __version__
+        return str(__version__)
+    except Exception:
+        return "0.2.0"
+
+
+def _remove_temp_dir(path) -> None:
+    """Best-effort recursive delete of an AI export temp directory.
+
+    The AI hand-off writes a copy of the patient volume to a per-run temp
+    directory; these copies must not be left behind after the job ends.
+    """
+    try:
+        import shutil
+        p = str(path or "").strip()
+        if p and Path(p).exists():
+            shutil.rmtree(p, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _pack_history_array(arr) -> dict:
+    """Return an opaque, usually-compressed snapshot payload for ``arr``."""
+    a = np.array(arr, copy=True, order='C')
+    raw = a.tobytes()
+    if len(raw) < _HISTORY_COMPRESS_THRESHOLD:
+        return {'raw': a}
+    import zlib
+    return {'z': zlib.compress(raw, 1), 'shape': tuple(int(v) for v in a.shape), 'dtype': str(a.dtype)}
+
+
+def _unpack_history_array(obj):
+    """Inverse of :func:`_pack_history_array`; also accepts plain arrays/dicts."""
+    if isinstance(obj, dict):
+        if 'raw' in obj:
+            return np.asarray(obj['raw'])
+        if 'z' in obj:
+            import zlib
+            raw = zlib.decompress(obj['z'])
+            return np.frombuffer(raw, dtype=np.dtype(str(obj.get('dtype') or 'uint8'))).reshape(tuple(obj['shape'])).copy()
+    return np.asarray(obj)
+
+
+def _history_snapshot_nbytes(snap) -> int:
+    """Memory held by a history snapshot (compressed payload bytes)."""
+    total = 0
+    try:
+        if isinstance(snap, dict):
+            for key in ('mask', 'labels'):
+                v = snap.get(key)
+                if isinstance(v, dict):
+                    if 'z' in v:
+                        total += len(v['z'])
+                    elif 'raw' in v:
+                        total += int(np.asarray(v['raw']).nbytes)
+                elif isinstance(v, np.ndarray):
+                    total += int(v.nbytes)
+        elif isinstance(snap, np.ndarray):
+            total += int(snap.nbytes)
+    except Exception:
+        pass
+    return total
+
+
 class _CollapsibleSection(QWidget):
     """Small collapsible section with a header toggle and content area."""
 
@@ -47,7 +131,7 @@ class _CollapsibleSection(QWidget):
         self._toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
         self._toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._toggle.setStyleSheet(
-            "QToolButton { border: 1px solid #9993; border-radius: 4px; font-weight: 600; padding: 6px 8px; text-align: left; }"
+            "QToolButton { border: 1px solid #999999; border-radius: 4px; font-weight: 600; padding: 6px 8px; text-align: left; }"
             "QToolButton:hover { background: rgba(127,127,127,0.08); }"
         )
         self._toggle.toggled.connect(self._on_toggled)
@@ -117,6 +201,10 @@ class _MaskSliceView(QWidget):
         self._view_flip_v = False
         self._context_menu_open = False
         self._context_menu_last_close = 0.0
+        # Per-view cine playback (driven from the right-click context menu).
+        self._cine_timer = None
+        self._cine_playing = False
+        self._cine_fps = 10
         self._zoom_factor = 1.0
         self._pan_x = 0
         self._pan_y = 0
@@ -124,34 +212,26 @@ class _MaskSliceView(QWidget):
         self._pan_last = None
         self._hover_img_point = None  # (x,y) in original image coords
         self._transformed_image_size = (1, 1)
+        # Manual width/height size factors (1.0 = fitted size) for correcting
+        # the displayed aspect ratio of derived / rescaled views.
+        self._size_w = 1.0
+        self._size_h = 1.0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        layout.setSpacing(3)
-        header = QHBoxLayout()
-        self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("font-weight: 700; color: #d7ecff;")
-        header.addWidget(self.title_label)
-        header.addStretch(1)
-        self.hint_label = QLabel("Click to place seed / Double-click maximize")
-        self.hint_label.setStyleSheet("color: #7f8a96; font-size: 10px;")
-        header.addWidget(self.hint_label)
-        layout.addLayout(header)
-
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setMinimumSize(220, 220)
         self.image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.image_label.setStyleSheet("background: #000; border: 1px solid #243445;")
         self.image_label.setMouseTracking(True)
         self.image_label.installEventFilter(self)
         layout.addWidget(self.image_label, 1)
-
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        layout.addWidget(self.slider)
+        self.title_label = QLabel(title)
+        self.hint_label = QLabel("Click: seed · Double-click: maximize")
         self.info_label = QLabel("")
-        self.info_label.setStyleSheet("color: #9fb3c8; font-size: 11px;")
-        layout.addWidget(self.info_label)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self._overlay = ImageOverlay(self, has_slider=True)
 
     def _view_transform_params(self):
         # returns (rotation_deg, flip_h, flip_v)
@@ -196,7 +276,6 @@ class _MaskSliceView(QWidget):
         rot, flip_h, flip_v = self._view_transform_params()
         # inverse rotation
         rx, ry = float(x), float(y)
-        rw, rh = w, h
         # Determine transformed size for inverse
         if rot % 360 in (90, 270):
             tw, th = h, w
@@ -258,9 +337,13 @@ class _MaskSliceView(QWidget):
             return
         base = pm.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         zf = max(0.2, min(10.0, float(getattr(self, '_zoom_factor', 1.0))))
-        sw = max(1, int(round(base.width() * zf)))
-        sh = max(1, int(round(base.height() * zf)))
-        scaled = pm.scaled(sw, sh, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        size_w = max(0.25, min(4.0, float(getattr(self, '_size_w', 1.0) or 1.0)))
+        size_h = max(0.25, min(4.0, float(getattr(self, '_size_h', 1.0) or 1.0)))
+        sw = max(1, int(round(base.width() * zf * size_w)))
+        sh = max(1, int(round(base.height() * zf * size_h)))
+        # IgnoreAspectRatio: the size factors may intentionally distort the
+        # aspect ratio (that is the point of the Adjust Size control).
+        scaled = pm.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
         # Clamp pan so image doesn't get lost.
         max_pan_x = max(0, (scaled.width() - target.width()) // 2 + 80)
@@ -351,26 +434,37 @@ class _MaskSliceView(QWidget):
                             p1 = _to_disp(pts[0]); p2 = _to_disp(pts[1])
                             if p1 and p2:
                                 p.drawLine(p1[0], p1[1], p2[0], p2[1])
-                                # label
-                                dx = (pts[1][0] - pts[0][0]); dy = (pts[1][1] - pts[0][1])
-                                dist = (dx * dx + dy * dy) ** 0.5
-                                p.drawText((p1[0] + p2[0]) // 2 + 4, (p1[1] + p2[1]) // 2 - 4, f"{dist:.1f}px")
+                                # label in patient millimetres (calibrated from spacing)
+                                try:
+                                    txt = dlg._measurement_text(m, compact=True)
+                                except Exception:
+                                    dx = (pts[1][0] - pts[0][0]); dy = (pts[1][1] - pts[0][1])
+                                    txt = f"{(dx * dx + dy * dy) ** 0.5:.1f}px"
+                                p.drawText((p1[0] + p2[0]) // 2 + 4, (p1[1] + p2[1]) // 2 - 4, txt)
                         elif mtype == 'rect' and len(pts) >= 2:
                             p1 = _to_disp(pts[0]); p2 = _to_disp(pts[1])
                             if p1 and p2:
                                 x1, y1 = min(p1[0], p2[0]), min(p1[1], p2[1])
                                 x2, y2 = max(p1[0], p2[0]), max(p1[1], p2[1])
                                 p.drawRect(x1, y1, x2 - x1, y2 - y1)
-                                wpx = abs(pts[1][0] - pts[0][0]); hpx = abs(pts[1][1] - pts[0][1])
-                                p.drawText(x1 + 3, max(12, y1 - 4), f"{wpx:.0f}x{hpx:.0f}px")
+                                try:
+                                    txt = dlg._measurement_text(m, compact=True)
+                                except Exception:
+                                    wpx = abs(pts[1][0] - pts[0][0]); hpx = abs(pts[1][1] - pts[0][1])
+                                    txt = f"{wpx:.0f}x{hpx:.0f}px"
+                                p.drawText(x1 + 3, max(12, y1 - 4), txt)
                         elif mtype == 'ellipse' and len(pts) >= 2:
                             p1 = _to_disp(pts[0]); p2 = _to_disp(pts[1])
                             if p1 and p2:
                                 x1, y1 = min(p1[0], p2[0]), min(p1[1], p2[1])
                                 x2, y2 = max(p1[0], p2[0]), max(p1[1], p2[1])
                                 p.drawEllipse(x1, y1, x2 - x1, y2 - y1)
-                                wpx = abs(pts[1][0] - pts[0][0]); hpx = abs(pts[1][1] - pts[0][1])
-                                p.drawText(x1 + 3, max(12, y1 - 4), f"{wpx:.0f}x{hpx:.0f}px")
+                                try:
+                                    txt = dlg._measurement_text(m, compact=True)
+                                except Exception:
+                                    wpx = abs(pts[1][0] - pts[0][0]); hpx = abs(pts[1][1] - pts[0][1])
+                                    txt = f"{wpx:.0f}x{hpx:.0f}px"
+                                p.drawText(x1 + 3, max(12, y1 - 4), txt)
                         elif mtype == 'angle' and len(pts) >= 3:
                             p1 = _to_disp(pts[0]); p2 = _to_disp(pts[1]); p3 = _to_disp(pts[2])
                             if p1 and p2 and p3:
@@ -473,7 +567,8 @@ class _MaskSliceView(QWidget):
             scaled = painted
 
         # Use a canvas when zoomed/panned so the image can extend beyond label center.
-        if abs(zf - 1.0) > 1e-3 or self._pan_x != 0 or self._pan_y != 0 or scaled.size() != target:
+        if (abs(zf - 1.0) > 1e-3 or abs(size_w - 1.0) > 1e-3 or abs(size_h - 1.0) > 1e-3
+                or self._pan_x != 0 or self._pan_y != 0 or scaled.size() != target):
             canvas = QPixmap(target)
             canvas.fill(QColor(0, 0, 0))
             qp = QPainter(canvas)
@@ -497,6 +592,113 @@ class _MaskSliceView(QWidget):
 
     def _menu_reset_transform(self, _checked=False):
         self._apply_view_transform(reset=True)
+
+    # ---------- manual size / aspect adjustment ----------
+    def set_view_size_scale(self, sx: float, sy: float) -> None:
+        """Set manual width/height scale factors (1.0 = fitted) and repaint."""
+        self._size_w = max(0.25, min(4.0, float(sx)))
+        self._size_h = max(0.25, min(4.0, float(sy)))
+        self._update_scaled()
+
+    def reset_view_size(self) -> None:
+        self.set_view_size_scale(1.0, 1.0)
+
+    def _menu_adjust_size(self, _checked=False):
+        from .view_size_popup import show_view_size_popup
+        show_view_size_popup(self, getattr(self, '_ctx_global_pos', None))
+
+    def _menu_reset_size(self, _checked=False):
+        self.reset_view_size()
+
+    def _menu_toggle_cine(self, _checked=False):
+        self.toggle_cine()
+
+    # ---------- per-view cine playback ----------
+    def is_cine_playing(self) -> bool:
+        return bool(getattr(self, '_cine_playing', False))
+
+    def toggle_cine(self) -> None:
+        """Start or stop cine (slice animation) for this view only."""
+        if self.is_cine_playing():
+            self.stop_cine()
+        else:
+            self.start_cine()
+
+    def start_cine(self, fps: int | None = None) -> None:
+        try:
+            slider = self.slider
+        except Exception:
+            return
+        if slider is None or slider.maximum() <= slider.minimum():
+            self._show_cine_unavailable()
+            return
+        if fps is not None:
+            self._cine_fps = max(1, min(60, int(fps)))
+        if self._cine_timer is None:
+            self._cine_timer = QTimer(self)
+            self._cine_timer.timeout.connect(self._cine_step)
+        # Start from the first slice so playback is predictable (same as the
+        # main viewer's cine).
+        slider.setValue(slider.minimum())
+        self._cine_playing = True
+        self._cine_timer.start(max(16, int(1000 / max(1, int(self._cine_fps)))))
+        self._update_cine_hint()
+
+    def stop_cine(self) -> None:
+        self._cine_playing = False
+        try:
+            if self._cine_timer is not None:
+                self._cine_timer.stop()
+        except Exception:
+            pass
+        self._update_cine_hint()
+
+    def set_cine_fps(self, fps: int) -> None:
+        self._cine_fps = max(1, min(60, int(fps)))
+        try:
+            if self._cine_playing and self._cine_timer is not None:
+                self._cine_timer.start(max(16, int(1000 / self._cine_fps)))
+        except Exception:
+            pass
+
+    def _cine_step(self) -> None:
+        try:
+            slider = self.slider
+            if slider is None or slider.maximum() <= slider.minimum():
+                self.stop_cine()
+                return
+            nxt = int(slider.value()) + 1
+            if nxt > slider.maximum():
+                nxt = slider.minimum()
+            slider.setValue(nxt)
+        except Exception:
+            self.stop_cine()
+
+    def _update_cine_hint(self) -> None:
+        """Reflect playback state in the view's hint label (keeps layout calm)."""
+        try:
+            label = getattr(self, 'hint_label', None)
+            if label is None:
+                return
+            maximized = False
+            dlg = getattr(self, '_dialog', None)
+            if dlg is not None and getattr(dlg, '_maximized_view', None) is self:
+                maximized = True
+            base = "Double-click: restore" if maximized else "Click: seed · Double-click: maximize"
+            if self.is_cine_playing():
+                label.setText(f"Cine playing ({int(getattr(self, '_cine_fps', 10))} fps) · right-click to pause")
+            else:
+                label.setText(base)
+        except Exception:
+            pass
+
+    def _show_cine_unavailable(self) -> None:
+        try:
+            label = getattr(self, 'info_label', None)
+            if label is not None:
+                label.setText("Cine needs a view with more than one slice")
+        except Exception:
+            pass
 
     def _apply_view_transform(self, *, rotate_delta: int = 0, flip_h: bool = False, flip_v: bool = False, reset: bool = False):
         try:
@@ -538,10 +740,32 @@ class _MaskSliceView(QWidget):
         now = time.monotonic()
         if now - float(getattr(self, '_context_menu_last_close', 0.0) or 0.0) < 0.25:
             return
+        self._ctx_global_pos = global_pos
         self._context_menu_open = True
         try:
             menu = QMenu(self)
             self._context_menu = menu  # prevent premature GC while popup is open
+            # ---- Cine (play/pause slice animation) for this view ----
+            try:
+                can_cine = bool(self.slider.maximum() > self.slider.minimum())
+            except Exception:
+                can_cine = False
+            playing = self.is_cine_playing()
+            if can_cine or playing:
+                a_cine = menu.addAction("Pause Cine" if playing else "Play Cine")
+                a_cine.setStatusTip("Play or pause slice animation for this view")
+                a_cine.setToolTip("Slice animation for this view only (this view resets to its first slice when playback starts)")
+                a_cine.triggered.connect(self._menu_toggle_cine)
+                cine_menu = menu.addMenu("Cine Speed")
+                for label_txt, fps in (("4 fps", 4), ("8 fps", 8), ("10 fps", 10), ("15 fps", 15), ("24 fps", 24)):
+                    act = cine_menu.addAction(label_txt)
+                    act.setCheckable(True)
+                    try:
+                        act.setChecked(int(getattr(self, '_cine_fps', 10)) == fps)
+                    except Exception:
+                        pass
+                    act.triggered.connect(lambda _c=False, f=fps: self.set_cine_fps(f))
+                menu.addSeparator()
             a_rot_cw = menu.addAction("Rotate 90° CW")
             a_rot_ccw = menu.addAction("Rotate 90° CCW")
             menu.addSeparator()
@@ -549,6 +773,14 @@ class _MaskSliceView(QWidget):
             a_flip_v = menu.addAction("Flip Vertical")
             menu.addSeparator()
             a_reset = menu.addAction("Reset View Transform")
+            menu.addSeparator()
+            a_size = menu.addAction("Adjust Size\u2026")
+            a_size.setToolTip("Width / height sliders to correct the image size and aspect ratio")
+            a_reset_size = menu.addAction("Reset Size (100%)")
+            a_reset_size.setEnabled(
+                abs(float(getattr(self, '_size_w', 1.0)) - 1.0) > 1e-3
+                or abs(float(getattr(self, '_size_h', 1.0)) - 1.0) > 1e-3
+            )
             menu.addSeparator()
             a_add_label = menu.addAction("Add label here...")
             a_add_label.setEnabled(image_point is not None and getattr(self, '_dialog', None) is not None)
@@ -581,6 +813,8 @@ class _MaskSliceView(QWidget):
             a_flip_h.triggered.connect(self._menu_flip_h)
             a_flip_v.triggered.connect(self._menu_flip_v)
             a_reset.triggered.connect(self._menu_reset_transform)
+            a_size.triggered.connect(self._menu_adjust_size)
+            a_reset_size.triggered.connect(self._menu_reset_size)
 
             def _add_label(_checked=False, pt=image_point):
                 try:
@@ -759,7 +993,6 @@ class _MaskSliceView(QWidget):
                     mode_text = dlg.mode_combo.currentText() if (dlg is not None and hasattr(dlg, 'mode_combo')) else ''
                 except Exception:
                     mode_text = ''
-                is_draw_mode = any(k in mode_text for k in ('Brush', 'Freehand', 'Polygon Fill', 'Rectangle Fill', 'Ellipse Fill'))
                 is_measure_mode = mode_text.startswith('Measure ')
 
                 # Main toolbar explicit overrides take precedence over seg draw mode.
@@ -995,6 +1228,9 @@ class SegmentationDialog(QWidget):
         self._history: list[np.ndarray] = []
         self._redo: list[np.ndarray] = []
         self._history_limit = 30
+        # Memory budget for undo/redo snapshots (compressed bytes). Oldest
+        # snapshots are evicted first when the budget is exceeded.
+        self._history_bytes_limit = 512 * 1024 * 1024
         self._polygon_points: list[tuple[int,int]] = []  # (x,y) in current slice coords
         self._freehand_points: list[tuple[int,int]] = []  # (col,row) in displayed slice coords
         self._last_non_measure_mode = "Threshold"
@@ -1015,6 +1251,10 @@ class SegmentationDialog(QWidget):
         self._ai_poll_timer.timeout.connect(self._poll_ai_job)
         self._ai_thread = None
         self._ai_worker = None
+        # Temp export dirs handed to the AI service, keyed by job id. They hold a
+        # copy of the patient volume, so they are deleted as soon as the job
+        # reaches a terminal state (and unconditionally when the dialog closes).
+        self._ai_temp_dirs: dict[str, str] = {}
 
         # Slice label annotations (DB-backed)
         self._label_store = None
@@ -1282,24 +1522,25 @@ class SegmentationDialog(QWidget):
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(4)
 
-        grid = QGridLayout()
-        grid.setSpacing(6)
         self.axial = _MaskSliceView("Axial (Z)", QColor(0, 220, 255))
         self.coronal = _MaskSliceView("Coronal (Y)", QColor(255, 210, 80))
         self.sagittal = _MaskSliceView("Sagittal (X)", QColor(120, 255, 140))
-        for _v, _p in ((self.axial,'axial'), (self.coronal,'coronal'), (self.sagittal,'sagittal')):
+        for _v, _p in ((self.axial, 'axial'), (self.coronal, 'coronal'), (self.sagittal, 'sagittal')):
             _v._dialog = self
             _v._plane = _p
-        grid.addWidget(self.axial, 0, 0)
-        grid.addWidget(self.coronal, 0, 1)
-        grid.addWidget(self.sagittal, 1, 0, 1, 2)
-        center_layout.addLayout(grid, 1)
-        self._grid = grid
-        self._view_positions = {
-            self.axial: (0, 0, 1, 1),
-            self.coronal: (0, 1, 1, 1),
-            self.sagittal: (1, 0, 1, 2),
-        }
+        self._view_layout = ResizableViews([[self.axial, self.coronal], [self.sagittal]])
+        center_layout.addWidget(self._view_layout, 1)
+
+        # Geometry warning banner (e.g. irregular slice spacing). Hidden unless
+        # the loaded series fails a geometry sanity check.
+        self.geometry_warning_label = QLabel("")
+        self.geometry_warning_label.setWordWrap(True)
+        self.geometry_warning_label.setStyleSheet(
+            "background: #4a3600; color: #ffe8a3; border: 1px solid #b8860b; "
+            "border-radius: 4px; padding: 4px 8px; font-size: 11px;"
+        )
+        self.geometry_warning_label.setVisible(False)
+        center_layout.addWidget(self.geometry_warning_label)
 
         self.status = QLabel("")
         self.status.setStyleSheet("color: #9fb3c8; padding: 4px;")
@@ -1584,6 +1825,36 @@ class SegmentationDialog(QWidget):
         self._refresh_all()
         self._apply_style()
 
+    def stop_all_cine(self) -> None:
+        """Stop cine playback on every view (used before close / reload)."""
+        for v in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+            if v is None:
+                continue
+            try:
+                if v.is_cine_playing():
+                    v.stop_cine()
+            except Exception:
+                pass
+
+    def any_cine_playing(self) -> bool:
+        for v in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+            if v is None:
+                continue
+            try:
+                if v.is_cine_playing():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def hideEvent(self, event):
+        # Don't keep stepping sliders in a view the user cannot see.
+        try:
+            self.stop_all_cine()
+        except Exception:
+            pass
+        super().hideEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         # First show: refresh after layout settles so slice images render at correct size.
@@ -1657,10 +1928,7 @@ class SegmentationDialog(QWidget):
             if view is None:
                 continue
             try:
-                view.image_label.setStyleSheet("background: #000; border: 1px solid #3a3a3a;")
-                view.title_label.setStyleSheet(f"font-weight: 700; color: {sub_c}; background: transparent;")
-                view.hint_label.setStyleSheet(f"color: {hint}; font-size: 10px; background: transparent;")
-                view.info_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+                style_image_labels(view)
             except Exception:
                 pass
 
@@ -1728,6 +1996,13 @@ class SegmentationDialog(QWidget):
         try:
             self.status.setMaximumHeight(0)
             self.status.setVisible(False)
+        except Exception:
+            pass
+
+        # Tab-bar scroll arrows are QToolButtons; keep them visible in both themes.
+        from .tab_scroll import style_tab_scroll_buttons
+        try:
+            style_tab_scroll_buttons(self, self._theme)
         except Exception:
             pass
 
@@ -1935,13 +2210,13 @@ class SegmentationDialog(QWidget):
             return
         label = self._selected_segment_label_from_table()
         if label is None:
-            QMessageBox.information(self, "Delete segment", "Select a segment in the table first.")
+            notifications.information(self, "Delete segment", "Select a segment in the table first.")
             return
         seg = self.seg_model.segments.get(label)
         if seg is None:
             return
         if len(self.seg_model.segments) <= 1:
-            QMessageBox.information(self, "Delete segment", "Cannot delete the last remaining segment.")
+            notifications.information(self, "Delete segment", "Cannot delete the last remaining segment.")
             return
         # Count voxels
         vox = 0
@@ -1950,7 +2225,7 @@ class SegmentationDialog(QWidget):
             vox = int((labels == int(label)).sum())
         except Exception:
             vox = 0
-        res = QMessageBox.question(
+        res = notifications.question(
             self,
             "Delete segment",
             f"Delete segment [{label}] '{seg.name}'?\n\nThis will remove {vox} labeled voxel(s) from the mask.\nThis cannot be undone (except via Undo).",
@@ -1985,14 +2260,14 @@ class SegmentationDialog(QWidget):
                 pass
             self.status.setText(f"Deleted segment [{label}] '{seg.name}' ({vox} voxels removed).")
         except Exception as e:
-            QMessageBox.warning(self, "Delete segment failed", str(e))
+            notifications.warning(self, "Delete segment failed", str(e))
 
     def _merge_selected_segment(self):
         if self.seg_model is None:
             return
         src_label = self._selected_segment_label_from_table()
         if src_label is None:
-            QMessageBox.information(self, "Merge segment", "Select a source segment in the table first.")
+            notifications.information(self, "Merge segment", "Select a source segment in the table first.")
             return
         src_seg = self.seg_model.segments.get(src_label)
         if src_seg is None:
@@ -2000,7 +2275,7 @@ class SegmentationDialog(QWidget):
         # Build target choices
         targets = [(int(l), s) for l, s in sorted(self.seg_model.segments.items()) if int(l) != int(src_label)]
         if not targets:
-            QMessageBox.information(self, "Merge segment", "No other segment to merge into.")
+            notifications.information(self, "Merge segment", "No other segment to merge into.")
             return
         items = [f"[{l}] {s.name}" for l, s in targets]
         from PySide6.QtWidgets import QInputDialog
@@ -2011,7 +2286,7 @@ class SegmentationDialog(QWidget):
         try:
             tgt_label = int(str(choice).split(']')[0].lstrip('[').strip())
         except Exception:
-            QMessageBox.warning(self, "Merge segment", "Could not parse target segment.")
+            notifications.warning(self, "Merge segment", "Could not parse target segment.")
             return
         if tgt_label == int(src_label) or tgt_label not in self.seg_model.segments:
             return
@@ -2021,7 +2296,7 @@ class SegmentationDialog(QWidget):
             vox = int((labels == int(src_label)).sum())
         except Exception:
             vox = 0
-        res = QMessageBox.question(
+        res = notifications.question(
             self,
             "Merge segment",
             f"Merge [{src_label}] '{src_seg.name}' into [{tgt_label}] '{getattr(tgt_seg, 'name', tgt_label)}'?\n\n"
@@ -2053,7 +2328,7 @@ class SegmentationDialog(QWidget):
                 pass
             self.status.setText(f"Merged segment [{src_label}] into [{tgt_label}] ({vox} voxels relabeled).")
         except Exception as e:
-            QMessageBox.warning(self, "Merge segment failed", str(e))
+            notifications.warning(self, "Merge segment failed", str(e))
 
     def _sync_segment_style_fields(self):
         if self.seg_model is None:
@@ -2297,6 +2572,21 @@ class SegmentationDialog(QWidget):
         except Exception:
             pass
 
+    def _mask_from_model_labels(self, active_label=None):
+        """Refresh the editable active-label mask from the model's label volume."""
+        if self.seg_model is None:
+            return
+        try:
+            if active_label is not None:
+                try:
+                    if int(active_label) in self.seg_model.segments:
+                        self.seg_model.active_label = int(active_label)
+                except Exception:
+                    pass
+            self.mask = self.seg_model.active_mask().astype(np.uint8)
+        except Exception:
+            pass
+
     def _active_label_value(self) -> int:
         if self.seg_model is None:
             return 1
@@ -2324,7 +2614,7 @@ class SegmentationDialog(QWidget):
             lines.append("")
         if not lines:
             lines = ["No segments."]
-        QMessageBox.information(self, "Segment Statistics", "\n".join(lines))
+        notifications.information(self, "Segment Statistics", "\n".join(lines))
 
     def _export_surface(self):
         if self.seg_model is None:
@@ -2333,7 +2623,7 @@ class SegmentationDialog(QWidget):
         label = self._active_label_value()
         mask = self.seg_model.mask_for_label(label)
         if not np.any(mask):
-            QMessageBox.information(self, "Export surface", "Active segment is empty.")
+            notifications.information(self, "Export surface", "Active segment is empty.")
             return
         path, selected = QFileDialog.getSaveFileName(self, "Export surface mesh", f"segment_{label}.stl", "STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;VTK (*.vtk)")
         if not path:
@@ -2361,12 +2651,12 @@ class SegmentationDialog(QWidget):
             msg = f"Saved: {r['path']}\nTriangles: {r['info'].get('triangles')}\nVertices: {r['info'].get('vertices')}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
-            QMessageBox.information(self, "Surface exported", msg)
+            notifications.information(self, "Surface exported", msg)
 
         self._run_io_with_progress(
             "Export Surface", "Exporting surface mesh...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "Export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
             max_value=100,
         )
 
@@ -2385,7 +2675,7 @@ class SegmentationDialog(QWidget):
             volume = None if self.volume is None else np.asarray(self.volume)
             seg_model = self.seg_model
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
             return
 
         def work(progress=None):
@@ -2416,12 +2706,12 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n{sidecar}"
             self.status.setText(f"Labels exported: {r['path']}")
-            QMessageBox.information(self, "Labels exported", msg)
+            notifications.information(self, "Labels exported", msg)
 
         self._run_io_with_progress(
             "Export Labels+Meta", "Exporting labels and metadata...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "Export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
             max_value=100,
         )
 
@@ -2446,7 +2736,7 @@ class SegmentationDialog(QWidget):
 
     def _export_landmarks(self):
         if not self.localization.landmarks and not self.localization.lesions:
-            QMessageBox.information(self, "Export landmarks", "No landmarks to export.")
+            notifications.information(self, "Export landmarks", "No landmarks to export.")
             return
         path, selected = QFileDialog.getSaveFileName(self, "Export landmarks", "landmarks.json", "JSON (*.json);;CSV (*.csv)")
         if not path:
@@ -2456,9 +2746,9 @@ class SegmentationDialog(QWidget):
                 self.localization.export_csv(path)
             else:
                 self.localization.save_json(path)
-            QMessageBox.information(self, "Landmarks exported", f"Saved: {path}")
+            notifications.information(self, "Landmarks exported", f"Saved: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def _update_coord_label(self, z: int, y: int, x: int):
         if not hasattr(self, 'coord_label'):
@@ -2500,9 +2790,13 @@ class SegmentationDialog(QWidget):
             pass
 
     def _build_volume(self):
+        # Slice counts may change with a new volume; stop any running cine.
+        self.stop_all_cine()
         imgs = [im for im in self.images if im.modality_pixels is not None and im.modality_pixels.ndim == 2]
         if not imgs:
             self.status.setText("No suitable images to build a volume.")
+            self._slice_spacing_report = None
+            self._update_geometry_warning()
             return
         rows, cols = imgs[0].rows, imgs[0].cols
         filtered = [im for im in imgs if im.rows == rows and im.cols == cols]
@@ -2511,11 +2805,15 @@ class SegmentationDialog(QWidget):
             if filtered:
                 self._volume_images = list(filtered)
                 self.volume = filtered[0].modality_pixels[np.newaxis, :, :]
+            self._slice_spacing_report = None
+            self._update_geometry_warning()
             return
         def key(im: DicomImage):
             loc = im.slice_location if im.slice_location is not None else float("inf")
             inst = im.instance_number if im.instance_number is not None else 10**9
-            return (loc, inst)
+            # Multi-frame files share InstanceNumber across frames; frame_index
+            # preserves the native frame order as the tiebreaker.
+            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
         filtered.sort(key=key)
         # Store the exact slice list/order used to build the volume so exports (e.g. DICOM SEG)
         # reference the same slices in the same order as the mask.
@@ -2541,6 +2839,15 @@ class SegmentationDialog(QWidget):
             self.geometry = geometry_from_images(filtered)
         except Exception:
             self.geometry = None
+        # Geometry sanity check: volume/MPR/SEG math assumes uniform slice
+        # spacing. Real series are sometimes irregular; flag it visibly.
+        self._slice_spacing_report = None
+        try:
+            from ..mpr.volume_geometry import slice_spacing_report
+            self._slice_spacing_report = slice_spacing_report(filtered)
+        except Exception:
+            self._slice_spacing_report = None
+        self._update_geometry_warning()
         try:
             self.seg_model = SegmentationModel((z, y, x))
             self._sync_segment_combo()
@@ -2551,6 +2858,51 @@ class SegmentationDialog(QWidget):
             self._load_slice_labels()
         except Exception:
             self._slice_labels = []
+
+    def _geometry_warnings(self) -> list[str]:
+        """Human-readable geometry warnings for the loaded series."""
+        out: list[str] = []
+        try:
+            rep = getattr(self, '_slice_spacing_report', None)
+            if isinstance(rep, dict):
+                out.extend(str(w) for w in (rep.get('warnings') or []))
+        except Exception:
+            pass
+        try:
+            geom = getattr(self, 'geometry', None)
+            if geom is not None:
+                for w in (getattr(geom, 'warnings', None) or []):
+                    sw = str(w)
+                    # "Irregular slice spacing detected; using median spacing" is
+                    # already covered by the report above (with numbers).
+                    if 'irregular slice spacing' in sw.lower():
+                        continue
+                    if sw not in out:
+                        out.append(sw)
+        except Exception:
+            pass
+        return out
+
+    def _update_geometry_warning(self) -> None:
+        """Show/hide the geometry warning banner above the slice views."""
+        try:
+            label = getattr(self, 'geometry_warning_label', None)
+            if label is None:
+                return
+            warns = self._geometry_warnings()
+            if warns:
+                text = " \u26a0 Geometry warning: " + " ".join(warns[:2])
+                if len(warns) > 2:
+                    text += f" (+{len(warns) - 2} more)"
+                label.setText(text)
+                label.setToolTip("\n".join(warns))
+                label.setVisible(True)
+            else:
+                label.setText("")
+                label.setToolTip("")
+                label.setVisible(False)
+        except Exception:
+            pass
 
     def _wire(self):
         self.axial.slider.valueChanged.connect(self._schedule_view_refresh)
@@ -2651,26 +3003,141 @@ class SegmentationDialog(QWidget):
         if self.volume is None:
             return None
         zdim, ydim, xdim = self.volume.shape
-        # x,y are in original image coordinates of the view (same as seed pick handlers use).
+        # x,y are image coordinates of the view (the composed slice image, which is
+        # spacing-stretched by _scale_image() in _refresh_all). Convert to voxel
+        # indices with the same scale factors the seed-pick handlers use
+        # (_on_axial_pick / _on_coronal_pick / _on_sagittal_pick), otherwise clicks
+        # on coronal/sagittal views land on the wrong slice whenever slice spacing
+        # differs from pixel spacing.
         if plane == 'axial':
+            view = getattr(self, 'axial', None)
+            img_w = max(1, int(getattr(view, '_image_size', (xdim, ydim))[0]))
+            img_h = max(1, int(getattr(view, '_image_size', (xdim, ydim))[1]))
             zi = int(self.axial.slider.value())
-            xi = int(max(0, min(xdim - 1, round(x))))
-            yi = int(max(0, min(ydim - 1, round(y))))
+            xi = int(max(0, min(xdim - 1, round(x * (xdim / img_w)))))
+            yi = int(max(0, min(ydim - 1, round(y * (ydim / img_h)))))
             return (zi, yi, xi)
         if plane == 'coronal':
+            view = getattr(self, 'coronal', None)
+            img_w = max(1, int(getattr(view, '_image_size', (xdim, zdim))[0]))
+            img_h = max(1, int(getattr(view, '_image_size', (xdim, zdim))[1]))
             yi = int(self.coronal.slider.value())
-            xi = int(max(0, min(xdim - 1, round(x))))
+            xi = int(max(0, min(xdim - 1, round(x * (xdim / img_w)))))
             # y here is display-row in coronal image (0 top = max z). Convert to zi.
-            zi_display = int(max(0, min(zdim - 1, round(y))))
+            zi_display = int(round(y * (zdim / img_h)))
+            zi_display = max(0, min(zdim - 1, zi_display))
             zi = int((zdim - 1) - zi_display)
             return (zi, yi, xi)
         if plane == 'sagittal':
+            view = getattr(self, 'sagittal', None)
+            img_w = max(1, int(getattr(view, '_image_size', (ydim, zdim))[0]))
+            img_h = max(1, int(getattr(view, '_image_size', (ydim, zdim))[1]))
             xi = int(self.sagittal.slider.value())
-            yi = int(max(0, min(ydim - 1, round(x))))
-            zi_display = int(max(0, min(zdim - 1, round(y))))
+            yi = int(max(0, min(ydim - 1, round(x * (ydim / img_w)))))
+            zi_display = int(round(y * (zdim / img_h)))
+            zi_display = max(0, min(zdim - 1, zi_display))
             zi = int((zdim - 1) - zi_display)
             return (zi, yi, xi)
         return None
+
+    # ---------- physical (mm) measurement helpers ----------
+
+    def _mm_per_image_px(self, plane: str) -> tuple[float, float]:
+        """Millimetres per (x, y) pixel of a plane's composed view image.
+
+        The composed slice images are anisotropically stretched by _scale_image()
+        in _refresh_all() (aspect ratio follows voxel spacing), so a view-image
+        pixel is not a voxel and not a fixed length. Deliberately keeping the
+        layout simple: use the actual rendered image size to recover the scale
+        factors actually applied (including _scale_image's clamping), then map
+        view-image pixels back to patient millimetres.
+        """
+        try:
+            if self.volume is None:
+                return (1.0, 1.0)
+            zdim, ydim, xdim = self.volume.shape
+            col = float(getattr(self, '_spacing_col', 1.0) or 1.0)
+            row = float(getattr(self, '_spacing_row', 1.0) or 1.0)
+            sl = float(getattr(self, '_slice_spacing', 1.0) or 1.0)
+            plane = str(plane or 'axial')
+            if plane == 'coronal':
+                view = getattr(self, 'coronal', None)
+                ow, oh, mm_x, mm_y = xdim, zdim, col, sl
+            elif plane == 'sagittal':
+                view = getattr(self, 'sagittal', None)
+                ow, oh, mm_x, mm_y = ydim, zdim, row, sl
+            else:
+                view = getattr(self, 'axial', None)
+                ow, oh, mm_x, mm_y = xdim, ydim, col, row
+            iw, ih = getattr(view, '_image_size', (0, 0)) or (0, 0)
+            sx = (float(iw) / float(ow)) if (iw and ow > 0) else 1.0
+            sy = (float(ih) / float(oh)) if (ih and oh > 0) else 1.0
+            if sx <= 1e-9:
+                sx = 1.0
+            if sy <= 1e-9:
+                sy = 1.0
+            return (mm_x / sx, mm_y / sy)
+        except Exception:
+            return (1.0, 1.0)
+
+    def _measurement_geometry(self, m: dict) -> dict:
+        """Compute pixel and millimetre geometry for a measurement dict.
+
+        Points are stored in view-image coordinates; mm is derived from the
+        plane's spacing calibration (see _mm_per_image_px) so the result is a
+        patient-space length, not a display length.
+        """
+        out: dict = {'type': m.get('type'), 'px': (0.0, 0.0), 'mm': (0.0, 0.0), 'angle': None}
+        try:
+            mtype = m.get('type')
+            pts = m.get('points', []) or []
+            plane = str(m.get('plane') or 'axial')
+            mpx, mpy = self._mm_per_image_px(plane)
+            if mtype == 'length' and len(pts) >= 2:
+                dx = float(pts[1][0] - pts[0][0]); dy = float(pts[1][1] - pts[0][1])
+                out['px'] = (abs(dx), abs(dy))
+                out['mm'] = (abs(dx) * mpx, abs(dy) * mpy)
+                out['dist_px'] = (dx * dx + dy * dy) ** 0.5
+                out['dist_mm'] = (( dx * mpx) ** 2 + (dy * mpy) ** 2) ** 0.5
+            elif mtype in ('rect', 'ellipse') and len(pts) >= 2:
+                dx = abs(float(pts[1][0] - pts[0][0])); dy = abs(float(pts[1][1] - pts[0][1]))
+                out['px'] = (dx, dy)
+                out['mm'] = (dx * mpx, dy * mpy)
+            elif mtype == 'angle' and len(pts) >= 3:
+                import math
+                p1, p2, p3 = pts[0], pts[1], pts[2]
+                a1 = math.degrees(math.atan2(p1[1] - p2[1], p1[0] - p2[0]))
+                a2 = math.degrees(math.atan2(p3[1] - p2[1], p3[0] - p2[0]))
+                ang = abs(a2 - a1)
+                if ang > 180:
+                    ang = 360 - ang
+                out['angle'] = ang
+        except Exception:
+            pass
+        return out
+
+    def _measurement_text(self, m: dict, *, compact: bool = False) -> str:
+        """Human-readable measurement label; millimetres are the primary unit."""
+        geo = self._measurement_geometry(m)
+        mtype = geo.get('type')
+        mm_w, mm_h = geo.get('mm', (0.0, 0.0))
+        px_w, px_h = geo.get('px', (0.0, 0.0))
+        if mtype == 'length':
+            dist_mm = float(geo.get('dist_mm', 0.0) or 0.0)
+            dist_px = float(geo.get('dist_px', 0.0) or 0.0)
+            if compact:
+                return f"{dist_mm:.1f} mm"
+            return f"Length: {dist_mm:.2f} mm ({dist_px:.1f} px)"
+        if mtype in ('rect', 'ellipse'):
+            if compact:
+                return f"{mm_w:.1f} \u00d7 {mm_h:.1f} mm"
+            return f"{str(mtype).title()} ROI: {mm_w:.1f} \u00d7 {mm_h:.1f} mm ({px_w:.1f} \u00d7 {px_h:.1f} px)"
+        if mtype == 'angle':
+            ang = geo.get('angle')
+            if ang is None:
+                return ""
+            return f"{ang:.1f}\u00b0"
+        return ""
 
     def _add_slice_label_at(self, view, image_point: tuple[int, int]):
         if self.volume is None:
@@ -2765,7 +3232,7 @@ class SegmentationDialog(QWidget):
                     segment_label=seg_label_val,
                 )
             except Exception as e:
-                QMessageBox.warning(self, "Label save failed", str(e))
+                notifications.warning(self, "Label save failed", str(e))
                 return
         else:
             row = {
@@ -2794,7 +3261,7 @@ class SegmentationDialog(QWidget):
     def _export_slice_labels(self):
         store = self._ensure_label_store()
         if store is None:
-            QMessageBox.warning(self, "Labels", "Label store is not available.")
+            notifications.warning(self, "Labels", "Label store is not available.")
             return
         path, selected = QFileDialog.getSaveFileName(self, "Export Slice Labels", "slice_labels.xlsx", "Excel (*.xlsx);;CSV (*.csv)")
         if not path:
@@ -2804,9 +3271,9 @@ class SegmentationDialog(QWidget):
                 out = store.export_csv(path, series_uid=self._current_series_uid())
             else:
                 out = store.export_xlsx(path, series_uid=self._current_series_uid())
-            QMessageBox.information(self, "Labels exported", f"Saved labels to:\n{out}")
+            notifications.information(self, "Labels exported", f"Saved labels to:\n{out}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     def _delete_slice_label(self, row: dict) -> None:
         if not row:
@@ -3055,24 +3522,17 @@ class SegmentationDialog(QWidget):
             pass
 
     def _toggle_maximize(self, view):
-        if self._maximized_view is view:
-            self._maximized_view = None
-            for v, (r, c, rs, cs) in self._view_positions.items():
-                self._grid.removeWidget(v)
-                self._grid.addWidget(v, r, c, rs, cs)
-                v.setVisible(True)
-                v.hint_label.setText("Click to place seed / Double-click maximize")
-        else:
-            self._maximized_view = view
-            for v, (r, c, rs, cs) in self._view_positions.items():
-                if v is view:
-                    self._grid.removeWidget(v)
-                    self._grid.addWidget(v, 0, 0, 2, 2)
-                    v.setVisible(True)
-                    v.hint_label.setText("Double-click to restore")
-                else:
-                    v.setVisible(False)
+        maximized = self._view_layout.toggle_maximize(view)
+        self._maximized_view = view if maximized else None
+        for v in (self.axial, self.coronal, self.sagittal):
+            v.hint_label.setText("Double-click: restore" if maximized and v is view else "Click: seed · Double-click: maximize")
         self._refresh_all()
+        # Keep the cine hint in sync on every view (a view may be animating).
+        for v in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+            try:
+                v._update_cine_hint()
+            except Exception:
+                pass
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape and self._maximized_view is not None:
@@ -3236,6 +3696,9 @@ class SegmentationDialog(QWidget):
             self.mask[z0:z1, y0:y1, x0:x1][region] = 1
         else:
             self.mask[z0:z1, y0:y1, x0:x1][region] = 0
+        # Manual brush edit: an AUTOMATIC (AI) result becomes SEMIAUTOMATIC once
+        # a human has edited it; a purely manual segment stays MANUAL.
+        self._mark_segment_edited()
         # Show active segment context (useful for multi-label editing).
         try:
             if self.seg_model is not None:
@@ -3274,10 +3737,39 @@ class SegmentationDialog(QWidget):
             self._brush_refresh_timer.start()
 
     def _schedule_view_refresh(self, *_args):
+        # Cine playback drives one view's slider rapidly: refresh only that
+        # view, immediately, so playback is smooth and the other planes are
+        # not recomposed on every frame.
+        axis = self._cine_axis_for_sender()
+        if axis is not None:
+            try:
+                self._refresh_all(only_axes={axis})
+            except Exception:
+                pass
+            return
         # Coalesce rapid slider/wheel/opacity updates for smooth scrolling.
         self._ensure_brush_refresh_timer()
         if not self._brush_refresh_timer.isActive():
             self._brush_refresh_timer.start()
+
+    def _cine_axis_for_sender(self):
+        """Return the view axis whose slider emitted the current signal
+        and is playing cine, otherwise None."""
+        try:
+            s = self.sender()
+        except Exception:
+            s = None
+        if s is None:
+            return None
+        for name in ('axial', 'coronal', 'sagittal'):
+            view = getattr(self, name, None)
+            if view is None or getattr(view, 'slider', None) is not s:
+                continue
+            try:
+                return name if view.is_cine_playing() else None
+            except Exception:
+                return None
+        return None
 
     def _do_brush_refresh(self):
         # Refresh views during drag (fast). Stats/emit are finalized on release.
@@ -3449,6 +3941,8 @@ class SegmentationDialog(QWidget):
             self._refresh_all()
             self.maskChanged.emit(self.mask)
             self.status.setText(f"Freehand contour filled on {plane_name} slice ({len(pts)} points).")
+            # Manual hand-drawn contour: invalidate any prior AI (AUTOMATIC) provenance.
+            self._mark_segment_edited()
         except Exception as e:
             self.status.setText(f"Freehand fill failed: {e}")
         finally:
@@ -3480,6 +3974,7 @@ class SegmentationDialog(QWidget):
             self._polygon_points.clear()
             try: self._sync_mask_to_model()
             except Exception: pass
+            self._mark_segment_edited()
             self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
             self.status.setText("Rectangle filled on current axial slice.")
         elif mode == "Ellipse Fill (slice)" and len(self._polygon_points) == 2:
@@ -3494,6 +3989,7 @@ class SegmentationDialog(QWidget):
             self._polygon_points.clear()
             try: self._sync_mask_to_model()
             except Exception: pass
+            self._mark_segment_edited()
             self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
             self.status.setText("Ellipse filled on current axial slice.")
         elif mode == "Polygon Fill (slice)" and len(self._polygon_points) >= 3:
@@ -3511,6 +4007,7 @@ class SegmentationDialog(QWidget):
                 except Exception as e:
                     self.status.setText(f"Polygon fill failed: {e}")
                 self._polygon_points.clear()
+                self._mark_segment_edited()
                 self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _apply_preset(self, name: str):
@@ -3532,23 +4029,10 @@ class SegmentationDialog(QWidget):
 
     def _report_measurement(self, m: dict) -> None:
         try:
-            mtype = m.get('type')
-            pts = m.get('points', [])
-            if mtype == 'length' and len(pts) >= 2:
-                dx = (pts[1][0]-pts[0][0]); dy = (pts[1][1]-pts[0][1])
-                dist = (dx*dx + dy*dy) ** 0.5
-                self.status.setText(f"Length: {dist:.2f} px (display-scaled units)")
-            elif mtype in ('rect','ellipse') and len(pts) >= 2:
-                wpx = abs(pts[1][0]-pts[0][0]); hpx = abs(pts[1][1]-pts[0][1])
-                self.status.setText(f"{mtype.title()} ROI: {wpx:.1f} x {hpx:.1f} px")
-            elif mtype == 'angle' and len(pts) >= 3:
-                import math
-                p1,p2,p3 = pts[0],pts[1],pts[2]
-                a1 = math.degrees(math.atan2(p1[1]-p2[1], p1[0]-p2[0]))
-                a2 = math.degrees(math.atan2(p3[1]-p2[1], p3[0]-p2[0]))
-                ang = abs(a2-a1)
-                if ang > 180: ang = 360-ang
-                self.status.setText(f"Angle: {ang:.1f}°")
+            txt = self._measurement_text(m)
+            if txt:
+                m['text'] = txt
+                self.status.setText(txt)
         except Exception:
             pass
 
@@ -3585,6 +4069,8 @@ class SegmentationDialog(QWidget):
         # Lightweight snapshot by default (fast): stores active mask only.
         # Full snapshot stores the complete multi-label volume + segment defs (needed for
         # delete/merge/propagate/import/session operations).
+        # Arrays are stored via _pack_history_array (compressed for larger volumes)
+        # so a deep undo stack does not hold gigabytes of uncompressed copies.
         if self.seg_model is not None:
             try:
                 active = int(getattr(self.seg_model, 'active_label', 1))
@@ -3595,23 +4081,23 @@ class SegmentationDialog(QWidget):
                         m = self.seg_model.active_mask().astype(np.uint8)
                     return {
                         'kind': 'mask',
-                        'mask': np.asarray(m).copy(),
+                        'mask': _pack_history_array(m),
                         'active_label': active,
                     }
-                labels = np.asarray(self.seg_model.labels).copy()
+                labels = _pack_history_array(np.asarray(self.seg_model.labels))
                 return {
                     'kind': 'labels',
                     'labels': labels,
                     'active_label': active,
-                    'segments': {int(k): {'name': v.name, 'color': v.color, 'opacity': float(getattr(v, 'opacity', 0.35)), 'visible': bool(getattr(v, 'visible', True)), 'locked': bool(getattr(v, 'locked', False)), 'category': str(getattr(v, 'category', 'General')), 'note': str(getattr(v, 'note', ''))} for k, v in getattr(self.seg_model, 'segments', {}).items()},
+                    'segments': {int(k): {'name': v.name, 'color': v.color, 'opacity': float(getattr(v, 'opacity', 0.35)), 'visible': bool(getattr(v, 'visible', True)), 'locked': bool(getattr(v, 'locked', False)), 'category': str(getattr(v, 'category', 'General')), 'note': str(getattr(v, 'note', '')), 'algorithm_type': str(getattr(v, 'algorithm_type', 'MANUAL') or 'MANUAL'), 'provenance': dict(getattr(v, 'provenance', {}) or {})} for k, v in getattr(self.seg_model, 'segments', {}).items()},
                 }
             except Exception:
                 pass
         if self.mask is None:
             if self.volume is None:
                 return None
-            return {'kind': 'mask', 'mask': np.zeros_like(self.volume, dtype=np.uint8), 'active_label': 1}
-        return {'kind': 'mask', 'mask': np.asarray(self.mask).copy(), 'active_label': int(getattr(self.seg_model, 'active_label', 1) if self.seg_model is not None else 1)}
+            return {'kind': 'mask', 'mask': _pack_history_array(np.zeros_like(self.volume, dtype=np.uint8)), 'active_label': 1}
+        return {'kind': 'mask', 'mask': _pack_history_array(np.asarray(self.mask)), 'active_label': int(getattr(self.seg_model, 'active_label', 1) if self.seg_model is not None else 1)}
 
     def _restore_history_snapshot(self, snap):
         if snap is None:
@@ -3620,7 +4106,7 @@ class SegmentationDialog(QWidget):
         if isinstance(snap, dict):
             kind = snap.get('kind')
             if kind == 'labels' and self.seg_model is not None and 'labels' in snap:
-                labels = np.asarray(snap['labels'])
+                labels = _unpack_history_array(snap['labels'])
                 if labels.shape == self.seg_model.labels.shape:
                     self.seg_model.labels[:] = labels.astype(self.seg_model.labels.dtype)
                     # restore segment defs (best effort)
@@ -3645,6 +4131,8 @@ class SegmentationDialog(QWidget):
                                     locked=bool(v.get('locked', False)),
                                     category=str(v.get('category', 'General')),
                                     note=str(v.get('note', '')),
+                                    algorithm_type=str(v.get('algorithm_type') or 'MANUAL'),
+                                    provenance=dict(v.get('provenance') or {}),
                                 )
                             if new_segments:
                                 self.seg_model.segments = new_segments
@@ -3663,7 +4151,7 @@ class SegmentationDialog(QWidget):
                         pass
                     return
             if kind == 'mask' and 'mask' in snap:
-                arr = np.asarray(snap['mask'])
+                arr = _unpack_history_array(snap['mask'])
                 active = int(snap.get('active_label', getattr(self.seg_model, 'active_label', 1) if self.seg_model is not None else 1))
                 self.mask = arr.copy()
                 try:
@@ -3694,14 +4182,45 @@ class SegmentationDialog(QWidget):
         except Exception:
             pass
 
+    def _history_used_bytes(self) -> int:
+        return sum(_history_snapshot_nbytes(s) for s in (self._history or [])) + \
+               sum(_history_snapshot_nbytes(s) for s in (self._redo or []))
+
+    def _history_update_ui(self) -> None:
+        """Show the undo/redo stack size against the memory budget in the toolbar."""
+        try:
+            if hasattr(self, 'btn_undo') and self.btn_undo is not None:
+                used = self._history_used_bytes() / (1024.0 * 1024.0)
+                limit = self._history_bytes_limit / (1024.0 * 1024.0)
+                self.btn_undo.setToolTip(
+                    f"Undo — {len(self._history)}/{self._history_limit} steps, "
+                    f"{used:.0f} of {limit:.0f} MB history budget"
+                )
+        except Exception:
+            pass
+
+    def _trim_history_stack(self, stack: list) -> list:
+        """Enforce the step limit and the memory budget (oldest-first eviction)."""
+        limit = max(1, int(getattr(self, '_history_bytes_limit', 512 * 1024 * 1024)))
+        try:
+            while len(stack) > self._history_limit:
+                stack.pop(0)
+            used = sum(_history_snapshot_nbytes(s) for s in stack)
+            while len(stack) > 1 and used > limit:
+                dropped = stack.pop(0)
+                used -= _history_snapshot_nbytes(dropped)
+        except Exception:
+            pass
+        return stack
+
     def _push_history(self, *, full: bool = False):
         snap = self._history_snapshot(full=full)
         if snap is None:
             return
         self._history.append(snap)
-        if len(self._history) > self._history_limit:
-            self._history = self._history[-self._history_limit:]
+        self._trim_history_stack(self._history)
         self._redo.clear()
+        self._history_update_ui()
 
     def _undo_mask(self):
         if not self._history:
@@ -3709,9 +4228,11 @@ class SegmentationDialog(QWidget):
         cur = self._history_snapshot()
         if cur is not None:
             self._redo.append(cur)
+            self._trim_history_stack(self._redo)
         snap = self._history.pop()
         self._restore_history_snapshot(snap)
         self._update_stats(); self._refresh_all()
+        self._history_update_ui()
         try:
             self.maskChanged.emit(self.mask)
         except Exception:
@@ -3723,9 +4244,11 @@ class SegmentationDialog(QWidget):
         cur = self._history_snapshot()
         if cur is not None:
             self._history.append(cur)
+            self._trim_history_stack(self._history)
         snap = self._redo.pop()
         self._restore_history_snapshot(snap)
         self._update_stats(); self._refresh_all()
+        self._history_update_ui()
         try:
             self.maskChanged.emit(self.mask)
         except Exception:
@@ -3738,6 +4261,8 @@ class SegmentationDialog(QWidget):
         lo = int(self.thr_min.value())
         hi = int(self.thr_max.value())
         self.mask = ((self.volume >= lo) & (self.volume <= hi)).astype(np.uint8)
+        self._mark_segment_tool('Threshold', algorithm_type='SEMIAUTOMATIC',
+                                family='HistogramAnalysis', parameters={'min': lo, 'max': hi})
         self._update_stats()
         self._refresh_all()
         self.maskChanged.emit(self.mask)
@@ -3745,10 +4270,10 @@ class SegmentationDialog(QWidget):
 
     def _apply_region_grow(self):
         if self.volume is None or self._seed is None:
-            QMessageBox.information(self, "Seed required", "Click on a slice to select a seed point first.")
+            notifications.information(self, "Seed required", "Click on a slice to select a seed point first.")
             return
         if not _SKIMAGE_OK:
-            QMessageBox.warning(self, "Missing dependency", "scikit-image/scipy is required for region growing.")
+            notifications.warning(self, "Missing dependency", "scikit-image/scipy is required for region growing.")
             return
         z,y,x = self._seed
         seed_val = float(self.volume[z,y,x])
@@ -3766,6 +4291,9 @@ class SegmentationDialog(QWidget):
             self.mask = condition.astype(np.uint8)
         else:
             self.mask = (labeled == label_at_seed).astype(np.uint8)
+        self._mark_segment_tool('Region grow', algorithm_type='SEMIAUTOMATIC',
+                                family='NeighborhoodAnalysis',
+                                parameters={'seed_value': round(seed_val, 2), 'tolerance': round(tol, 2)})
         self._update_stats()
         self._refresh_all()
         self.maskChanged.emit(self.mask)
@@ -3782,6 +4310,7 @@ class SegmentationDialog(QWidget):
         # also 3D fill
         out = ndi.binary_fill_holes(out).astype(np.uint8)
         self.mask = out
+        self._mark_segment_tool('Fill holes', family='MorphologicalOperations')
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _morph(self, kind: str):
@@ -3799,6 +4328,7 @@ class SegmentationDialog(QWidget):
             self.mask = binary_dilation(m, selem).astype(np.uint8)
         elif kind == "erode":
             self.mask = binary_erosion(m, selem).astype(np.uint8)
+        self._mark_segment_tool(f'Morphological {kind}', family='MorphologicalOperations')
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _remove_small_islands(self, min_size: int = 500) -> None:
@@ -3809,6 +4339,8 @@ class SegmentationDialog(QWidget):
             from skimage.morphology import remove_small_objects
             cleaned = remove_small_objects(self.mask.astype(bool), min_size=min_size)
             self.mask = cleaned.astype(np.uint8)
+            self._mark_segment_tool('Remove small islands', family='MorphologicalOperations',
+                                    parameters={'min_size_voxels': int(min_size)})
             self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
             self.status.setText(f"Removed small islands (< {min_size} voxels).")
         except Exception as e:
@@ -3825,6 +4357,7 @@ class SegmentationDialog(QWidget):
         counts[0] = 0
         largest = int(np.argmax(counts))
         self.mask = (labeled == largest).astype(np.uint8)
+        self._mark_segment_tool('Keep largest component', family='MorphologicalOperations')
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _clear_mask(self):
@@ -3833,6 +4366,163 @@ class SegmentationDialog(QWidget):
         self._push_history()
         self.mask = np.zeros_like(self.volume, dtype=np.uint8)
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+
+    # ---------- per-segment provenance (DICOM SEG algorithm type) ----------
+
+    _AI_PROVENANCE_KEYS = ('algorithm_type', 'name', 'version', 'source', 'family',
+                           'parameters', 'job_id', 'model_id', 'model_hash')
+
+    def _set_segment_provenance(self, label: int, prov: dict | None) -> None:
+        """Record provenance for one segment (kept in SegmentDef fields)."""
+        try:
+            if self.seg_model is None:
+                return
+            seg = self.seg_model.segments.get(int(label))
+            if seg is None:
+                return
+            p = dict(getattr(seg, 'provenance', {}) or {})
+            for k in self._AI_PROVENANCE_KEYS:
+                if prov and k in prov and prov[k] is not None:
+                    p[k] = prov[k]
+            seg.provenance = p
+            if prov and prov.get('algorithm_type'):
+                seg.algorithm_type = str(prov['algorithm_type']).upper()
+        except Exception:
+            pass
+
+    def _mark_segment_edited(self, label=None) -> None:
+        """Record that a segment was edited with a built-in tool.
+
+        A manual edit invalidates a prior AUTOMATIC (AI) or SEMIAUTOMATIC
+        provenance: the result is no longer purely algorithmic output, so it
+        is exported as SEMIAUTOMATIC (refined), never as AUTOMATIC again.
+        """
+        try:
+            if self.seg_model is None:
+                return
+            if label is None:
+                label = int(getattr(self.seg_model, 'active_label', 1) or 1)
+            seg = self.seg_model.segments.get(int(label))
+            if seg is None:
+                return
+            cur = str(getattr(seg, 'algorithm_type', 'MANUAL') or 'MANUAL').upper()
+            if cur == 'AUTOMATIC':
+                seg.algorithm_type = 'SEMIAUTOMATIC'
+                p = dict(getattr(seg, 'provenance', {}) or {})
+                p['refined_manually'] = True
+                p.setdefault('name', 'MedView manual refinement')
+                seg.provenance = p
+        except Exception:
+            pass
+
+    def _mark_segment_tool(self, tool_name: str, *, algorithm_type: str = 'SEMIAUTOMATIC',
+                           family: str = 'MorphologicalOperations', parameters: dict | None = None) -> None:
+        """Record that the active segment was produced by a built-in tool."""
+        try:
+            lbl = int(getattr(self.seg_model, 'active_label', 1) or 1) if self.seg_model is not None else 1
+            prov = {
+                'algorithm_type': algorithm_type,
+                'name': f'MedView {tool_name}',
+                'version': _medview_version(),
+                'source': 'MedView',
+                'family': family,
+            }
+            if parameters:
+                prov['parameters'] = dict(parameters)
+            self._set_segment_provenance(lbl, prov)
+        except Exception:
+            pass
+
+    def _mark_all_present_segments_ai(self, job_id: str, model_id: str, model_hash: str = '') -> None:
+        """Record AUTOMATIC provenance for every non-empty label just imported from AI."""
+        try:
+            if self.seg_model is None:
+                return
+            present = [int(v) for v in np.unique(self.seg_model.labels) if int(v) != 0]
+            for lbl in present:
+                self._set_segment_provenance(lbl, {
+                    'algorithm_type': 'AUTOMATIC',
+                    'name': str(model_id or 'MedView AI model'),
+                    'version': _medview_version(),
+                    'source': 'MedView AI service',
+                    'family': 'ArtificialIntelligence',
+                    'job_id': str(job_id or ''),
+                    'model_id': str(model_id or ''),
+                    'model_hash': str(model_hash or ''),
+                })
+        except Exception:
+            pass
+
+    def _segment_provenance_map(self) -> dict:
+        """Provenance dict keyed by label value, for export_dicom_seg()."""
+        out = {}
+        try:
+            if self.seg_model is not None:
+                for lbl, seg in (self.seg_model.segments or {}).items():
+                    p = dict(getattr(seg, 'provenance', {}) or {})
+                    p.setdefault('algorithm_type', str(getattr(seg, 'algorithm_type', 'MANUAL') or 'MANUAL'))
+                    out[int(lbl)] = p
+        except Exception:
+            pass
+        return out
+
+    def _apply_imported_seg_metadata(self, meta: dict | None) -> None:
+        """Carry DICOM SEG segment names/provenance onto the imported segments.
+
+        The SEG labelmap uses segment numbers as voxel values, so the SEG
+        ``segment_number`` maps directly to the model's label value.
+        """
+        if self.seg_model is None or not isinstance(meta, dict):
+            return
+        segs_meta = meta.get('segments')
+        if not isinstance(segs_meta, list) or not segs_meta:
+            return
+        from ..segmentation_model import SegmentDef
+        for s in segs_meta:
+            try:
+                if not isinstance(s, dict):
+                    continue
+                lbl = int(s.get('segment_number') or 0)
+                if lbl <= 0:
+                    continue
+                seg = self.seg_model.segments.get(lbl)
+                if seg is None:
+                    seg = SegmentDef(label=lbl, name=f"Segment {lbl}")
+                    self.seg_model.segments[lbl] = seg
+                seg_name = str(s.get('segment_label') or '').strip()
+                if seg_name and (seg.name in (f"Segment {lbl}", "") or seg.name.startswith("Segment ")):
+                    seg.name = seg_name
+                at = str(s.get('algorithm_type') or '').upper().strip()
+                if at in ('MANUAL', 'SEMIAUTOMATIC', 'AUTOMATIC'):
+                    seg.algorithm_type = at
+                ident = s.get('algorithm_identification') if isinstance(s.get('algorithm_identification'), dict) else {}
+                alg_name = str(s.get('algorithm_name') or ident.get('name') or '').strip()
+                if at and at != 'MANUAL':
+                    prov = dict(getattr(seg, 'provenance', {}) or {})
+                    prov['algorithm_type'] = at
+                    if alg_name:
+                        prov['name'] = alg_name
+                    if ident.get('version'):
+                        prov['version'] = str(ident['version'])
+                    if ident.get('source'):
+                        prov['source'] = str(ident['source'])
+                    if ident.get('family'):
+                        prov['family'] = str(ident['family'])
+                    if ident.get('parameters'):
+                        # AlgorithmParameters is a flat "k=v,k=v" string in DICOM.
+                        prov['parameters_raw'] = str(ident['parameters'])
+                    seg.provenance = prov
+                elif at == 'MANUAL':
+                    seg.provenance = dict(getattr(seg, 'provenance', {}) or {})
+                    seg.provenance['algorithm_type'] = 'MANUAL'
+            except Exception:
+                continue
+        try:
+            self._sync_segment_combo()
+            self._sync_segment_style_fields()
+            self._sync_segment_table()
+        except Exception:
+            pass
 
     def _update_stats(self):
         if self.mask is None or self.volume is None:
@@ -3845,8 +4535,9 @@ class SegmentationDialog(QWidget):
         self.stats_label.setText(f"Mask voxels: {vox} ({pct:.2f}%)\nVolume: {vol_mm3:.0f} mm³ ({vol_mm3/1000.0:.2f} cm³)")
 
     def _export_mask(self):
+        logging.getLogger("medview.segmentation").info("Mask export requested")
         if self.mask is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export Mask", "mask.npy", "NumPy Array (*.npy)")
         if not path:
@@ -3866,18 +4557,18 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"Mask saved: {r['path']}")
-            QMessageBox.information(self, "Export complete", msg)
+            notifications.information(self, "Export complete", msg)
 
         self._run_io_with_progress(
             "Export Mask", "Exporting mask (.npy)...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "Export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
             max_value=100,
         )
 
     def _export_nifti(self):
         if self.mask is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export NIfTI", "segmentation.nii.gz", "NIfTI (*.nii.gz *.nii)")
         if not path:
@@ -3907,18 +4598,18 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"NIfTI saved: {r['path']}")
-            QMessageBox.information(self, "Export complete", msg)
+            notifications.information(self, "Export complete", msg)
 
         self._run_io_with_progress(
             "Export NIfTI", "Exporting NIfTI mask...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "NIfTI export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "NIfTI export failed", str(msg)),
             max_value=100,
         )
 
     def _export_nrrd(self):
         if self.mask is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export NRRD", "segmentation.nrrd", "NRRD (*.nrrd)")
         if not path:
@@ -3948,18 +4639,18 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"NRRD saved: {r['path']}")
-            QMessageBox.information(self, "Export complete", msg)
+            notifications.information(self, "Export complete", msg)
 
         self._run_io_with_progress(
             "Export NRRD", "Exporting NRRD mask...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "NRRD export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "NRRD export failed", str(msg)),
             max_value=100,
         )
 
     def _export_dicom_seg(self):
         if self.mask is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export DICOM SEG", "segmentation.dcm", "DICOM SEG (*.dcm)")
         if not path:
@@ -4000,37 +4691,39 @@ class SegmentationDialog(QWidget):
             mask = np.asarray(export_mask).copy()
             # Copy label_map for thread safety
             label_map = dict(label_map)
+            # Per-segment provenance (algorithm type MANUAL/SEMIAUTOMATIC/AUTOMATIC)
+            provenance = self._segment_provenance_map()
         except Exception as e:
-            QMessageBox.warning(self, "DICOM SEG export failed", str(e))
+            notifications.warning(self, "DICOM SEG export failed", str(e))
             return
 
         def work(progress=None):
             if progress: progress(5, 100, "Preparing DICOM SEG export...")
             from ..segmentation.io.dicom_seg import export_dicom_seg
             if progress: progress(20, 100, "Building DICOM SEG object...")
-            out = export_dicom_seg(path, mask, source_datasets=source_datasets, label_map=label_map)
+            out = export_dicom_seg(path, mask, source_datasets=source_datasets, label_map=label_map, provenance=provenance)
             if progress: progress(100, 100, "Done")
             return {"path": str(out)}
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='dicom_seg', extra={'label_map': {str(k): v for k, v in (label_map or {}).items()}})
+            sidecar = self._write_export_sidecar(r['path'], kind='dicom_seg', extra={'label_map': {str(k): v for k, v in (label_map or {}).items()}, 'segment_provenance': {str(k): v for k, v in (provenance or {}).items()}})
             msg = f"DICOM SEG saved:\n{r['path']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"DICOM SEG saved: {r['path']}")
-            QMessageBox.information(self, "Export complete", msg)
+            notifications.information(self, "Export complete", msg)
 
         self._run_io_with_progress(
             "Export DICOM SEG", "Exporting DICOM SEG...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "DICOM SEG export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "DICOM SEG export failed", str(msg)),
             max_value=100,
         )
 
     def _export_segmented_slice_pngs(self):
         """Export axial slices that contain segmentation as PNG images (base image + mask overlay)."""
         if self.mask is None or self.volume is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         folder = QFileDialog.getExistingDirectory(self, "Select folder for segmented slice PNGs")
         if not folder:
@@ -4044,11 +4737,11 @@ class SegmentationDialog(QWidget):
             export_mask = self.mask
         mask = np.asarray(export_mask).copy()
         if mask.ndim != 3:
-            QMessageBox.warning(self, "Export failed", f"Expected 3D mask, got {mask.shape}")
+            notifications.warning(self, "Export failed", f"Expected 3D mask, got {mask.shape}")
             return
         zs = np.where(np.any(mask > 0, axis=(1, 2)))[0]
         if len(zs) == 0:
-            QMessageBox.information(self, "No segmented slices", "Mask is empty - nothing to export.")
+            notifications.information(self, "No segmented slices", "Mask is empty - nothing to export.")
             return
         volume = np.asarray(self.volume).copy()
         wc = float(getattr(self, '_wc', 40.0))
@@ -4134,18 +4827,18 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"Exported {r['saved']} segmented slice PNG(s) to: {r['folder']}")
-            QMessageBox.information(self, "Export complete", msg)
+            notifications.information(self, "Export complete", msg)
 
         self._run_io_with_progress(
             "Export Segmented Slices", f"Exporting {len(zs)} segmented slice(s)...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "Export failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
             max_value=max(1, len(zs)),
         )
 
     def _save_segmentation_session(self):
         if self.seg_model is None or self.mask is None:
-            QMessageBox.information(self, "No mask", "Create a mask first.")
+            notifications.information(self, "No mask", "Create a mask first.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save Segmentation Session", "segmentation_session.seg.npz", "MedView Seg Session (*.seg.npz *.npz)")
         if not path:
@@ -4154,7 +4847,7 @@ class SegmentationDialog(QWidget):
         labels = np.asarray(self.seg_model.labels).copy()
         segments = []
         try:
-            for label, seg in sorted(self.seg_model.segments.items()):
+            for _label, seg in sorted(self.seg_model.segments.items()):
                 segments.append({
                     "label": int(seg.label),
                     "name": str(seg.name),
@@ -4164,6 +4857,8 @@ class SegmentationDialog(QWidget):
                     "locked": bool(getattr(seg, 'locked', False)),
                     "category": str(getattr(seg, 'category', 'General')),
                     "note": str(getattr(seg, 'note', '')),
+                    "algorithm_type": str(getattr(seg, 'algorithm_type', 'MANUAL') or 'MANUAL'),
+                    "provenance": dict(getattr(seg, 'provenance', {}) or {}),
                 })
         except Exception:
             segments = []
@@ -4193,12 +4888,12 @@ class SegmentationDialog(QWidget):
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"Session saved: {r['path']}")
-            QMessageBox.information(self, "Session saved", msg)
+            notifications.information(self, "Session saved", msg)
 
         self._run_io_with_progress(
             "Save Segmentation Session", "Saving segmentation session...", work,
             on_done=_done,
-            on_error=lambda msg: QMessageBox.warning(self, "Save failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Save failed", str(msg)),
             max_value=100,
         )
 
@@ -4260,7 +4955,7 @@ class SegmentationDialog(QWidget):
                 msg = "Load segmentation session and replace current mask?"
                 if existing > 0:
                     msg = f"Current mask has {existing} labeled voxels. Replace it with the session?"
-                res = QMessageBox.question(self, "Load session", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                res = notifications.question(self, "Load session", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                 if res != QMessageBox.StandardButton.Yes:
                     return
                 self._push_history(full=True)
@@ -4291,6 +4986,8 @@ class SegmentationDialog(QWidget):
                                     locked=bool(s.get('locked', False)),
                                     category=str(s.get('category', 'General')),
                                     note=str(s.get('note', '')),
+                                    algorithm_type=str(s.get('algorithm_type') or 'MANUAL'),
+                                    provenance=dict(s.get('provenance') or {}),
                                 )
                             if new_segments:
                                 self.seg_model.segments = new_segments
@@ -4336,7 +5033,7 @@ class SegmentationDialog(QWidget):
                     if isinstance(saved_geom, dict) and cur_geom:
                         def _vclose(a, b, tol=1e-2):
                             try:
-                                return len(a) == len(b) and all(abs(float(x)-float(y)) <= tol for x, y in zip(a, b))
+                                return len(a) == len(b) and all(abs(float(x)-float(y)) <= tol for x, y in zip(a, b, strict=True))
                             except Exception:
                                 return False
                         for key, tol, label in [
@@ -4360,18 +5057,19 @@ class SegmentationDialog(QWidget):
                 msg = f"Segmentation session loaded:\n{path}\n\nLabels: {unique_nonzero}"
                 if warn_lines:
                     msg += "\n\nGeometry/orientation warnings:\n" + "\n".join(f"- {w}" for w in warn_lines)
-                QMessageBox.information(self, "Session loaded", msg)
+                notifications.information(self, "Session loaded", msg)
             except Exception as e:
-                QMessageBox.warning(self, "Load failed", str(e))
+                notifications.warning(self, "Load failed", str(e))
 
         self._run_io_with_progress(
             "Load Segmentation Session", "Loading segmentation session...", work,
             on_done=done,
-            on_error=lambda msg: QMessageBox.warning(self, "Load failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Load failed", str(msg)),
             max_value=100,
         )
 
     def _import_mask_file(self):
+        logging.getLogger("medview.segmentation").info("Mask import requested")
         path, _ = QFileDialog.getOpenFileName(self, "Import Mask", "", "Mask files (*.nii.gz *.nii *.nrrd *.npz *.npy *.dcm *.seg.dcm);;NIfTI (*.nii.gz *.nii);;NRRD (*.nrrd);;NumPy (*.npy *.npz);;DICOM SEG (*.dcm);;All Files (*)")
         if not path:
             return
@@ -4503,7 +5201,7 @@ class SegmentationDialog(QWidget):
                     if len(geom_warnings) > 8:
                         preview_warn += f"\n- ... ({len(geom_warnings)-8} more)"
                     msg += "\n\nGeometry/orientation warnings:\n" + preview_warn
-                res = QMessageBox.question(self, "Import mask", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                res = notifications.question(self, "Import mask", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                 if res != QMessageBox.StandardButton.Yes:
                     return
                 self._push_history(full=True)
@@ -4569,6 +5267,13 @@ class SegmentationDialog(QWidget):
                 self._refresh_all()
                 self._update_stats()
                 self.maskChanged.emit(self.mask)
+                # DICOM SEG import: carry segment names and algorithm provenance
+                # (MANUAL/SEMIAUTOMATIC/AUTOMATIC) from the SEG's SegmentSequence
+                # over to the imported segments so re-export preserves them.
+                try:
+                    self._apply_imported_seg_metadata(meta)
+                except Exception:
+                    pass
                 # Report from full model labels when available (multi-label safe).
                 report_labels = None
                 try:
@@ -4627,14 +5332,15 @@ class SegmentationDialog(QWidget):
                         ("Geometry/orientation warnings were detected. See details." if geom_warnings else "DICOM SEG mapping report available in details.")
                     )
                     box.setDetailedText("\n".join(report_lines))
+                notifications.attach_copy_button(box)
                 box.exec()
             except Exception as e:
-                QMessageBox.warning(self, "Import failed", str(e))
+                notifications.warning(self, "Import failed", str(e))
 
         self._run_io_with_progress(
             "Import Mask", f"Importing mask: {p.name}...", work,
             on_done=done,
-            on_error=lambda msg: QMessageBox.warning(self, "Import failed", str(msg)),
+            on_error=lambda msg: notifications.warning(self, "Import failed", str(msg)),
             max_value=100,
         )
 
@@ -4654,7 +5360,7 @@ class SegmentationDialog(QWidget):
             labels = None
             if self.seg_model is not None:
                 try:
-                    labels = np.asarray(self.seg_model.labels())
+                    labels = np.asarray(self.seg_model.labels)
                 except Exception:
                     labels = None
             if labels is None and self.mask is not None:
@@ -4664,7 +5370,7 @@ class SegmentationDialog(QWidget):
             if labels is not None:
                 try:
                     unique, counts = np.unique(labels, return_counts=True)
-                    for v, c in zip(unique.tolist(), counts.tolist()):
+                    for v, c in zip(unique.tolist(), counts.tolist(), strict=True):
                         vi = int(v); ci = int(c)
                         if vi == 0:
                             continue
@@ -4742,7 +5448,7 @@ class SegmentationDialog(QWidget):
             try:
                 if a is None or b is None or len(a) != len(b):
                     return False
-                return all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b))
+                return all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b, strict=True))
             except Exception:
                 return False
 
@@ -4763,7 +5469,18 @@ class SegmentationDialog(QWidget):
         ref_dir = ref_geom.get('direction_cosines')
         if imp_dir and ref_dir:
             try:
-                if not _vec_close(imp_dir, ref_dir, tol=1e-3):
+                # imp_dir (SimpleITK GetDirection) is an ITK row-major matrix
+                # whose columns are the image-axis directions; the manifest's
+                # direction_cosines lists the three axis directions as rows
+                # ([row_dir, col_dir, slice_dir]). Convert the ITK matrix to
+                # the manifest layout (transpose) before comparing, otherwise
+                # oblique/coronal/sagittal volumes always "differ".
+                if len(imp_dir) == 9 and len(ref_dir) == 9:
+                    itk = [float(x) for x in imp_dir]
+                    imp_rows = [itk[0], itk[3], itk[6], itk[1], itk[4], itk[7], itk[2], itk[5], itk[8]]
+                else:
+                    imp_rows = imp_dir
+                if not _vec_close(imp_rows, ref_dir, tol=1e-3):
                     warnings.append("Orientation/direction cosines differ from the loaded volume. Mask was not resampled/reoriented.")
             except Exception:
                 pass
@@ -4802,6 +5519,7 @@ class SegmentationDialog(QWidget):
             m = self.mask.astype(np.float32)
             m = _ndi.gaussian_filter(m, sigma=1.0)
             self.mask = (m > 0.5).astype(np.uint8)
+            self._mark_segment_tool('Smooth mask', family='AdaptiveFiltering')
             self.status.setText("Mask smoothed.")
         except Exception as e:
             self.status.setText(f"Smooth failed: {e}")
@@ -4810,10 +5528,10 @@ class SegmentationDialog(QWidget):
     def _propagate_slices_n(self):
         # Propagate the current axial slice's active-label mask to N slices above/below (with preview/confirmation).
         if self.volume is None:
-            QMessageBox.information(self, "No volume", "Load a volume first.")
+            notifications.information(self, "No volume", "Load a volume first.")
             return
         if self.mask is None:
-            QMessageBox.information(self, "No mask", "No mask to propagate.")
+            notifications.information(self, "No mask", "No mask to propagate.")
             return
         n = int(self.propagate_n_spin.value()) if hasattr(self, 'propagate_n_spin') else 1
         z = int(self.axial.slider.value()) if hasattr(self, 'axial') else 0
@@ -4831,7 +5549,7 @@ class SegmentationDialog(QWidget):
         source_labels = None
         try:
             if self.seg_model is not None:
-                full = self.seg_model.labels()
+                full = self.seg_model.labels
                 if full is not None and full.shape == self.volume.shape:
                     source_labels = np.asarray(full)
         except Exception:
@@ -4842,12 +5560,12 @@ class SegmentationDialog(QWidget):
         src2d = (source_labels[z] == active_label)
         src_count = int(src2d.sum())
         if src_count <= 0:
-            QMessageBox.information(self, "Nothing to propagate", f"Current axial slice (z={z}) has no voxels for active label {active_label}.")
+            notifications.information(self, "Nothing to propagate", f"Current axial slice (z={z}) has no voxels for active label {active_label}.")
             return
 
         targets = [i for i in range(max(0, z - n), min(zdim, z + n + 1)) if i != z]
         if not targets:
-            QMessageBox.information(self, "No target slices", "No slices in range to propagate to.")
+            notifications.information(self, "No target slices", "No slices in range to propagate to.")
             return
 
         protect = bool(getattr(self, 'chk_protect_other_labels', None) is not None and self.chk_protect_other_labels.isChecked())
@@ -4916,6 +5634,7 @@ class SegmentationDialog(QWidget):
             f"Will write {will_fill} voxels across {len([x for x in changed_slices if x[1]>0])} slices. "
             f"Blocked by protection: {will_keep}. Overwrites other labels: {will_overwrite_other}."
         )
+        notifications.attach_copy_button(msg)
         if msg.exec() != QMessageBox.StandardButton.Yes:
             self.status.setText("Propagation cancelled.")
             return
@@ -4927,7 +5646,7 @@ class SegmentationDialog(QWidget):
         try:
             # Work on full label volume when available.
             if self.seg_model is not None:
-                labels = np.asarray(self.seg_model.labels()).copy()
+                labels = np.asarray(self.seg_model.labels).copy()
                 if labels.shape != self.volume.shape:
                     raise ValueError("Segmentation model labels shape mismatch.")
             else:
@@ -4957,9 +5676,11 @@ class SegmentationDialog(QWidget):
                 self.maskChanged.emit(self.mask)
             except Exception:
                 pass
+            self._mark_segment_tool('Slice propagation', family='MorphologicalOperations',
+                                    parameters={'from_z': int(z), 'n_slices': int(n), 'label': int(active_label)})
             self.status.setText(f"Propagated label {active_label} from z={z} to ±{n} slices ({written} voxels written).")
         except Exception as e:
-            QMessageBox.warning(self, "Propagation failed", str(e))
+            notifications.warning(self, "Propagation failed", str(e))
 
     def _interpolate_slices(self):
         # Interpolate label mask between segmented slices. Uses N as max gap size; shows preview before applying.
@@ -4979,7 +5700,7 @@ class SegmentationDialog(QWidget):
         source_labels = None
         try:
             if self.seg_model is not None:
-                full = self.seg_model.labels()
+                full = self.seg_model.labels
                 if full is not None and full.shape == self.volume.shape:
                     source_labels = np.asarray(full)
         except Exception:
@@ -4998,7 +5719,7 @@ class SegmentationDialog(QWidget):
         total_fill_vox = 0
         protect = bool(getattr(self, 'chk_protect_other_labels', None) is not None and self.chk_protect_other_labels.isChecked())
         # dry run
-        for a, b in zip(z_indices[:-1], z_indices[1:]):
+        for a, b in zip(z_indices[:-1], z_indices[1:], strict=True):
             gap = b - a - 1
             if gap <= 0:
                 continue
@@ -5059,6 +5780,7 @@ class SegmentationDialog(QWidget):
         )
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
+        notifications.attach_copy_button(msg)
         if msg.exec() != QMessageBox.StandardButton.Yes:
             self.status.setText("Interpolation cancelled.")
             return
@@ -5072,7 +5794,7 @@ class SegmentationDialog(QWidget):
         self._push_history(full=True)
         try:
             if self.seg_model is not None:
-                labels = np.asarray(self.seg_model.labels()).copy()
+                labels = np.asarray(self.seg_model.labels).copy()
                 if labels.shape != self.volume.shape:
                     raise ValueError("Segmentation model labels shape mismatch.")
             else:
@@ -5110,16 +5832,18 @@ class SegmentationDialog(QWidget):
                 self.maskChanged.emit(self.mask)
             except Exception:
                 pass
+            self._mark_segment_tool('Slice interpolation', family='MorphologicalOperations',
+                                    parameters={'label': int(active_label), 'gaps_filled': int(len(eligible))})
             self.status.setText(f"Interpolation applied for label {active_label}: {written} voxels written across {len(eligible)} gap(s) (Nmax={nmax}).")
         except Exception as e:
             self.status.setText(f"Interpolation failed: {e}")
 
     def _apply_watershed(self):
         if self.volume is None or self._seed is None:
-            QMessageBox.information(self, "Seed required", "Click a seed point inside the target region first.")
+            notifications.information(self, "Seed required", "Click a seed point inside the target region first.")
             return
         if not _SKIMAGE_OK:
-            QMessageBox.warning(self, "Missing dependency", "scikit-image/scipy is required for watershed.")
+            notifications.warning(self, "Missing dependency", "scikit-image/scipy is required for watershed.")
             return
         try:
             from skimage.segmentation import watershed
@@ -5145,9 +5869,11 @@ class SegmentationDialog(QWidget):
             local = self.mask[z0:z1, y0:y1, x0:x1]
             local[region] = 1
             self.mask[z0:z1, y0:y1, x0:x1] = local
+            self._mark_segment_tool('Watershed', family='ClusterAnalysis',
+                                    parameters={'seed_zyx': [int(z), int(y), int(x)], 'roi_radius': int(r)})
             self.status.setText("Watershed segmentation applied (local ROI).")
         except Exception as e:
-            QMessageBox.warning(self, "Watershed failed", str(e))
+            notifications.warning(self, "Watershed failed", str(e))
             return
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
@@ -5159,7 +5885,7 @@ class SegmentationDialog(QWidget):
             if self.mask is None:
                 return
         if not _SKIMAGE_OK:
-            QMessageBox.warning(self, "Missing dependency", "scipy is required for connected components.")
+            notifications.warning(self, "Missing dependency", "scipy is required for connected components.")
             return
         try:
             from scipy import ndimage as _ndi
@@ -5173,6 +5899,7 @@ class SegmentationDialog(QWidget):
                 if lbl > 0:
                     self._push_history()
                     self.mask = (labeled == lbl).astype(np.uint8)
+                    self._mark_segment_tool('Connected component (seed)', family='ClusterAnalysis')
                     self.status.setText(f"Kept connected component {lbl}/{n} at seed.")
                     self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
                     return
@@ -5181,19 +5908,20 @@ class SegmentationDialog(QWidget):
             largest = int(np.argmax(counts))
             self._push_history()
             self.mask = (labeled == largest).astype(np.uint8)
+            self._mark_segment_tool('Connected component (largest)', family='ClusterAnalysis')
             self.status.setText(f"Kept largest connected component ({largest}/{n}).")
         except Exception as e:
-            QMessageBox.warning(self, "Connected components failed", str(e))
+            notifications.warning(self, "Connected components failed", str(e))
             return
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _apply_active_contour(self):
         # Slice-wise active contour (morphological_chan_vese) around seed/ROI.
         if self.volume is None:
-            QMessageBox.information(self, "No volume", "Load a volume first.")
+            notifications.information(self, "No volume", "Load a volume first.")
             return
         if not _SKIMAGE_OK:
-            QMessageBox.warning(self, "Missing dependency", "scikit-image is required for active contour.")
+            notifications.warning(self, "Missing dependency", "scikit-image is required for active contour.")
             return
         try:
             from skimage.segmentation import morphological_chan_vese
@@ -5221,15 +5949,17 @@ class SegmentationDialog(QWidget):
             if self.mask is None:
                 self.mask = np.zeros_like(self.volume, dtype=np.uint8)
             self.mask[z] = (ls > 0).astype(np.uint8)
+            self._mark_segment_tool('Active contour', family='DeformableModels',
+                                    parameters={'slice_z': int(z), 'iterations': 40})
             self.status.setText(f"Active contour applied on axial slice {z + 1}.")
         except Exception as e:
-            QMessageBox.warning(self, "Active contour failed", str(e))
+            notifications.warning(self, "Active contour failed", str(e))
             return
         self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
     def _preview_3d(self):
         if self.mask is None or self.volume is None:
-            QMessageBox.information(self, "No mask", "Create a segmentation mask first.")
+            notifications.information(self, "No mask", "Create a segmentation mask first.")
             return
         # Open a 3D slicer window with the mask overlay
         from .slicer3d_window import Slicer3DWindow
@@ -5327,8 +6057,6 @@ class SegmentationDialog(QWidget):
         else:
             # Still update crosshair/info cheaply when only other axes changed.
             try:
-                axial_w = max(1, int(getattr(self.axial, '_image_size', (x, y))[0]))
-                axial_h = max(1, int(getattr(self.axial, '_image_size', (x, y))[1]))
                 self.axial.info_label.setText(f"Axial slice {zi+1}/{z}")
             except Exception:
                 pass
@@ -5621,7 +6349,7 @@ class SegmentationDialog(QWidget):
                 if on_error:
                     on_error(msg)
                 else:
-                    QMessageBox.warning(self, "Operation failed", str(msg))
+                    notifications.warning(self, "Operation failed", str(msg))
             finally:
                 try:
                     worker.deleteLater()
@@ -5631,145 +6359,16 @@ class SegmentationDialog(QWidget):
         worker.finished.connect(bridge.done)
         worker.failed.connect(bridge.fail)
         worker.progress.connect(bridge.prog)
+        # Quit the thread even if the dialog (and bridge) is destroyed first.
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
         bridge.done.connect(handle_done)
         bridge.fail.connect(handle_failed)
         bridge.prog.connect(handle_prog)
-        thread.finished.connect(thread.deleteLater)
-        thread.start()
-
-    def _run_io_with_progress(self, title: str, label: str, fn, on_done=None, on_error=None, max_value: int = 0):
-        """Run an import/export task in a background thread with a progress dialog.
-
-        `fn` may accept a keyword argument `progress` (callable: progress(value:int, maximum:int, text:str)).
-        """
-        progress = QProgressDialog(label, "Cancel", 0, max_value, self)
-        progress.setWindowTitle(title)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
-        progress.show()
-        QApplication.processEvents()
-
-        class _IOWorker(QObject):
-            finished = Signal(object)
-            failed = Signal(str)
-            progress = Signal(int, int, str)
-
-        class _Bridge(QObject):
-            done = Signal(object)
-            fail = Signal(str)
-            prog = Signal(int, int, str)
-
-        thread = QThread(self)
-        worker = _IOWorker()
-        bridge = _Bridge(self)
-
-        # store refs
-        if not hasattr(self, '_io_jobs'):
-            self._io_jobs = []
-        job = {'thread': thread, 'worker': worker, 'bridge': bridge, 'progress': progress}
-        self._io_jobs.append(job)
-
-        cancelled = {'flag': False}
-
-        def on_cancel():
-            cancelled['flag'] = True
-
-        progress.canceled.connect(on_cancel)
-
-        def run():
-            try:
-                def progress_cb(value=0, maximum=0, text=''):
-                    try:
-                        worker.progress.emit(int(value), int(maximum), str(text))
-                    except Exception:
-                        pass
-                    if cancelled['flag']:
-                        raise RuntimeError('Cancelled by user.')
-
-                try:
-                    result = fn(progress=progress_cb)
-                except TypeError:
-                    # fn doesn't accept progress kwarg
-                    result = fn()
-                if not isinstance(result, dict):
-                    result = {'result': result}
-                worker.finished.emit(result)
-            except Exception as e:
-                worker.failed.emit(str(e))
-
-        worker.run = run  # type: ignore[attr-defined]
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-
-        def cleanup():
-            try:
-                thread.quit()
-            except Exception:
-                pass
-            try:
-                if job in self._io_jobs:
-                    self._io_jobs.remove(job)
-            except Exception:
-                pass
-
-        def handle_prog(value, maximum, text):
-            try:
-                if maximum != progress.maximum():
-                    progress.setMaximum(int(maximum))
-                progress.setValue(int(value))
-                if text:
-                    progress.setLabelText(str(text))
-                QApplication.processEvents()
-            except Exception:
-                pass
-
-        def handle_done(result):
-            cleanup()
-            try:
-                progress.setMaximum(max(progress.maximum(), 1))
-                progress.setValue(progress.maximum())
-            except Exception:
-                pass
-            try:
-                progress.close()
-            except Exception:
-                pass
-            try:
-                if on_done:
-                    on_done(result)
-            finally:
-                try:
-                    worker.deleteLater()
-                except Exception:
-                    pass
-
-        def handle_failed(msg):
-            cleanup()
-            try:
-                progress.close()
-            except Exception:
-                pass
-            try:
-                if on_error:
-                    on_error(msg)
-                else:
-                    QMessageBox.warning(self, "Operation failed", str(msg))
-            finally:
-                try:
-                    worker.deleteLater()
-                except Exception:
-                    pass
-
-        worker.finished.connect(bridge.done)
-        worker.failed.connect(bridge.fail)
-        worker.progress.connect(bridge.prog)
-        bridge.done.connect(handle_done)
-        bridge.fail.connect(handle_failed)
-        bridge.prog.connect(handle_prog)
-        thread.finished.connect(thread.deleteLater)
+        thread._medview_keepalive = worker  # worker must outlive the dialog
+        from ..background import retain_thread
+        retain_thread(thread)  # keep the QThread referenced if the dialog closes first
         thread.start()
 
     def _run_ai_call(self, fn, on_done=None, on_error=None):
@@ -5823,10 +6422,74 @@ class SegmentationDialog(QWidget):
         # worker (worker thread) -> bridge (GUI thread) via queued signal connection
         worker.finished.connect(bridge.done)
         worker.failed.connect(bridge.fail)
+        # Quit the thread even if the dialog (and bridge) is destroyed first.
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
         bridge.done.connect(handle_done)
         bridge.fail.connect(handle_failed)
-        thread.finished.connect(thread.deleteLater)
+        thread._medview_keepalive = worker  # worker must outlive the dialog
+        from ..background import retain_thread
+        retain_thread(thread)  # keep the QThread referenced if the dialog closes first
         thread.start()
+
+    def _cleanup_ai_temp_dir(self, job_id: str | None = None) -> None:
+        """Delete the AI export temp dir for ``job_id`` (or all when None)."""
+        try:
+            dirs = getattr(self, '_ai_temp_dirs', None)
+            if not dirs:
+                return
+            if job_id is None:
+                ids = list(dirs.keys())
+            else:
+                ids = [str(job_id)] if str(job_id) in dirs else []
+            for jid in ids:
+                _remove_temp_dir(dirs.pop(jid, None))
+        except Exception:
+            pass
+
+    def shutdown_background(self, timeout_ms: int = 3000) -> None:
+        """Stop or detach background threads before the dialog is destroyed."""
+        try:
+            self.stop_all_cine()
+        except Exception:
+            pass
+        from ..background import stop_thread
+        t = getattr(self, '_ai_thread', None)
+        if t is not None:
+            stop_thread(t, timeout_ms=timeout_ms)
+            self._ai_thread = None
+        for job in list(getattr(self, '_io_jobs', []) or []):
+            try:
+                stop_thread(job.get('thread'), timeout_ms=timeout_ms)
+            except Exception:
+                pass
+        try:
+            self._io_jobs = []
+        except Exception:
+            pass
+        try:
+            if hasattr(self, '_ai_ready_timer') and self._ai_ready_timer.isActive():
+                self._ai_ready_timer.stop()
+        except Exception:
+            pass
+        # Remove any AI export temp copies (patient data) still on disk.
+        try:
+            self._cleanup_ai_temp_dir(None)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self.stop_all_cine()
+        try:
+            self.shutdown_background()
+        except Exception:
+            pass
+        try:
+            self._cleanup_ai_temp_dir(None)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _ai_start_service(self):
         try:
@@ -6010,7 +6673,7 @@ class SegmentationDialog(QWidget):
 
     def _ai_run_segmentation(self):
         if self.volume is None:
-            QMessageBox.information(self, "No volume", "Load a multi-slice series before running AI segmentation.")
+            notifications.information(self, "No volume", "Load a multi-slice series before running AI segmentation.")
             return
         model_id = self.ai_model_combo.currentData()
         if not model_id:
@@ -6021,7 +6684,7 @@ class SegmentationDialog(QWidget):
         try:
             client = self._ai_ensure_client()
         except Exception as e:
-            QMessageBox.warning(self, "AI service", str(e))
+            notifications.warning(self, "AI service", str(e))
             return
 
         # Snapshot data on GUI thread; do export+submit in background worker.
@@ -6041,20 +6704,33 @@ class SegmentationDialog(QWidget):
             from ..ai.volume_export import export_volume_for_ai
             import tempfile
             out_dir = Path(tempfile.mkdtemp(prefix="medview_ai_"))
-            export = export_volume_for_ai(volume, images, geometry, out_dir)
-            payload = {
-                "model_id": model_id,
-                "input_path": export["input_path"],
-                "geometry": export["geometry"],
-                "device": device,
-                "parameters": {},
-            }
-            return client.submit_job(payload)
+            try:
+                export = export_volume_for_ai(volume, images, geometry, out_dir)
+                payload = {
+                    "model_id": model_id,
+                    "input_path": export["input_path"],
+                    "geometry": export["geometry"],
+                    "device": device,
+                    "parameters": {},
+                }
+                result = client.submit_job(payload)
+            except Exception:
+                # Export/submit failed: the temp copy of the volume must not linger.
+                _remove_temp_dir(out_dir)
+                raise
+            return {"submit": result, "temp_dir": str(out_dir)}
 
         def done(result):
             self.ai_progress.setRange(0, 100)
             self.ai_progress.setValue(0)
-            job_id = result.get("job_id")
+            submitted = result.get("submit", result) if isinstance(result, dict) else result
+            temp_dir = result.get("temp_dir") if isinstance(result, dict) else None
+            job_id = submitted.get("job_id")
+            if temp_dir and job_id:
+                # Remember the export dir for cleanup when the job finishes.
+                self._ai_temp_dirs[str(job_id)] = str(temp_dir)
+            elif temp_dir:
+                _remove_temp_dir(temp_dir)
             self._ai_job_id = job_id
             self._ai_job_model_id = model_id
             self._ai_last_result = None
@@ -6072,7 +6748,7 @@ class SegmentationDialog(QWidget):
             self.ai_progress.setValue(0)
             self.btn_ai_run.setEnabled(True)
             self._ai_log_msg(f"Job submission failed: {msg}")
-            QMessageBox.warning(self, "AI job failed", msg)
+            notifications.warning(self, "AI job failed", msg)
 
         self._run_ai_call(work, on_done=done, on_error=failed)
 
@@ -6106,6 +6782,9 @@ class SegmentationDialog(QWidget):
             if status in {"completed", "failed", "cancelled"}:
                 self._ai_poll_timer.stop()
                 self.btn_ai_run.setEnabled(True)
+                # Job is terminal: the service no longer needs the exported input
+                # volume, so the temp copy (patient data) is deleted now.
+                self._cleanup_ai_temp_dir(job_id)
                 if status == "completed":
                     self.ai_progress.setValue(100)
                     self._ai_log_msg(f"Job completed: {job_id} (model={model_id or '-'})")
@@ -6113,7 +6792,7 @@ class SegmentationDialog(QWidget):
                 else:
                     self._ai_log_msg(f"Job {status}: {job.get('error') or msg}")
                     if status == "failed":
-                        QMessageBox.warning(self, "AI job failed", str(job.get("error") or msg))
+                        notifications.warning(self, "AI job failed", str(job.get("error") or msg))
 
         def failed(msg):
             self._ai_poll_inflight = False
@@ -6173,17 +6852,24 @@ class SegmentationDialog(QWidget):
     def _ai_import_result(self):
         result = getattr(self, '_ai_last_result', None)
         if not result:
-            QMessageBox.information(self, "No AI result", "No AI result to import yet.")
+            notifications.information(self, "No AI result", "No AI result to import yet.")
             return
         mask_path = result.get("mask_path")
         if not mask_path or not Path(mask_path).exists():
-            QMessageBox.warning(self, "Missing mask", f"Mask file not found:\n{mask_path}")
+            notifications.warning(self, "Missing mask", f"Mask file not found:\n{mask_path}")
             return
         try:
             # Load mask (npz/nii)
             p = Path(mask_path)
             if p.suffix.lower() == ".npz":
-                data = np.load(str(p), allow_pickle=True)
+                # allow_pickle=False: the AI service writes plain numeric arrays;
+                # object arrays would be a pickle carrier and are not expected.
+                try:
+                    data = np.load(str(p), allow_pickle=False)
+                except ValueError as e:
+                    raise ValueError(
+                        f"Mask file {p.name} contains pickled/object data and was refused for safety: {e}"
+                    ) from e
                 mask = np.asarray(data["volume"] if "volume" in data else data[data.files[0]])
             else:
                 # try SimpleITK or nibabel
@@ -6199,7 +6885,7 @@ class SegmentationDialog(QWidget):
                         arr = np.asarray(nib.load(str(p)).get_fdata())
                         mask = np.transpose(arr, (2,1,0)) if arr.ndim == 3 else arr
                     except Exception as e:
-                        raise RuntimeError(f"Cannot load mask file: {e}")
+                        raise RuntimeError(f"Cannot load mask file: {e}") from e
             mask = np.asarray(mask)
             if mask.ndim != 3:
                 raise ValueError(f"Expected 3D mask, got {mask.shape}")
@@ -6216,7 +6902,7 @@ class SegmentationDialog(QWidget):
                 msg += f"\n\nCurrent mask has {existing} labeled voxels. Replace it with the AI result?"
             if result_job:
                 msg += f"\n\nJob: {result_job}"
-            res = QMessageBox.question(self, "Import AI mask", msg,
+            res = notifications.question(self, "Import AI mask", msg,
                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                        QMessageBox.StandardButton.No)
             if res != QMessageBox.StandardButton.Yes:
@@ -6275,6 +6961,16 @@ class SegmentationDialog(QWidget):
                     self._sync_mask_to_model()
                 except Exception:
                     pass
+            # Record provenance: imported AI masks are AUTOMATIC output from the
+            # named model/job (exported as such in DICOM SEG, never as MANUAL).
+            try:
+                self._mark_all_present_segments_ai(
+                    job_id=str(result_job or result.get('job_id') or ''),
+                    model_id=str(result_model or ''),
+                    model_hash=str(result.get('model_hash') or ''),
+                )
+            except Exception:
+                pass
             # Make overlay visible.
             try:
                 if hasattr(self, 'opacity_slider') and self.opacity_slider.value() < 15:
@@ -6298,13 +6994,13 @@ class SegmentationDialog(QWidget):
             nvox = int((self.mask > 0).sum())
             if nvox == 0:
                 self._ai_log_msg("AI mask imported but it is EMPTY (0 voxels). Check model/output/logs.")
-                QMessageBox.warning(self, "Empty mask", "The AI result was imported but contains 0 labeled voxels. No overlay will be visible.\n\nPossible causes: wrong model for this image, model not installed/loaded, or the inference failed to produce a segmentation.")
+                notifications.warning(self, "Empty mask", "The AI result was imported but contains 0 labeled voxels. No overlay will be visible.\n\nPossible causes: wrong model for this image, model not installed/loaded, or the inference failed to produce a segmentation.")
             else:
                 lbls = [int(v) for v in np.unique(self.mask) if int(v) != 0]
                 self._ai_log_msg(f"AI mask imported ({nvox} voxels, labels={lbls}). View jumped to mask centroid. You can edit/refine it manually.")
                 self.status.setText(f"AI mask imported: {nvox} voxels (labels {lbls})")
         except Exception as e:
-            QMessageBox.warning(self, "Import failed", str(e))
+            notifications.warning(self, "Import failed", str(e))
             self._ai_log_msg(f"Import failed: {e}")
 
     def _active_overlay_rgb(self) -> tuple[int, int, int]:

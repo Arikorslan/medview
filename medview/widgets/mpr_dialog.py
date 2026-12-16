@@ -11,10 +11,9 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QPoint, Signal
-from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
-    QDialog,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QComboBox,
     QSpinBox,
+    QMenu,
 )
 
 from ..dicom_loader import DicomImage
@@ -51,6 +51,11 @@ def _estimate_slice_spacing(images: list[DicomImage]) -> float | None:
     # Try ImagePositionPatient difference
     positions = []
     for im in images:
+        if getattr(im, "frame_index", 0) and im.slice_location is not None:
+            # Multi-frame frames share a dataset-level IPP; their per-frame
+            # slice_location is the only usable position.
+            positions.append((0.0, 0.0, float(im.slice_location)))
+            continue
         try:
             ipp = getattr(im.dataset, "ImagePositionPatient", None)
             if ipp and len(ipp) >= 3:
@@ -112,6 +117,13 @@ class _SliceView(QWidget):
         self._image_size = (0, 0)  # (w,h) of source image
         self._display_rect = None  # (xoff,yoff,w,h) of pixmap inside label
         self._dragging = False
+        # Manual width/height size factors (1.0 = fitted) for correcting the
+        # displayed aspect ratio of derived views.
+        self._size_w = 1.0
+        self._size_h = 1.0
+        self._context_menu_open = False
+        self._context_menu_last_close = 0.0
+        self._ctx_global_pos = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -163,11 +175,20 @@ class _SliceView(QWidget):
             return
 
         target = self.image_label.size()
-        scaled = self._pixmap.scaled(
+        base = self._pixmap.scaled(
             target,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        size_w = max(0.25, min(4.0, float(getattr(self, '_size_w', 1.0) or 1.0)))
+        size_h = max(0.25, min(4.0, float(getattr(self, '_size_h', 1.0) or 1.0)))
+        if abs(size_w - 1.0) > 1e-3 or abs(size_h - 1.0) > 1e-3:
+            sw = max(1, int(round(base.width() * size_w)))
+            sh = max(1, int(round(base.height() * size_h)))
+            scaled = self._pixmap.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+        else:
+            scaled = base
         xoff = (self.image_label.width() - scaled.width()) // 2
         yoff = (self.image_label.height() - scaled.height()) // 2
         self._display_rect = (xoff, yoff, scaled.width(), scaled.height())
@@ -193,11 +214,69 @@ class _SliceView(QWidget):
 
         self.image_label.setPixmap(scaled)
 
+    # ---------- manual size / aspect adjustment ----------
+    def set_view_size_scale(self, sx: float, sy: float) -> None:
+        """Set manual width/height scale factors (1.0 = fitted) and repaint."""
+        self._size_w = max(0.25, min(4.0, float(sx)))
+        self._size_h = max(0.25, min(4.0, float(sy)))
+        self._update_scaled()
+
+    def reset_view_size(self) -> None:
+        self.set_view_size_scale(1.0, 1.0)
+
+    def _menu_adjust_size(self, _checked=False):
+        from .view_size_popup import show_view_size_popup
+        show_view_size_popup(self, getattr(self, '_ctx_global_pos', None))
+
+    def _menu_reset_size(self, _checked=False):
+        self.reset_view_size()
+
+    def _show_context_menu(self, event=None):
+        if getattr(self, '_context_menu_open', False):
+            return
+        import time
+        now = time.monotonic()
+        if now - float(getattr(self, '_context_menu_last_close', 0.0) or 0.0) < 0.25:
+            return
+        try:
+            from PySide6.QtGui import QCursor
+            gp = QCursor.pos()
+        except Exception:
+            gp = None
+        self._ctx_global_pos = gp
+        self._context_menu_open = True
+        try:
+            menu = QMenu(self)
+            self._context_menu = menu
+            a_size = menu.addAction("Adjust Size\u2026")
+            a_size.setToolTip("Width / height sliders to correct the image size and aspect ratio")
+            a_reset = menu.addAction("Reset Size (100%)")
+            a_reset.setEnabled(abs(self._size_w - 1.0) > 1e-3 or abs(self._size_h - 1.0) > 1e-3)
+            a_size.triggered.connect(self._menu_adjust_size)
+            a_reset.triggered.connect(self._menu_reset_size)
+
+            def _closed(*_args):
+                self._context_menu_open = False
+                try:
+                    self._context_menu_last_close = time.monotonic()
+                except Exception:
+                    self._context_menu_last_close = 0.0
+
+            menu.aboutToHide.connect(_closed)
+            menu.popup(gp)
+        except Exception:
+            self._context_menu_open = False
+
     def eventFilter(self, obj, event):
         if obj is self.image_label:
             et = event.type()
             if et == event.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.doubleClicked.emit()
+                return True
+            if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+                self._show_context_menu(event)
+                return True
+            if et == event.Type.ContextMenu:
                 return True
             if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self._dragging = True
@@ -341,7 +420,9 @@ class MPRDialog(QWidget):
         def key(im: DicomImage):
             loc = im.slice_location if im.slice_location is not None else float("inf")
             inst = im.instance_number if im.instance_number is not None else 10**9
-            return (loc, inst)
+            # Multi-frame files share InstanceNumber across frames; frame_index
+            # preserves the native frame order as the tiebreaker.
+            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
 
         filtered.sort(key=key)
         self.volume = np.stack([im.modality_pixels for im in filtered], axis=0)  # (Z, Y, X)
@@ -418,19 +499,38 @@ class MPRDialog(QWidget):
                     v.setVisible(False)
         self._refresh_all()
 
+    def _view_point_to_volume(self, view, x: int, y: int, nx: int, ny: int) -> tuple[int, int]:
+        """Convert a view click (in display-image pixels) to volume voxel indices.
+
+        ``_SliceView`` reports pick coordinates in the coordinate system of the
+        QImage it was given.  That image is spacing-stretched by ``_scale_image``
+        before ``set_image``, so for anisotropic series a view pixel is not a
+        voxel — the click must be rescaled by (volume dims / displayed dims).
+        """
+        try:
+            iw, ih = getattr(view, "_image_size", (0, 0)) or (0, 0)
+        except Exception:
+            iw, ih = 0, 0
+        sx = (nx / float(iw)) if iw else 1.0
+        sy = (ny / float(ih)) if ih else 1.0
+        vx = int(max(0, min(nx - 1, round(x * sx))))
+        vy = int(max(0, min(ny - 1, round(y * sy))))
+        return vx, vy
+
     def _on_axial_pick(self, x: int, y: int) -> None:
         if self.volume is None:
             return
         z, y_dim, x_dim = self.volume.shape
-        self.sagittal.slider.setValue(max(0, min(x_dim - 1, x)))
-        self.coronal.slider.setValue(max(0, min(y_dim - 1, y)))
+        xi, yi = self._view_point_to_volume(self.axial, x, y, x_dim, y_dim)
+        self.sagittal.slider.setValue(max(0, min(x_dim - 1, xi)))
+        self.coronal.slider.setValue(max(0, min(y_dim - 1, yi)))
 
     def _on_coronal_pick(self, x: int, y: int) -> None:
         if self.volume is None:
             return
         z, y_dim, x_dim = self.volume.shape
-        xi = max(0, min(x_dim - 1, x))
-        zi_display = max(0, min(z - 1, y))
+        # Coronal view: x = X, y = Z (display, flipped: top = superior = max z)
+        xi, zi_display = self._view_point_to_volume(self.coronal, x, y, x_dim, z)
         zi = (z - 1 - zi_display)
         self.sagittal.slider.setValue(xi)
         self.axial.slider.setValue(zi)
@@ -439,8 +539,8 @@ class MPRDialog(QWidget):
         if self.volume is None:
             return
         z, y_dim, x_dim = self.volume.shape
-        yi = max(0, min(y_dim - 1, x))
-        zi_display = max(0, min(z - 1, y))
+        # Sagittal view: x = Y, y = Z (display, flipped)
+        yi, zi_display = self._view_point_to_volume(self.sagittal, x, y, y_dim, z)
         zi = (z - 1 - zi_display)
         self.coronal.slider.setValue(yi)
         self.axial.slider.setValue(zi)

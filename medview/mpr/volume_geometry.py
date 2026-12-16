@@ -137,6 +137,55 @@ class VolumeGeometry:
         return " | ".join(parts)
 
 
+def _image_position(im) -> Optional[np.ndarray]:
+    """Best-effort 3-D patient position (mm) for one image/frame.
+
+    Order of preference:
+      1. per-frame ``frame_meta['image_position_patient']`` (enhanced
+         multi-frame CT/MR/PET: the dataset-level IPP is shared by every frame
+         and therefore useless for spacing);
+      2. dataset ``ImagePositionPatient`` for single-frame images;
+      3. a synthetic (0, 0, SliceLocation) position when only SliceLocation exists.
+
+    Returns None when no position information is available.
+    """
+    fm = getattr(im, "frame_meta", None) or {}
+    try:
+        ipp = fm.get("image_position_patient") if isinstance(fm, dict) else None
+        if ipp is not None and len(ipp) >= 3:
+            return np.array([_safe_float(ipp[k]) for k in range(3)], dtype=np.float64)
+    except Exception:
+        pass
+    frame_index = int(getattr(im, "frame_index", 0) or 0)
+    if not frame_index:
+        try:
+            ds = getattr(im, "dataset", None)
+            ipp = getattr(ds, "ImagePositionPatient", None) if ds is not None else None
+            if ipp is not None and len(ipp) >= 3:
+                return np.array([_safe_float(ipp[k]) for k in range(3)], dtype=np.float64)
+        except Exception:
+            pass
+    sl = getattr(im, "slice_location", None)
+    if sl is not None:
+        try:
+            return np.array([0.0, 0.0, float(sl)], dtype=np.float64)
+        except Exception:
+            pass
+    return None
+
+
+def _slice_step_from_attr(ds, attr: str) -> Optional[float]:
+    try:
+        v = getattr(ds, attr, None)
+        if v is not None:
+            val = _safe_float(v, 0.0)
+            if val > 1e-6:
+                return val
+    except Exception:
+        pass
+    return None
+
+
 def geometry_from_images(images: Iterable) -> VolumeGeometry:
     """Build VolumeGeometry from a sorted list of DicomImage-like objects.
 
@@ -176,80 +225,70 @@ def geometry_from_images(images: Iterable) -> VolumeGeometry:
     else:
         warnings.append("ImageOrientationPatient missing; assuming axial identity orientation")
 
-    # Origin (IPP of first slice)
+    # Origin (IPP of first slice, or the per-frame IPP for multi-frame series)
     origin = np.zeros(3, dtype=np.float64)
-    try:
-        ipp = getattr(first.dataset, "ImagePositionPatient", None)
-        if ipp is not None and len(ipp) >= 3:
-            origin = np.array([_safe_float(ipp[0]), _safe_float(ipp[1]), _safe_float(ipp[2])], dtype=np.float64)
-        else:
-            warnings.append("ImagePositionPatient missing; origin set to (0,0,0)")
-    except Exception:
-        warnings.append("ImagePositionPatient unreadable; origin set to (0,0,0)")
+    first_pos = _image_position(first)
+    if first_pos is not None:
+        origin = first_pos.copy()
+    else:
+        warnings.append("ImagePositionPatient missing; origin set to (0,0,0)")
 
     # Slice direction / spacing
     slice_dir = _normalize(_cross(row_dir, col_dir))
     spacing_slice = 1.0
+    positions: list[np.ndarray] = []
     if len(imgs) >= 2:
-        # Prefer IPP delta
-        ipp0 = ipp1 = None
-        try:
-            ipp0 = getattr(imgs[0].dataset, "ImagePositionPatient", None)
-            ipp1 = getattr(imgs[1].dataset, "ImagePositionPatient", None)
-        except Exception:
-            ipp0 = ipp1 = None
-        if ipp0 is not None and ipp1 is not None and len(ipp0) >= 3 and len(ipp1) >= 3:
-            p0 = np.array([_safe_float(ipp0[i]) for i in range(3)], dtype=np.float64)
-            p1 = np.array([_safe_float(ipp1[i]) for i in range(3)], dtype=np.float64)
-            delta = p1 - p0
-            dist = float(np.linalg.norm(delta))
+        for im in imgs:
+            pos = _image_position(im)
+            if pos is not None:
+                positions.append(pos)
+
+    steps: list[float] = []
+    if len(positions) >= 2:
+        for i in range(1, len(positions)):
+            d = positions[i] - positions[i - 1]
+            dist = float(np.linalg.norm(d))
             if dist > 1e-6:
-                spacing_slice = dist
-                slice_dir = delta / dist
-            else:
-                warnings.append("Slice positions are identical; slice spacing fallback used")
-        else:
-            # Fallback to SliceLocation difference
-            locs = []
-            for im in imgs[:10]:
-                sl = getattr(im, "slice_location", None)
-                if sl is not None:
-                    locs.append(_safe_float(sl))
-            if len(locs) >= 2:
-                diffs = [abs(locs[i] - locs[i - 1]) for i in range(1, len(locs)) if abs(locs[i] - locs[i - 1]) > 1e-6]
-                if diffs:
-                    spacing_slice = float(np.median(diffs))
-                    warnings.append("Slice spacing estimated from SliceLocation")
-            if spacing_slice <= 1e-6:
-                # Fall back to spacing/thickness attributes
-                for attr in ("SpacingBetweenSlices", "SliceThickness"):
-                    try:
-                        v = getattr(first.dataset, attr, None)
-                        if v is not None:
-                            spacing_slice = max(1e-6, _safe_float(v, 1.0))
-                            warnings.append(f"Slice spacing estimated from {attr}")
-                            break
-                    except Exception:
-                        continue
+                steps.append(dist)
+    if steps:
+        # Median of all consecutive steps: robust against a single outlier gap
+        # (taking just the first gap would mis-scale an irregular series).
+        spacing_slice = float(np.median(np.array(steps, dtype=np.float64)))
+        if len(positions) >= 2:
+            d0 = positions[1] - positions[0]
+            n0 = float(np.linalg.norm(d0))
+            if n0 > 1e-6:
+                slice_dir = d0 / n0
+    else:
+        # No usable IPP steps (identical/missing positions, e.g. multi-frame
+        # files without per-frame positions): fall back to SliceLocation,
+        # then to SpacingBetweenSlices / SliceThickness.
+        locs = []
+        for im in imgs[:10]:
+            sl = getattr(im, "slice_location", None)
+            if sl is not None:
+                locs.append(_safe_float(sl))
+        if len(locs) >= 2:
+            diffs = [abs(locs[i] - locs[i - 1]) for i in range(1, len(locs)) if abs(locs[i] - locs[i - 1]) > 1e-6]
+            if diffs:
+                spacing_slice = float(np.median(diffs))
+                warnings.append("Slice spacing estimated from SliceLocation")
+        if spacing_slice <= 1e-6 or spacing_slice == 1.0:
+            for attr in ("SpacingBetweenSlices", "SliceThickness"):
+                val = _slice_step_from_attr(first.dataset, attr) if hasattr(first, "dataset") else None
+                if val is not None:
+                    spacing_slice = float(val)
+                    warnings.append(f"Slice spacing estimated from {attr}")
+                    break
+        if len(imgs) >= 2 and not warnings:
+            warnings.append("Slice positions are identical; slice spacing fallback used")
 
     # Check irregular spacing
-    if len(imgs) >= 3:
-        dists = []
-        for i in range(1, min(len(imgs), 50)):
-            try:
-                a = getattr(imgs[i - 1].dataset, "ImagePositionPatient", None)
-                b = getattr(imgs[i].dataset, "ImagePositionPatient", None)
-                if a is not None and b is not None and len(a) >= 3 and len(b) >= 3:
-                    pa = np.array([_safe_float(a[k]) for k in range(3)], dtype=np.float64)
-                    pb = np.array([_safe_float(b[k]) for k in range(3)], dtype=np.float64)
-                    dists.append(float(np.linalg.norm(pb - pa)))
-            except Exception:
-                continue
-        if len(dists) >= 2:
-            arr = np.array(dists)
-            med = float(np.median(arr))
-            if med > 1e-6 and float(np.max(np.abs(arr - med))) > max(0.2, med * 0.05):
-                warnings.append("Irregular slice spacing detected; using median spacing")
+    if len(steps) >= 2:
+        arr = np.array(steps, dtype=np.float64)
+        med = float(np.median(arr))
+        if med > 1e-6 and float(np.max(np.abs(arr - med))) > max(0.2, med * 0.05):
+            warnings.append("Irregular slice spacing detected; using median spacing")
 
     # Orientation label (simple)
     orientation_label = "Oblique"
@@ -274,3 +313,76 @@ def geometry_from_images(images: Iterable) -> VolumeGeometry:
         orientation_label=orientation_label,
         warnings=warnings,
     )
+
+
+def slice_spacing_report(images: Iterable, tol_rel: float = 0.02, tol_abs: float = 0.05) -> dict:
+    """Check whether slice positions along the slice axis are uniformly spaced.
+
+    Returns a dict:
+      - ``n_slices``: number of images considered
+      - ``median_spacing``: median step in mm (None when fewer than 2 positions)
+      - ``min_spacing`` / ``max_spacing``: extreme steps
+      - ``max_deviation``: largest absolute deviation from the median (mm)
+      - ``uniform``: True when every step is within ``max(tol_abs, median*tol_rel)``
+      - ``gaps``: list of (index, spacing_mm, delta_from_median_mm) for outliers
+      - ``warnings``: human-readable messages for the UI / reports
+
+    Positions come from ImagePositionPatient (or SliceLocation fallback). For a
+    multi-frame series (shared dataset-level IPP) per-frame SliceLocation is
+    used. Volume/MPR/SEG math assumes uniform spacing, so an irregular series
+    must be flagged rather than silently averaged.
+    """
+    imgs = list(images)
+    out: dict = {
+        "n_slices": len(imgs),
+        "median_spacing": None,
+        "min_spacing": None,
+        "max_spacing": None,
+        "max_deviation": None,
+        "uniform": True,
+        "gaps": [],
+        "warnings": [],
+        "used_positions": 0,
+    }
+    positions: list[np.ndarray] = []
+    for im in imgs:
+        try:
+            pos = _image_position(im)
+            if pos is not None:
+                positions.append(pos)
+        except Exception:
+            continue
+    out["used_positions"] = len(positions)
+    if len(positions) < 2:
+        return out
+    steps: list[float] = []
+    for i in range(1, len(positions)):
+        d = positions[i] - positions[i - 1]
+        dist = float(np.linalg.norm(d))
+        if dist > 1e-6:
+            steps.append(dist)
+    if not steps:
+        return out
+    arr = np.array(steps, dtype=np.float64)
+    med = float(np.median(arr))
+    tol = max(float(tol_abs), abs(med) * float(tol_rel))
+    dev = np.abs(arr - med)
+    out["median_spacing"] = med
+    out["min_spacing"] = float(np.min(arr))
+    out["max_spacing"] = float(np.max(arr))
+    out["max_deviation"] = float(np.max(dev))
+    gaps = []
+    for i, (s, d) in enumerate(zip(arr.tolist(), dev.tolist(), strict=True)):
+        if d > tol:
+            gaps.append((int(i), float(s), float(s - med)))
+    out["gaps"] = gaps
+    if gaps:
+        out["uniform"] = False
+        frac = 100.0 * len(gaps) / max(1, len(arr))
+        out["warnings"].append(
+            f"Irregular slice spacing: {len(gaps)} of {len(arr)} intervals differ from the "
+            f"median {med:.2f} mm by more than {tol:.2f} mm (range {out['min_spacing']:.2f} to "
+            f"{out['max_spacing']:.2f} mm, {frac:.0f}% of intervals). Volume, MPR and segmentation "
+            f"measurements assume uniform spacing and are approximate for this series."
+        )
+    return out

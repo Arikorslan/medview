@@ -25,8 +25,8 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
     input_path = Path(req.input_path).expanduser()
     try:
         resolved = input_path.resolve()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid input path")
+    except Exception as err:
+        raise HTTPException(status_code=400, detail="Invalid input path") from err
     if not resolved.exists() or not resolved.is_file():
         raise HTTPException(status_code=400, detail=f"Input path does not exist or is not a file: {input_path}")
 
@@ -47,8 +47,8 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
                 pass
     # Optional explicit allowlist (semicolon-separated)
     extra = str(_os.environ.get("MEDVIEW_AI_ALLOWED_INPUT_ROOTS", "") or "")
-    for part in extra.split(";"):
-        part = part.strip()
+    for raw_part in extra.split(";"):
+        part = raw_part.strip()
         if part:
             try:
                 allowed_roots.append(Path(part).expanduser().resolve())

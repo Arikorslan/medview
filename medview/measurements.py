@@ -9,7 +9,7 @@ import math
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtCore import QRectF, QPointF
 from PySide6.QtGui import QColor, QPen, QFont, QPainter, QBrush
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsTextItem
 

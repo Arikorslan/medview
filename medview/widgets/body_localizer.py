@@ -252,7 +252,6 @@ class BodyLocalizerWidget(QWidget):
         p.end()
 
     def _draw_figure(self, p: QPainter, body: QRectF, side_view: bool) -> None:
-        skin = QColor(90, 110, 135)
         skin_light = QColor(145, 170, 195)
         skin_dark = QColor(50, 65, 85)
         outline = QColor(175, 200, 225, 170)

@@ -5,12 +5,10 @@ from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QHBoxLayout,
     QLabel,
     QToolButton,
     QGridLayout,
     QGroupBox,
-    QFrame,
     QSizePolicy,
 )
 

@@ -13,18 +13,22 @@ numpy for reconstruction so it can run without VTK/SimpleITK.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from .resizable_views import ResizableViews
+from .view_overlay import ImageOverlay, style_image_labels
+from .. import notifications
+
+
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QPoint, Signal, QRectF, QTimer
-from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QPolygonF
+from PySide6.QtCore import Qt, QPoint, Signal, QTimer
+from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QGridLayout,
-    QSizePolicy, QComboBox, QSpinBox, QPushButton, QSplitter, QFrame,
-    QFileDialog, QMessageBox, QGroupBox, QToolButton, QCheckBox,
-    QDoubleSpinBox, QTabWidget, QTextEdit, QScrollArea, QFormLayout,
-    QListWidget, QListWidgetItem,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QSplitter, QFrame,
+    QFileDialog, QCheckBox,
+    QDoubleSpinBox, QTabWidget, QTextEdit, QFormLayout,
+    QListWidget, QMenu,
 )
 
 from ..dicom_loader import DicomImage
@@ -87,37 +91,30 @@ class MPRViewport(QWidget):
         self._panning = False
         self._pan_last = None
         self._external_tool = "select"
+        # Manual width/height size factors (1.0 = fitted size). Used to correct
+        # the displayed aspect ratio of derived (non-original) views.
+        self._size_w = 1.0
+        self._size_h = 1.0
+        self._context_menu_open = False
+        self._context_menu_last_close = 0.0
+        self._context_menu = None
+        self._ctx_global_pos = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        layout.setSpacing(2)
-
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("font-weight: 700; color: #d7ecff; font-size: 12px;")
-        top.addWidget(self.title_label)
-        top.addStretch(1)
-        self.pos_label = QLabel("")
-        self.pos_label.setStyleSheet("color: #8fb6d8; font-size: 11px;")
-        top.addWidget(self.pos_label)
-        self.hint_label = QLabel("Double-click: maximize")
-        self.hint_label.setStyleSheet("color: #6f8498; font-size: 10px; margin-left: 8px;")
-        top.addWidget(self.hint_label)
-        layout.addLayout(top)
-
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setMinimumSize(220, 220)
         self.image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.image_label.setStyleSheet("background: #000; border: 1px solid #243445;")
         self.image_label.setMouseTracking(True)
         self.image_label.installEventFilter(self)
         layout.addWidget(self.image_label, 1)
-
+        self.title_label = QLabel(title)
+        self.pos_label = QLabel("")
+        self.hint_label = QLabel("Double-click: maximize")
         self.info_label = QLabel("")
-        self.info_label.setStyleSheet("color: #89a0b5; font-size: 11px;")
-        layout.addWidget(self.info_label)
+        self._overlay = ImageOverlay(self)
 
     def set_external_tool(self, tool: str) -> None:
         self._external_tool = str(tool or 'select')
@@ -195,8 +192,10 @@ class MPRViewport(QWidget):
         phys_h = max(1.0, float(self._pixmap.height()) * spacing_v)
         base_scale = min(target.width() / phys_w, target.height() / phys_h)
         zf = max(0.2, min(10.0, float(getattr(self, '_zoom_factor', 1.0))))
-        disp_w = max(1, int(round(phys_w * base_scale * zf)))
-        disp_h = max(1, int(round(phys_h * base_scale * zf)))
+        size_w = max(0.25, min(4.0, float(getattr(self, '_size_w', 1.0) or 1.0)))
+        size_h = max(0.25, min(4.0, float(getattr(self, '_size_h', 1.0) or 1.0)))
+        disp_w = max(1, int(round(phys_w * base_scale * zf * size_w)))
+        disp_h = max(1, int(round(phys_h * base_scale * zf * size_h)))
         scaled = self._pixmap.scaled(disp_w, disp_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
         max_pan_x = max(0, (scaled.width() - target.width()) // 2 + 80)
@@ -226,7 +225,9 @@ class MPRViewport(QWidget):
 
         # measurements / CPR points
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        def draw_point(pt_patient, color=QColor(255, 200, 60)):
+        def draw_point(pt_patient, color=None):
+            if color is None:
+                color = QColor(255, 200, 60)
             if self._plane is None:
                 return
             u, v = self._plane.project_patient_to_uv(pt_patient)
@@ -264,7 +265,8 @@ class MPRViewport(QWidget):
         p.end()
 
         # Composite to label-sized canvas when zoomed/panned.
-        if abs(zf - 1.0) > 1e-3 or self._pan_x != 0 or self._pan_y != 0 or pm.size() != target:
+        if (abs(zf - 1.0) > 1e-3 or abs(size_w - 1.0) > 1e-3 or abs(size_h - 1.0) > 1e-3
+                or self._pan_x != 0 or self._pan_y != 0 or pm.size() != target):
             canvas = QPixmap(target)
             canvas.fill(QColor(0, 0, 0))
             qp = QPainter(canvas)
@@ -313,11 +315,73 @@ class MPRViewport(QWidget):
             p.setPen(QPen(QColor(255, 255, 255)))
             p.drawText(pts[-1].x() + 6, pts[-1].y() - 6, m.label)
 
+    # ---------- manual size / aspect adjustment ----------
+    def set_view_size_scale(self, sx: float, sy: float) -> None:
+        """Set manual width/height scale factors (1.0 = fitted) and repaint."""
+        self._size_w = max(0.25, min(4.0, float(sx)))
+        self._size_h = max(0.25, min(4.0, float(sy)))
+        self._update_scaled()
+
+    def reset_view_size(self) -> None:
+        self.set_view_size_scale(1.0, 1.0)
+
+    def _menu_adjust_size(self, _checked=False):
+        from .view_size_popup import show_view_size_popup
+        show_view_size_popup(self, getattr(self, '_ctx_global_pos', None))
+
+    def _menu_reset_size(self, _checked=False):
+        self.reset_view_size()
+
+    def _show_context_menu(self, event=None):
+        """Right-click menu (non-blocking popup)."""
+        if getattr(self, '_context_menu_open', False):
+            return
+        import time
+        now = time.monotonic()
+        if now - float(getattr(self, '_context_menu_last_close', 0.0) or 0.0) < 0.25:
+            return
+        try:
+            from PySide6.QtGui import QCursor
+            gp = QCursor.pos()
+        except Exception:
+            try:
+                gp = event.globalPosition().toPoint()
+            except Exception:
+                gp = None
+        self._ctx_global_pos = gp
+        self._context_menu_open = True
+        try:
+            menu = QMenu(self)
+            self._context_menu = menu
+            a_size = menu.addAction("Adjust Size\u2026")
+            a_size.setToolTip("Width / height sliders to correct the image size and aspect ratio")
+            a_reset = menu.addAction("Reset Size (100%)")
+            a_reset.setEnabled(abs(self._size_w - 1.0) > 1e-3 or abs(self._size_h - 1.0) > 1e-3)
+            a_size.triggered.connect(self._menu_adjust_size)
+            a_reset.triggered.connect(self._menu_reset_size)
+
+            def _closed(*_args):
+                self._context_menu_open = False
+                try:
+                    self._context_menu_last_close = time.monotonic()
+                except Exception:
+                    self._context_menu_last_close = 0.0
+
+            menu.aboutToHide.connect(_closed)
+            menu.popup(gp)
+        except Exception:
+            self._context_menu_open = False
+
     def eventFilter(self, obj, event):
         if obj is self.image_label:
             et = event.type()
             if et == event.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.doubleClicked.emit()
+                return True
+            if et == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+                self._show_context_menu(event)
+                return True
+            if et == event.Type.ContextMenu:
                 return True
 
             # Wheel zoom (Ctrl+wheel) / keep wheel for future scroll; for now Ctrl+wheel zoom.
@@ -641,28 +705,14 @@ class MPRWorkstation(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter, 1)
 
-        # Viewports grid
-        vp_container = QWidget()
-        grid = QGridLayout(vp_container)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(6)
+        # Draggable rows and columns of viewports.
         self.axial = MPRViewport("Axial", QColor(0, 220, 255), "axial")
         self.coronal = MPRViewport("Coronal", QColor(255, 210, 80), "coronal")
         self.sagittal = MPRViewport("Sagittal", QColor(120, 255, 140), "sagittal")
         self.oblique = MPRViewport("Oblique / CPR", QColor(255, 140, 200), "oblique")
-        grid.addWidget(self.axial, 0, 0)
-        grid.addWidget(self.coronal, 0, 1)
-        grid.addWidget(self.sagittal, 1, 0)
-        grid.addWidget(self.oblique, 1, 1)
-        self._grid = grid
-        self._vp_container = vp_container
-        self._view_positions = {
-            self.axial: (0, 0, 1, 1),
-            self.coronal: (0, 1, 1, 1),
-            self.sagittal: (1, 0, 1, 1),
-            self.oblique: (1, 1, 1, 1),
-        }
-        splitter.addWidget(vp_container)
+        self._view_layout = ResizableViews([[self.axial, self.coronal], [self.sagittal, self.oblique]])
+        self._vp_container = self._view_layout
+        splitter.addWidget(self._view_layout)
 
         # VTK 3D view removed in this build
         self.volume_view = None
@@ -835,15 +885,11 @@ class MPRWorkstation(QWidget):
             sub_c = "#243242"; muted = "#5f6f82"; hint = "#6b7c90"; pos_c = "#4f6b86"
 
         # DICOM image viewports remain dark.
-        for view in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None)):
+        for view in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None), getattr(self, 'oblique', None)):
             if view is None:
                 continue
             try:
-                view.image_label.setStyleSheet("background: #000; border: 1px solid #3a3a3a;")
-                view.title_label.setStyleSheet(f"font-weight: 700; color: {sub_c}; font-size: 12px; background: transparent;")
-                view.pos_label.setStyleSheet(f"color: {pos_c}; font-size: 11px; background: transparent;")
-                view.hint_label.setStyleSheet(f"color: {hint}; font-size: 10px; margin-left: 8px; background: transparent;")
-                view.info_label.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
+                style_image_labels(view)
             except Exception:
                 pass
 
@@ -887,6 +933,16 @@ class MPRWorkstation(QWidget):
                         lbl.setStyleSheet(new_ss)
             except Exception:
                 pass
+
+        self._refresh_tab_scroll_arrows()
+
+    def _refresh_tab_scroll_arrows(self) -> None:
+        # Tab-bar scroll arrows are QToolButtons; keep them visible in both themes.
+        try:
+            from .tab_scroll import style_tab_scroll_buttons
+            style_tab_scroll_buttons(self, self._theme)
+        except Exception:
+            pass
 
     def _wrap_slider(self, slider: QSlider, label: QLabel) -> QWidget:
         w = QWidget()
@@ -940,7 +996,9 @@ class MPRWorkstation(QWidget):
         def key(im: DicomImage):
             loc = im.slice_location if im.slice_location is not None else float("inf")
             inst = im.instance_number if im.instance_number is not None else 10**9
-            return (loc, inst)
+            # Multi-frame files share InstanceNumber across frames; the frame
+            # index keeps the native frame order as the tiebreaker.
+            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
 
         filtered.sort(key=key)
         volume = np.stack([im.modality_pixels for im in filtered], axis=0).astype(np.float32)
@@ -1093,15 +1151,18 @@ class MPRWorkstation(QWidget):
                 self._refresh_all()
                 return
             if self.volume_view.parent() is None:
-                self._grid.addWidget(self.volume_view, 1, 1)
+                self._view_layout.rows[1].insertWidget(1, self.volume_view)
             self.oblique.setVisible(False)
             self.volume_view.setVisible(True)
-            self._sync_3d_volume()
+            # volume_view is always None in this build (VTK 3D removed), so the
+            # above branch only runs if a volume_view is ever re-attached; the
+            # former _sync_3d_volume() helper was dead code referencing an
+            # undefined vtk_available() and has been removed.
         else:
             if self.volume_view is not None:
                 self.volume_view.setVisible(False)
                 if self.volume_view.parent() is not None:
-                    self._grid.removeWidget(self.volume_view)
+                    self.volume_view.setParent(None)
                     self.volume_view.setParent(self)
                     self.volume_view.setVisible(False)
             self.oblique.setVisible(True)
@@ -1230,28 +1291,12 @@ class MPRWorkstation(QWidget):
         self._refresh_all()
 
     def _toggle_maximize(self, view: MPRViewport) -> None:
-        if self._maximized_view is view:
-            self._maximized_view = None
-            for v, (r, c, rs, cs) in self._view_positions.items():
-                self._grid.removeWidget(v)
-                self._grid.addWidget(v, r, c, rs, cs)
-                v.setVisible(True)
-                v.hint_label.setText("Double-click: maximize")
-            # restore 4th view mode
+        maximized = self._view_layout.toggle_maximize(view)
+        self._maximized_view = view if maximized else None
+        for v in (self.axial, self.coronal, self.sagittal, self.oblique):
+            v.hint_label.setText("Double-click: restore" if maximized and v is view else "Double-click: maximize")
+        if not maximized:
             self._on_fourth_changed(self.fourth_combo.currentText())
-        else:
-            self._maximized_view = view
-            # hide 3D if visible
-            if self.volume_view is not None and self.volume_view.isVisible():
-                self.volume_view.setVisible(False)
-            for v in self._view_positions:
-                if v is view:
-                    self._grid.removeWidget(v)
-                    self._grid.addWidget(v, 0, 0, 2, 2)
-                    v.setVisible(True)
-                    v.hint_label.setText("Double-click: restore")
-                else:
-                    v.setVisible(False)
         self._refresh_all()
 
     def _export_view(self):
@@ -1260,7 +1305,7 @@ class MPRWorkstation(QWidget):
             return
         pix = self.grab()
         if not pix.save(path):
-            QMessageBox.warning(self, "Export failed", "Could not save screenshot.")
+            notifications.warning(self, "Export failed", "Could not save screenshot.")
 
     def _add_landmark(self):
         if not self.engine:
@@ -1274,7 +1319,7 @@ class MPRWorkstation(QWidget):
 
     def _export_landmarks(self):
         if not self.localization.landmarks:
-            QMessageBox.information(self, "Export landmarks", "No landmarks to export.")
+            notifications.information(self, "Export landmarks", "No landmarks to export.")
             return
         path, selected = QFileDialog.getSaveFileName(self, "Export landmarks", "landmarks.json", "JSON (*.json);;CSV (*.csv)")
         if not path:
@@ -1284,9 +1329,9 @@ class MPRWorkstation(QWidget):
                 self.localization.export_csv(path)
             else:
                 self.localization.save_json(path)
-            QMessageBox.information(self, "Landmarks exported", f"Saved: {path}")
+            notifications.information(self, "Landmarks exported", f"Saved: {path}")
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            notifications.warning(self, "Export failed", str(e))
 
     # ------------------------------------------------------------------ rendering
     def _sync_slice_sliders(self, exclude: Optional[str] = None):
@@ -1313,8 +1358,7 @@ class MPRWorkstation(QWidget):
 
     def _plane_info(self, plane: PlaneState, index: int, total: int) -> str:
         mode = self.mode_combo.currentText()
-        slab = self.engine.slab_thickness_mm if self.engine else 0.0
-        return f"Slice {index+1}/{total} | {mode} | slab {slab:.1f}mm | {plane.spacing_u:.2f}x{plane.spacing_v:.2f}mm/px"
+        return f"Slice {index+1}/{total}  ·  {mode}  ·  {plane.spacing_u:.2f}×{plane.spacing_v:.2f} mm/px"
 
     def _refresh_all(self):
         if not self.engine:
@@ -1378,23 +1422,6 @@ class MPRWorkstation(QWidget):
         self.bottom_coord.setText(f"Patient: {self.engine.patient_coord_label()}")
         self.bottom_thickness.setText(f"Thickness: {self.engine.slab_thickness_mm:.1f} mm ({self.mode_combo.currentText()})")
         self.slice_thickness_label.setText(f"{max(self.engine.geometry.spacing_slice, self.engine.slab_thickness_mm):.2f} mm")
-
-    def _sync_3d_volume(self):
-        if not self.engine:
-            return
-        if not vtk_available():
-            # show message in oblique viewport area via status
-            self.oblique.title_label.setText("3D Volume")
-            self.oblique.info_label.setText("VTK is not available in this environment. 3D volume rendering requires VTK.")
-            return
-        try:
-            # Only load once per volume
-            if not getattr(self, '_vtk_loaded', False):
-                self.volume_view.load_series(self.images)
-                self._vtk_loaded = True
-            self.volume_view.set_window_level(self._wc, self._ww)
-        except Exception:
-            pass
 
     # ------------------------------------------------------------------ CPR
     def _clear_cpr(self):

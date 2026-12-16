@@ -4,10 +4,11 @@ Stores labels in ~/.medview/medview.db and can export to CSV/XLSX.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from pathlib import Path
 from typing import Any, Optional
 import csv
-import json
 import sqlite3
 import time
 import uuid
@@ -19,13 +20,34 @@ class LabelStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    @contextmanager
+    def _db(self):
+        """Context manager yielding a connection that is committed/rolled back
+        and always closed (sqlite3's own context manager only handles the
+        transaction; connections were leaked)."""
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS slice_labels (
@@ -92,7 +114,7 @@ class LabelStore:
             "segment_name": str(segment_name or ""),
             "segment_label": (int(segment_label) if segment_label is not None else None),
         }
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute(
                 """
                 INSERT INTO slice_labels
@@ -120,12 +142,12 @@ class LabelStore:
         if where:
             q += " WHERE " + " AND ".join(where)
         q += " ORDER BY created_at DESC, id DESC"
-        with self._connect() as conn:
+        with self._db() as conn:
             rows = conn.execute(q, params).fetchall()
         return [dict(r) for r in rows]
 
     def delete_label(self, label_id: str) -> None:
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute("DELETE FROM slice_labels WHERE id = ?", (str(label_id),))
 
     def export_csv(self, path: str | Path, *, series_uid: str = "", study_uid: str = "") -> str:

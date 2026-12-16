@@ -92,6 +92,8 @@ class MetadataPanel(QWidget):
             ("Window Width", _safe_str(getattr(ds, "WindowWidth", image.window_width))),
             ("Number of Frames", str(image.number_of_frames)),
         ]
+        if int(getattr(image, "number_of_frames", 1) or 1) > 1:
+            rows.insert(-1, ("Frame", f"{int(getattr(image, 'frame_index', 0) or 0) + 1} / {image.number_of_frames}"))
 
         self._rows = [(k, v) for k, v in rows if v != ""]
         self._populate(self._rows)

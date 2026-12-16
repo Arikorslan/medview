@@ -13,7 +13,7 @@ import zipfile
 
 import pydicom
 
-from .dicom_loader import DicomImage, load_dicom
+from .dicom_loader import DicomImage, load_dicom_frames
 
 
 @dataclass
@@ -75,18 +75,23 @@ class SeriesManager:
     def add_image(self, image: DicomImage) -> bool:
         """Add image if not duplicate. Returns True if added."""
         path_key = str(image.path.resolve()) if image.path.exists() else str(image.path)
+        frame = int(getattr(image, "frame_index", 0) or 0)
+        # Multi-frame instances share one file and one SOPInstanceUID across all
+        # their frames, so the duplicate key must include the frame index.
+        instance_key = (path_key, frame) if frame else path_key
         sop = (image.sop_instance_uid or "").strip()
+        sop_key = f"{sop}#{frame}" if (sop and frame) else sop
 
-        if sop and sop in self._seen_sop_uids:
+        if sop and sop_key in self._seen_sop_uids:
             self.duplicates_skipped += 1
             return False
-        if path_key in self._seen_paths:
+        if instance_key in self._seen_paths:
             self.duplicates_skipped += 1
             return False
 
         if sop:
-            self._seen_sop_uids.add(sop)
-        self._seen_paths.add(path_key)
+            self._seen_sop_uids.add(sop_key)
+        self._seen_paths.add(instance_key)
 
         self.all_images.append(image)
         patient_key = image.patient_id or image.patient_name or "unknown"
@@ -126,15 +131,19 @@ class SeriesManager:
                     series.images.sort(key=_instance_sort_key)
 
     def load_paths(self, paths: Iterable[str | Path], defer_pixels: bool = False) -> tuple[list[DicomImage], list[tuple[Path, str]]]:
-        """Load multiple paths. Returns (loaded_images, errors)."""
+        """Load multiple paths. Returns (loaded_images, errors).
+
+        Multi-frame files (PET, nuclear medicine / SPECT, enhanced CT/MR) are
+        expanded into one DicomImage per frame so every frame can be browsed.
+        """
         loaded: list[DicomImage] = []
         errors: list[tuple[Path, str]] = []
         for p in paths:
             path = Path(p)
             try:
-                img = load_dicom(path, defer_pixels=defer_pixels)
-                if self.add_image(img):
-                    loaded.append(img)
+                for img in load_dicom_frames(path, defer_pixels=defer_pixels):
+                    if self.add_image(img):
+                        loaded.append(img)
             except Exception as e:
                 errors.append((path, str(e)))
         self.sort_all()
@@ -142,10 +151,10 @@ class SeriesManager:
 
 
 def _instance_sort_key(img: DicomImage):
-    # Prefer spatial location, then instance number, then filename
+    # Prefer spatial location, then instance number, then filename, then frame
     loc = img.slice_location if img.slice_location is not None else float("inf")
     inst = img.instance_number if img.instance_number is not None else 10**9
-    return (loc, inst, img.path.name)
+    return (loc, inst, img.path.name, int(getattr(img, "frame_index", 0) or 0))
 
 
 def is_probably_dicom(path: Path) -> bool:
@@ -168,9 +177,59 @@ def is_probably_dicom(path: Path) -> bool:
     try:
         with path.open("rb") as f:
             prefix = f.read(132)
-        return len(prefix) >= 132 and prefix[128:132] == b"DICM"
+        if len(prefix) >= 132 and prefix[128:132] == b"DICM":
+            return True
     except Exception:
         return False
+    # Legacy files with no Part-10 preamble (common for older nuclear-medicine
+    # and PET exports, usually extensionless). Sniff a leading group 0002/0008
+    # element and confirm with a metadata-only pydicom read.
+    if "." in name:
+        return False
+    return _looks_like_legacy_dicom(path)
+
+
+_LEGACY_ELEMENT_GROUPS = (0x0002, 0x0008)
+_EXPLICIT_VRS = {b"AE", b"AS", b"AT", b"CS", b"DA", b"DS", b"DT", b"FL", b"FD", b"IS",
+                 b"LO", b"LT", b"OB", b"OF", b"OW", b"PN", b"SH", b"SL", b"SQ", b"SS",
+                 b"ST", b"TM", b"UI", b"UL", b"UN", b"US", b"UT"}
+
+
+def _looks_like_legacy_dicom(path: Path) -> bool:
+    """Heuristic check for a DICOM dataset stored without the DICM preamble."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 64:
+            return False
+        with path.open("rb") as f:
+            head = f.read(16)
+        if len(head) < 12:
+            return False
+        import struct
+        group, elem = struct.unpack("<HH", head[:4])
+        if group not in _LEGACY_ELEMENT_GROUPS:
+            return False
+        vr = head[4:6]
+        if vr in _EXPLICIT_VRS:
+            (length,) = struct.unpack("<H", head[6:8])
+        else:
+            # Implicit VR: element length is a 4-byte value, must be sane.
+            (length,) = struct.unpack("<I", head[4:8])
+        if length != 0xFFFFFFFF and length > file_size:
+            return False
+    except Exception:
+        return False
+    # Confirm: metadata-only read must produce image geometry or a modality.
+    try:
+        ds = pydicom.dcmread(str(path), force=True, stop_before_pixels=True)
+        if int(getattr(ds, "Rows", 0) or 0) > 0 and int(getattr(ds, "Columns", 0) or 0) > 0:
+            return True
+        if getattr(ds, "Modality", None) or getattr(ds, "SOPInstanceUID", None):
+            return True
+    except Exception:
+        return False
+    # A readable dataset without pixel geometry is not an image; skip it.
+    return False
 
 
 def collect_dicom_files(root: Path) -> list[Path]:
@@ -228,8 +287,8 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 200
             target = (extract_dir / name).resolve()
             try:
                 target.relative_to(extract_dir)
-            except Exception:
-                raise ValueError(f"Unsafe ZIP entry (path traversal): {name!r}")
+            except Exception as err:
+                raise ValueError(f"Unsafe ZIP entry (path traversal): {name!r}") from err
             # Skip directory entries after validation.
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
@@ -251,7 +310,6 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 200
             target.parent.mkdir(parents=True, exist_ok=True)
             # Extract file contents ourselves (no extractall).
             with zf.open(info, "r") as src, open(target, "wb") as out:
-                remaining = max_total_bytes - (total_bytes - declared)
                 written = 0
                 while True:
                     chunk = src.read(1024 * 1024)

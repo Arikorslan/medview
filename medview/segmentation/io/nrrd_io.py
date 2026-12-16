@@ -19,7 +19,7 @@ def save_nrrd(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | None
     try:
         import SimpleITK as sitk  # type: ignore
     except Exception as e:
-        raise RuntimeError(f"Cannot save NRRD: SimpleITK is required ({e})")
+        raise RuntimeError(f"Cannot save NRRD: SimpleITK is required ({e})") from e
 
     img = sitk.GetImageFromArray(arr.astype(np.float32))
     if geometry:
@@ -30,10 +30,13 @@ def save_nrrd(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | None
         sd = geometry.get("slice_dir_xyz") or [0.0, 0.0, 1.0]
         img.SetSpacing((float(sp[2]), float(sp[1]), float(sp[0])))
         img.SetOrigin((float(org[0]), float(org[1]), float(org[2])))
+        # ITK direction matrix: columns are the physical directions of the
+        # image axes (x=row_dir, y=col_dir, z=slice_dir) — the transpose of
+        # the (row_dir, col_dir, slice_dir) triple.
         img.SetDirection((
-            float(rd[0]), float(rd[1]), float(rd[2]),
-            float(cd[0]), float(cd[1]), float(cd[2]),
-            float(sd[0]), float(sd[1]), float(sd[2]),
+            float(rd[0]), float(cd[0]), float(sd[0]),
+            float(rd[1]), float(cd[1]), float(sd[1]),
+            float(rd[2]), float(cd[2]), float(sd[2]),
         ))
     if metadata:
         try:
@@ -49,7 +52,7 @@ def load_nrrd(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
     try:
         import SimpleITK as sitk  # type: ignore
     except Exception as e:
-        raise RuntimeError(f"Cannot load NRRD: SimpleITK is required ({e})")
+        raise RuntimeError(f"Cannot load NRRD: SimpleITK is required ({e})") from e
     img = sitk.ReadImage(str(path))
     arr = sitk.GetArrayFromImage(img).astype(np.float32)
     spacing_xyz = tuple(float(x) for x in img.GetSpacing())

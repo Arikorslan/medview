@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal, QLineF
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -27,8 +27,6 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPaintEvent,
     QKeyEvent,
-    QImage,
-    QTransform,
 )
 from PySide6.QtWidgets import (
     QGraphicsPixmapItem,
@@ -38,7 +36,7 @@ from PySide6.QtWidgets import (
     QGraphicsItem,
 )
 
-from .dicom_loader import DicomImage, apply_window_level, format_dicom_date, numpy_to_qimage
+from .dicom_loader import DicomImage, apply_window_level, format_dicom_date, numpy_to_qimage, value_units_label
 from .measurements import LengthMeasurementItem, AngleMeasurementItem, RectROIItem, EllipseROIItem
 
 
@@ -296,22 +294,18 @@ class DicomViewport(QGraphicsView):
         k = (self._rotation // 90) % 4
         if k == 0:
             sx, sy = dx, dy
-            src_cols, src_rows = cols, rows
         elif k == 1:
             # clockwise 90: display (r,c) came from source (rows-1-c, r)
-            # inverse: source_x = dy, source_y = src_rows-1-dx
+            # inverse: source_x = dy, source_y = rows-1-dx
             # Work in (x=col,y=row)
             sx = dy
             sy = rows - 1 - dx
-            src_cols, src_rows = rows, cols
         elif k == 2:
             sx = cols - 1 - dx
             sy = rows - 1 - dy
-            src_cols, src_rows = cols, rows
         elif k == 3:
             sx = cols - 1 - dy
             sy = dx
-            src_cols, src_rows = rows, cols
         else:
             sx, sy = dx, dy
 
@@ -477,8 +471,8 @@ class DicomViewport(QGraphicsView):
         return self._pixmap_item.mapFromScene(self.mapToScene(event.position().toPoint()))
 
     def _value_label(self) -> str:
-        if self._image and self._image.modality.upper() == "CT":
-            return "HU"
+        if self._image:
+            return value_units_label(self._image)
         return "Val"
 
     def _start_or_update_measurement(self, event: QMouseEvent) -> bool:
@@ -986,7 +980,7 @@ class DicomViewport(QGraphicsView):
         # Bottom-right: cursor
         br_lines: list[tuple[str, QColor]] = []
         if self._cursor_x is not None and self._cursor_y is not None and self._cursor_mod is not None:
-            label = "HU" if img.modality.upper() == "CT" else "Val"
+            label = value_units_label(img)
             br_lines.append((f"X:{self._cursor_x} Y:{self._cursor_y}", QColor(216, 230, 200)))
             br_lines.append((f"{label}: {self._cursor_mod:.0f}", QColor(216, 230, 200)))
         br_y_start = h - margin - len(br_lines) * line_h - 4

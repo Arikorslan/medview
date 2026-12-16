@@ -27,11 +27,14 @@ Legend:
 
 ## 2. Diagnostic Image Viewing
 - ✅ Support CT/MRI/X-ray/ultrasound and other DICOM modalities (via pydicom pixel decode; compressed syntaxes need optional codecs)
+- ✅ PET (PT) and nuclear medicine / radionuclide (NM, SPECT, planar) including multi-frame single-file studies (every frame is browsable as a slice; per-frame positions/scaling from functional groups; palette colour; legacy files without a DICM preamble)
 - ✅ Window/Level adjustment
 - ✅ Configurable modality-specific presets (Brain, Lung, Bone, Soft Tissue/Liver/Subdural/Abdomen-style set; extensible)
 - ✅ Zoom, pan, fit-to-window and actual-size viewing
+- ✅ Right-click "Adjust Size…" in MPR and segmentation slice views: width and height sliders (25–400 %) with optional aspect-ratio lock, to correct the displayed size/proportions of derived (non-original) views
 - ✅ Image inversion, rotation and horizontal/vertical flipping
-- ✅ Slice navigation and cine playback
+- ✅ Slice navigation and cine playback (Play / Space always starts from the first slice; playback is never blocked by error dialogs — undecodable slices are skipped and playback stops after repeated failures; slices are prefetched off the GUI thread so the pixel-cache eviction boundary mid-series no longer decodes on the GUI thread; window/level is not pushed into the segmentation workspace per frame; multi-frame ultrasound loops play frame-by-frame, including YBR 4:2:2 variants, mislabelled colour data and JPEG-compressed frames via the built-in image fallback)
+- ✅ Per-view cine in the segmentation workspace: right-click a slice view (axial / coronal / sagittal) → Play Cine / Pause Cine and a Cine Speed submenu; playback animates only that view and stops when the dialog is hidden or closed
 - 🟡 Multiple viewport layouts (single/dual/quad/custom) — architecture prepared; current UI uses a primary viewport (next UI pass)
 - 🟡 Synchronized image navigation — basic groundwork; full multi-viewport sync pending
 - 🟡 Crosshair and anatomical orientation indicators (MPR crosshairs ✅, 2D orientation labels ✅ when IOP present)
@@ -72,7 +75,7 @@ Legend:
 - ⬜ Multiple segmentation labels and masks
 - ⬜ 3D surface generation
 - ⬜ Segmentation volume calculations
-- ⬜ DICOM SEG import and export
+- 🟡 DICOM SEG import and export (export/import implemented with highdicom; per-segment algorithm provenance MANUAL/SEMIAUTOMATIC/AUTOMATIC recorded in export and preserved on import)
 - ⬜ Future AI-assisted organ, bone, lesion and tumour segmentation
 
 ## 6. DICOM Networking and PACS Integration
@@ -121,6 +124,7 @@ Legend:
 - ✅ DICOM metadata inspector
 - ✅ Image export (PNG, JPEG) and DICOM copy export
 - ✅ Offline operation
+- ✅ Fast startup splash screen that matches the app's UI (light/dark theme surfaces, accent and status-bar colours, viewer-style viewport panel) with an animated cine sweep through real axial brain CT slices, plus a smooth eased progress bar and stage messages while the interface loads in the background
 - ⬜ Plugin architecture
 - 🟡 Configurable application preferences (basic; persistent settings file pending)
 - ⬜ Internationalisation support

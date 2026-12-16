@@ -9,9 +9,18 @@ from ...jobs.job_manager import JobManager
 router = APIRouter(tags=["ws"])
 
 
-def mount_ws_routes(app, job_manager: JobManager):
+def mount_ws_routes(app, job_manager: JobManager, auth_token: str = ""):
     @app.websocket("/api/v1/ws/jobs/{job_id}")
     async def job_progress_ws(websocket: WebSocket, job_id: str):
+        # The HTTP auth middleware does not run for WebSocket connections, so
+        # enforce the same token here (header or ?token= query parameter).
+        if auth_token:
+            provided = websocket.headers.get("X-MedView-AI-Token") or ""
+            if not provided:
+                provided = websocket.query_params.get("token") or ""
+            if provided != auth_token:
+                await websocket.close(code=4401)
+                return
         await websocket.accept()
         try:
             while True:

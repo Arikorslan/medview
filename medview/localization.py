@@ -9,7 +9,6 @@ from dataclasses import dataclass, field, asdict
 from typing import Optional
 import json
 from pathlib import Path
-import numpy as np
 
 
 @dataclass

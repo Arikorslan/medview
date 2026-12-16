@@ -92,7 +92,7 @@ The EXE is built with:
 - GUI mode (no console window)
 - App icon: `medview/resources/app_icon.ico`
 - Bundled resources: `medview/resources`, `sample_data`
-- Included packages: `medview`, `pydicom`, `numpy` (and optional `pynetdicom` if installed)
+- Included packages: `medview`, `pydicom`, `numpy`, `highdicom` (and optional `pynetdicom` if installed)
 
 ## 4) Optional: standalone folder build (easier to debug)
 

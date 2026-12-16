@@ -81,13 +81,13 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
                 f"MONAI is not installed in the AI service environment ({e}). "
                 f"Install MONAI/PyTorch first, then retry bundle install."
             ),
-        )
+        ) from e
 
     try:
         # Official MONAI bundle download API. Downloads the named bundle into models_dir.
         download(name=m.bundle_id, bundle_dir=str(models_dir))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Bundle download failed for '{m.bundle_id}': {e}")
+        raise HTTPException(status_code=500, detail=f"Bundle download failed for '{m.bundle_id}': {e}") from e
 
     reg.refresh_install_status()
     m = reg.get(model_id)

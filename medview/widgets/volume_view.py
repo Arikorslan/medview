@@ -11,13 +11,12 @@ Supports:
 """
 from __future__ import annotations
 
-from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSlider,
-    QPushButton, QCheckBox, QSizePolicy, QSpinBox, QFrame, QGridLayout,
+    QPushButton, QCheckBox, QSizePolicy, QSpinBox,
 )
 
 try:

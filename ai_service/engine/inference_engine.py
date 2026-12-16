@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 import json
-import shutil
 import numpy as np
 
 from ..imaging.volume_io import load_volume, save_mask
@@ -173,12 +172,12 @@ class InferenceEngine:
         try:
             import torch  # type: ignore
         except Exception as e:
-            raise RuntimeError(f"PyTorch is not installed in the AI service environment: {e}")
+            raise RuntimeError(f"PyTorch is not installed in the AI service environment: {e}") from e
 
         try:
-            import monai  # type: ignore
+            import monai  # type: ignore  # noqa: F401
         except Exception as e:
-            raise RuntimeError(f"MONAI is not installed in the AI service environment: {e}")
+            raise RuntimeError(f"MONAI is not installed in the AI service environment: {e}") from e
 
         # Resolve device
         if device == "auto":
@@ -207,7 +206,7 @@ class InferenceEngine:
         try:
             from monai.bundle import ConfigParser  # type: ignore
         except Exception as e:
-            raise RuntimeError(f"MONAI bundle API unavailable (ConfigParser import failed): {e}")
+            raise RuntimeError(f"MONAI bundle API unavailable (ConfigParser import failed): {e}") from e
 
         parser = ConfigParser()
         parser.read_config(str(config_file))
@@ -230,21 +229,12 @@ class InferenceEngine:
                 pass
 
         # Set image input in common locations.
-        image_set = False
-        for expr in [
-            "datalist",
-            "dataset#data",
-            "data",
-        ]:
-            # skip complex expressions; handle below
-            pass
-
-        # Best-effort: set common keys directly.
+        # (Complex expressions like "dataset#data" are handled by the direct
+        # keys below rather than parsed overrides.)
         common_image_keys = ["image", "input", "input_path", "img"]
         for k in common_image_keys:
             try:
                 parser[k] = str(in_path)
-                image_set = True
             except Exception:
                 continue
 
@@ -350,7 +340,7 @@ class InferenceEngine:
                         if ran:
                             break
                         cmd = base + ([wf] if wf else []) + common_args + overrides
-                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60*30)
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60*30, check=False)
                         if proc.returncode == 0:
                             # Only accept as success if an output mask actually exists.
                             found = self._find_output_mask(out_dir, in_path)
@@ -457,10 +447,12 @@ class InferenceEngine:
                 rd = geometry.get("row_dir_xyz") or [1.0, 0.0, 0.0]
                 cd = geometry.get("col_dir_xyz") or [0.0, 1.0, 0.0]
                 sd = geometry.get("slice_dir_xyz") or [0.0, 0.0, 1.0]
+                # ITK direction matrix: columns = image-axis physical directions,
+                # i.e. the transpose of the (row_dir, col_dir, slice_dir) triple.
                 ref.SetDirection([
-                    float(rd[0]), float(rd[1]), float(rd[2]),
-                    float(cd[0]), float(cd[1]), float(cd[2]),
-                    float(sd[0]), float(sd[1]), float(sd[2]),
+                    float(rd[0]), float(cd[0]), float(sd[0]),
+                    float(rd[1]), float(cd[1]), float(sd[1]),
+                    float(rd[2]), float(cd[2]), float(sd[2]),
                 ])
                 res = sitk.Resample(src, ref, sitk.Transform(), sitk.sitkNearestNeighbor, 0, sitk.sitkUInt16)
                 mask = sitk.GetArrayFromImage(res).astype(np.int16)
@@ -470,7 +462,7 @@ class InferenceEngine:
                 # Fallback: nearest-neighbor zoom (assumes same physical extent).
                 try:
                     from scipy import ndimage as ndi  # type: ignore
-                    zoom_factors = tuple(float(t) / float(s) for t, s in zip(volume.shape, mask.shape))
+                    zoom_factors = tuple(float(t) / float(s) for t, s in zip(volume.shape, mask.shape, strict=False))
                     mask = ndi.zoom(mask, zoom_factors, order=0).astype(np.int16)
                     resampled = True
                 except Exception:
@@ -485,7 +477,7 @@ class InferenceEngine:
                         raise ValueError(
                             f"Output mask shape {original_mask_shape} does not match input shape {list(volume.shape)} "
                             f"and resampling failed (sitk={resample_error}, fallback={e2}). Geometry restoration/validation failed."
-                        )
+                        ) from e2
             if list(mask.shape) != list(volume.shape):
                 raise ValueError(
                     f"Output mask shape {original_mask_shape} could not be resampled to input shape {list(volume.shape)} "
@@ -612,9 +604,9 @@ class InferenceEngine:
                     search_dirs.append(p)
         seen = set()
         results: list[Path] = []
-        for d in search_dirs:
+        for raw_dir in search_dirs:
             try:
-                d = Path(d)
+                d = Path(raw_dir)
                 if not d.exists():
                     continue
                 key = str(d.resolve())
@@ -720,6 +712,6 @@ class InferenceEngine:
         labels, counts = np.unique(arr, return_counts=True)
         return {
             "shape_zyx": list(arr.shape),
-            "labels": {str(int(l)): int(c) for l, c in zip(labels, counts) if int(l) != 0},
-            "total_labeled_voxels": int(sum(int(c) for l, c in zip(labels, counts) if int(l) != 0)),
+            "labels": {str(int(l)): int(c) for l, c in zip(labels, counts, strict=False) if int(l) != 0},
+            "total_labeled_voxels": int(sum(int(c) for l, c in zip(labels, counts, strict=False) if int(l) != 0)),
         }

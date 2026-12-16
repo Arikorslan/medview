@@ -128,7 +128,7 @@ def load_volume(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
         meta = {"format": "nifti", "shape_zyx": list(arr.shape)}
         return arr, meta
     except Exception as e:
-        raise RuntimeError(f"Unable to load volume '{path}': {e}")
+        raise RuntimeError(f"Unable to load volume '{path}': {e}") from e
 
 
 def save_mask(path: str | Path, mask_zyx: np.ndarray, metadata: dict[str, Any] | None = None) -> Path:

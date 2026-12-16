@@ -2,11 +2,20 @@
 
 Writes a volume file (NPZ; NIfTI if SimpleITK available) plus a JSON geometry manifest.
 The AI service reads the volume path and validates against the manifest.
+
+Privacy: the manifest is written into a temporary directory that is handed to
+the (local) AI service, so it must not contain direct patient identifiers. The
+patient ID is never included; DICOM UIDs (study/series/SOP/Frame of Reference)
+are replaced by truncated SHA-256 fingerprints so jobs and results can still be
+correlated without exposing identifiers that could be resolved back to a
+patient. The voxel data itself is required for inference and stays on the
+local machine (the service binds 127.0.0.1 by default).
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import hashlib
 import json
 import numpy as np
 
@@ -18,8 +27,42 @@ def _safe_list3(v, default=(0.0, 0.0, 0.0)):
         return [float(default[0]), float(default[1]), float(default[2])]
 
 
+def _fingerprint(value: Any, length: int = 16) -> str:
+    """Non-reversible pseudonym for a DICOM identifier (empty stays empty)."""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:length]
+
+
+def itk_direction_cosines(row_dir, col_dir, slice_dir) -> list[float]:
+    """ITK/NIfTI direction matrix (row-major) from volume axis directions.
+
+    ITK direction cosines are stored row-major where the **columns** are the
+    physical directions of the image axes: ``physical = origin + D @ (spacing * index)``.
+    ``row_dir`` / ``col_dir`` / ``slice_dir`` are the physical unit vectors of
+    the voxel x (column), y (row) and z (slice) axes, i.e. the columns of D.
+    A row-major flat list of those three vectors would be D^T — for oblique
+    acquisitions that silently transposes the orientation, so this helper
+    returns the transpose explicitly.
+    """
+    rd = _safe_list3(row_dir, (1.0, 0.0, 0.0))
+    cd = _safe_list3(col_dir, (0.0, 1.0, 0.0))
+    sd = _safe_list3(slice_dir, (0.0, 0.0, 1.0))
+    # D = [[rd_x, cd_x, sd_x], [rd_y, cd_y, sd_y], [rd_z, cd_z, sd_z]]
+    return [
+        float(rd[0]), float(cd[0]), float(sd[0]),
+        float(rd[1]), float(cd[1]), float(sd[1]),
+        float(rd[2]), float(cd[2]), float(sd[2]),
+    ]
+
+
 def build_geometry_manifest(images: list, volume_zyx: np.ndarray, geometry=None) -> dict[str, Any]:
-    """Build a geometry manifest from loaded DICOM images / VolumeGeometry."""
+    """Build a PHI-free geometry manifest from loaded DICOM images / VolumeGeometry.
+
+    Identifiers are fingerprinted, not copied: the manifest is used for the AI
+    hand-off and written next to exports, and must not carry patient identity.
+    """
     shape = [int(x) for x in volume_zyx.shape]
     spacing_zyx = [1.0, 1.0, 1.0]
     origin_xyz = [0.0, 0.0, 0.0]
@@ -30,7 +73,6 @@ def build_geometry_manifest(images: list, volume_zyx: np.ndarray, geometry=None)
     frame_of_reference_uid = ""
     series_uid = ""
     study_uid = ""
-    patient_id = ""
     modality = ""
     sop_uids: list[str] = []
     rescale_slope = None
@@ -65,7 +107,6 @@ def build_geometry_manifest(images: list, volume_zyx: np.ndarray, geometry=None)
     if images:
         first = images[0]
         modality = str(getattr(first, "modality", "") or "")
-        patient_id = str(getattr(first, "patient_id", "") or "")
         study_uid = str(getattr(first, "study_uid", "") or "")
         series_uid = str(getattr(first, "series_uid", "") or "")
         try:
@@ -93,15 +134,25 @@ def build_geometry_manifest(images: list, volume_zyx: np.ndarray, geometry=None)
         "row_dir_xyz": row_dir,
         "col_dir_xyz": col_dir,
         "slice_dir_xyz": slice_dir,
+        # Axis direction vectors as rows: [row_dir, col_dir, slice_dir].
+        # Note: this is NOT the ITK/NIfTI direction layout — ITK stores the
+        # transpose (axis directions as columns). Use itk_direction_cosines()
+        # when building a SimpleITK / NIfTI direction matrix.
+        # Used to validate imported mask orientation against this volume.
+        "direction_cosines": (
+            list(row_dir) + list(col_dir) + list(slice_dir)
+        ),
         "orientation_label": orientation_label,
-        "patient_id": patient_id,
-        "study_instance_uid": study_uid,
-        "series_instance_uid": series_uid,
-        "frame_of_reference_uid": frame_of_reference_uid,
-        "source_sop_instance_uids": sop_uids,
+        # Identifiers are fingerprinted (pseudonymous), never stored verbatim.
+        "source_study_fingerprint": _fingerprint(study_uid),
+        "source_series_fingerprint": _fingerprint(series_uid),
+        "source_frame_of_reference_fingerprint": _fingerprint(frame_of_reference_uid),
+        "source_sop_fingerprints": [_fingerprint(u) for u in sop_uids],
+        "source_image_count": int(len(sop_uids)),
         "rescale_slope": rescale_slope,
         "rescale_intercept": rescale_intercept,
         "modality": modality,
+        "identifiers_stripped": True,
     }
 
 
@@ -126,18 +177,13 @@ def export_volume_for_ai(volume_zyx: np.ndarray, images: list, geometry, out_dir
         img.SetSpacing((float(sx), float(sy), float(sz)))
         ox, oy, oz = manifest["origin_xyz_mm"]
         img.SetOrigin((float(ox), float(oy), float(oz)))
-        # Direction matrix from row/col/slice dirs (columns are x/y/z directions in ITK)
-        rd = manifest["row_dir_xyz"]
-        cd = manifest["col_dir_xyz"]
-        sd = manifest["slice_dir_xyz"]
-        # ITK expects direction cosines as (xx,xy,xz,yx,yy,yz,zx,zy,zz) for image axes x,y,z
-        # Our voxel axes: x(col)=row_dir, y(row)=col_dir, z(slice)=slice_dir
-        direction = [
-            float(rd[0]), float(rd[1]), float(rd[2]),
-            float(cd[0]), float(cd[1]), float(cd[2]),
-            float(sd[0]), float(sd[1]), float(sd[2]),
-        ]
-        img.SetDirection(direction)
+        # ITK direction matrix: columns are the physical directions of the
+        # image axes (x=col/row_dir, y=row/col_dir, z=slice/slice_dir).
+        # See itk_direction_cosines() for why this is the transpose of the
+        # (row_dir, col_dir, slice_dir) triple.
+        img.SetDirection(itk_direction_cosines(
+            manifest["row_dir_xyz"], manifest["col_dir_xyz"], manifest["slice_dir_xyz"]
+        ))
         nifti_path = out / "input_volume.nii.gz"
         sitk.WriteImage(img, str(nifti_path))
         input_path = nifti_path
