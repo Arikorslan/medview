@@ -53,8 +53,13 @@ w.resize(1100, 700)
 w.show()
 app.processEvents()
 w._load_paths_sync([Path("sample_data/CT-MONO2-16-brain.dcm")])
-app.processEvents()
-assert w.viewport.image is not None
+deadline = time.time() + 10
+while time.time() < deadline:
+    app.processEvents()
+    if w.viewport.image is not None and w.viewport.image.pixels_loaded:
+        break
+    time.sleep(0.005)
+assert w.viewport.image is not None and w.viewport.image.pixels_loaded
 
 seen = []
 QMessageBox.exec = lambda self: (seen.append((self.windowTitle(), threading.current_thread().name)), 0)[1]

@@ -14,3 +14,4 @@ python-multipart>=0.0.9
 # nibabel          # NIfTI support
 # scikit-image     # common MONAI bundle dependency
 # pytorch-ignite   # optional, used by some MONAI bundle workflows
+# TotalSegmentator  # optional nnU-Net runtime; install with scripts/ai/setup_ai_env.py --with-totalsegmentator

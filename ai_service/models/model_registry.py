@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 import json
 
+from .totalsegmentator import is_installed as _totalsegmentator_installed
+from .totalsegmentator import task_labels as _totalsegmentator_task_labels
+
 
 @dataclass
 class ModelRecord:
@@ -20,6 +23,8 @@ class ModelRecord:
     modality: str = ""
     architecture: str = ""
     bundle_id: str | None = None
+    task_id: str = ""
+    backend: str = ""
     version: str = ""
     description: str = ""
     labels: dict[str, str] = field(default_factory=dict)
@@ -30,6 +35,12 @@ class ModelRecord:
     loaded: bool = False
     license: str = ""
     source: str = ""
+
+    def __post_init__(self) -> None:
+        # Preserve compatibility with user registry entries written before the
+        # explicit backend field was introduced.
+        if not self.backend:
+            self.backend = "monai_bundle" if self.bundle_id else "threshold"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -43,6 +54,7 @@ DEFAULT_MODELS: list[ModelRecord] = [
         modality="CT",
         architecture="MONAI Bundle (see bundle metadata)",
         bundle_id="spleen_ct_segmentation",
+        backend="monai_bundle",
         version="bundle",
         description=(
             "MONAI Model Zoo bundle for spleen CT segmentation. "
@@ -65,6 +77,60 @@ DEFAULT_MODELS: list[ModelRecord] = [
         loaded=False,
         license="See MONAI Model Zoo / bundle license",
         source="MONAI Model Zoo (bundle: spleen_ct_segmentation)",
+    ),
+    ModelRecord(
+        id="totalsegmentator_total",
+        name="TotalSegmentator — Whole-body CT",
+        task="Whole-body CT segmentation",
+        modality="CT",
+        architecture="nnU-Net (TotalSegmentator)",
+        backend="totalsegmentator",
+        task_id="total",
+        version="",
+        description=(
+            "TotalSegmentator total task for a single 3D CT volume. The optional runtime package "
+            "and task weights are installed/downloaded separately; weights may download on first run. "
+            "Requires human review and is not a diagnostic device."
+        ),
+        labels={},
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D NIfTI-compatible volume",
+            "channels": 1,
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="See upstream software and task-specific model/data terms",
+        source="https://github.com/wasserth/TotalSegmentator",
+    ),
+    ModelRecord(
+        id="totalsegmentator_total_mr",
+        name="TotalSegmentator — Whole-body MR",
+        task="Whole-body MR segmentation",
+        modality="MR",
+        architecture="nnU-Net (TotalSegmentator)",
+        backend="totalsegmentator",
+        task_id="total_mr",
+        version="",
+        description=(
+            "TotalSegmentator total_mr task for a single 3D MR volume. The optional runtime package "
+            "and task weights are installed/downloaded separately; weights may download on first run. "
+            "Requires human review and is not a diagnostic device."
+        ),
+        labels={},
+        input_requirements={
+            "modality": "MR",
+            "input_type": "single 3D NIfTI-compatible volume",
+            "channels": 1,
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="See upstream software and task-specific model/data terms",
+        source="https://github.com/wasserth/TotalSegmentator",
     ),
     ModelRecord(
         id="pipeline_test_threshold",
@@ -123,12 +189,17 @@ class ModelRegistry:
 
     def refresh_install_status(self) -> None:
         for model in self._models.values():
-            # Heuristic: bundle directory exists with configs/metadata
+            # MONAI bundles are installed as directories; TotalSegmentator is an
+            # optional package in the AI-service Python environment; built-in
+            # utilities need no installation.
             if model.bundle_id:
                 bdir = self.models_dir / model.bundle_id
                 model.installed = bdir.exists() and bdir.is_dir()
+            elif model.backend == "totalsegmentator":
+                model.installed = _totalsegmentator_installed()
+                if model.installed and not model.labels:
+                    model.labels = _totalsegmentator_task_labels(model.task_id)
             else:
-                # Non-bundle built-in models (e.g. test utilities) are considered installed.
                 model.installed = True
 
     def list_models(self) -> list[ModelRecord]:

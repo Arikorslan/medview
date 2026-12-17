@@ -1,4 +1,9 @@
-"""Simple undo/redo history for masks."""
+"""Legacy synchronous undo/redo history for small, non-GUI mask workflows.
+
+The SegmentationDialog uses its own revision-checked worker-backed snapshot
+service for medical-volume data. Do not call these copy methods for large masks
+from the GUI thread; this utility is retained for small arrays and tests.
+"""
 from __future__ import annotations
 import numpy as np
 

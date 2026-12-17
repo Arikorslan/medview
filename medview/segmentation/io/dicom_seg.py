@@ -141,14 +141,18 @@ def export_dicom_seg(
     *,
     source_datasets: list[Any],
     label_map: dict[int, str] | None = None,
-    geometry: dict | None = None,
+    geometry: Any | None = None,
+    resampled: bool = False,
     series_description: str = "MedView Segmentation",
     provenance: dict[int, dict] | None = None,
 ) -> str:
     """Export a 3D labelmap as DICOM SEG.
 
-    `source_datasets` should be pydicom Datasets (or objects with `.dataset`) in the
-    same slice order as `labels_zyx` axis 0.
+    For an unresampled volume, `source_datasets` should be pydicom Datasets (or
+    objects with `.dataset`) in the same slice order as `labels_zyx` axis 0. For
+    a resampled volume, pass the original source datasets, the output
+    ``VolumeGeometry``, and ``resampled=True``; the SEG is written with its own
+    regular patient-space geometry while retaining references to the originals.
 
     ``provenance`` maps a label value (the value stored in ``labels_zyx``) to a
     provenance record, recorded per segment in the DICOM SEG:
@@ -189,8 +193,8 @@ def export_dicom_seg(
         src.append(ds)
     if not src:
         raise ValueError("source_datasets is required for DICOM SEG export")
-    if len(src) != labels.shape[0]:
-        # Best effort: if counts mismatch, fail loudly (geometry would be unreliable).
+    if not resampled and len(src) != labels.shape[0]:
+        # On an unresampled volume, source frames must correspond 1:1 to Z.
         raise ValueError(
             f"Source slice count ({len(src)}) does not match label volume Z ({labels.shape[0]}). "
             "Provide one source dataset per slice in the same order as the label volume."
@@ -259,10 +263,82 @@ def export_dicom_seg(
         content_description = (f"MedView seg ({len(present)}): " + ",".join(ats))[:64]
     except Exception:
         content_description = None
+    pixel_payload = np.moveaxis(mask_4d, 0, -1).astype(np.uint8)  # (z, y, x, segments)
+    segmentation_sources = src
+    further_sources = None
+    if resampled:
+        if geometry is None:
+            raise ValueError("Resampled DICOM SEG export requires the output VolumeGeometry.")
+        if tuple(int(value) for value in getattr(geometry, "shape", ())) != tuple(labels.shape):
+            raise ValueError("Output geometry shape does not match the resampled segmentation mask.")
+        unique_sources = []
+        seen_source_keys = set()
+        for dataset in src:
+            source_uid = str(getattr(dataset, "SOPInstanceUID", "") or "")
+            key = ("sop", source_uid) if source_uid else ("object", id(dataset))
+            if key not in seen_source_keys:
+                seen_source_keys.add(key)
+                unique_sources.append(dataset)
+        if not unique_sources:
+            raise ValueError("No original source DICOM instances are available for DICOM SEG export.")
+        frame_of_reference_uid = str(
+            getattr(unique_sources[0], "FrameOfReferenceUID", "") or ""
+        )
+        if not frame_of_reference_uid:
+            raise ValueError(
+                "Cannot export a resampled DICOM SEG without a source FrameOfReferenceUID."
+            )
+        study_uid = str(getattr(unique_sources[0], "StudyInstanceUID", "") or "")
+        for dataset in unique_sources:
+            if str(getattr(dataset, "FrameOfReferenceUID", "") or "") != frame_of_reference_uid:
+                raise ValueError("Original source DICOMs do not share a FrameOfReferenceUID.")
+            if str(getattr(dataset, "StudyInstanceUID", "") or "") != study_uid:
+                raise ValueError("Original source DICOMs do not belong to the same study.")
+
+        try:
+            origin = np.asarray(geometry.origin, dtype=np.float64).reshape(3)
+            row_dir = np.asarray(geometry.row_dir, dtype=np.float64).reshape(3)
+            col_dir = np.asarray(geometry.col_dir, dtype=np.float64).reshape(3)
+            slice_dir = np.asarray(geometry.slice_dir, dtype=np.float64).reshape(3)
+            spacing_row = float(geometry.spacing_row)
+            spacing_col = float(geometry.spacing_col)
+            spacing_slice = float(geometry.spacing_slice)
+        except Exception as exc:
+            raise ValueError("Resampled DICOM SEG export needs a complete patient-space geometry.") from exc
+        affine = np.eye(4, dtype=np.float64)
+        # highdicom.Volume indices are ordered (slice, row, column), matching
+        # the NumPy label array (z, y, x).
+        affine[:3, 0] = slice_dir * spacing_slice
+        affine[:3, 1] = col_dir * spacing_row
+        affine[:3, 2] = row_dir * spacing_col
+        affine[:3, 3] = origin
+        basis = affine[:3, :3]
+        axis_lengths = np.linalg.norm(basis, axis=0)
+        if np.any(~np.isfinite(axis_lengths)) or np.any(axis_lengths <= 1e-8):
+            raise ValueError("Resampled volume geometry has invalid axis spacing.")
+        unit_basis = basis / axis_lengths
+        if not np.allclose(unit_basis.T @ unit_basis, np.eye(3), atol=1e-4):
+            raise ValueError("DICOM SEG export requires an orthogonal regular output grid.")
+        try:
+            pixel_payload = hd.Volume(
+                array=pixel_payload,
+                affine=affine,
+                coordinate_system=hd.CoordinateSystemNames.PATIENT,
+                frame_of_reference_uid=frame_of_reference_uid,
+                channels={"SegmentNumber": list(range(1, len(present) + 1))},
+            )
+        except Exception as exc:
+            raise ValueError(f"Unable to encode the resampled patient-space grid: {exc}") from exc
+        # A Volume supplies the SEG's own plane geometry. Keep one original
+        # image as the spatial reference and list the full original stack as
+        # further sources so no derived grid replaces the source DICOM records.
+        segmentation_sources = [unique_sources[0]]
+        further_sources = unique_sources[1:] or None
+
     try:
         seg = hd.seg.Segmentation(
-            source_images=src,
-            pixel_array=np.moveaxis(mask_4d, 0, -1).astype(np.uint8),  # (z, y, x, segments)
+            source_images=segmentation_sources,
+            pixel_array=pixel_payload,
             segmentation_type=hd.seg.SegmentationTypeValues.BINARY,
             segment_descriptions=segment_descriptions,
             series_instance_uid=hd.UID(),
@@ -276,11 +352,17 @@ def export_dicom_seg(
             series_description=series_description,
             content_description=content_description,
             omit_empty_frames=False,
+            further_source_images=further_sources,
         )
         _attach_derivation_description(seg, derivation_description)
         seg.save_as(str(path))
         return str(path)
     except Exception as e:
+        if resampled:
+            raise RuntimeError(
+                "Unable to export a resampled DICOM SEG on its patient-space grid. "
+                f"Original source references were retained; highdicom reported: {e}"
+            ) from e
         # Fallback: try older API shape (frames, rows, cols)
         try:
             # One segment only fallback
@@ -409,6 +491,7 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
         shared_item = shared[0] if shared and len(shared) > 0 else None
         shared_ori = None
         shared_pos = None
+        shared_spacing = None
         try:
             if shared_item is not None and hasattr(shared_item, "PlaneOrientationSequence") and shared_item.PlaneOrientationSequence:
                 shared_ori = _safe_float_list(shared_item.PlaneOrientationSequence[0].ImageOrientationPatient, 6)
@@ -419,6 +502,12 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
                 shared_pos = _safe_float_list(shared_item.PlanePositionSequence[0].ImagePositionPatient, 3)
         except Exception:
             shared_pos = None
+        try:
+            if shared_item is not None and hasattr(shared_item, "PixelMeasuresSequence") and shared_item.PixelMeasuresSequence:
+                shared_spacing = _safe_float_list(shared_item.PixelMeasuresSequence[0].PixelSpacing, 2)
+        except Exception:
+            shared_spacing = None
+        meta["pixel_spacing"] = shared_spacing
 
         for i, fr in enumerate(frames):
             entry: dict[str, Any] = {"frame_index": i}
@@ -447,7 +536,18 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
                             pass
             except Exception:
                 pass
-            # Plane position/orientation
+            # Pixel spacing, plane position, and orientation
+            try:
+                measures = getattr(fr, "PixelMeasuresSequence", None)
+                spacing = None
+                if measures:
+                    spacing = _safe_float_list(measures[0].PixelSpacing, 2)
+                if spacing is None:
+                    spacing = shared_spacing
+                if spacing is not None:
+                    entry["pixel_spacing"] = spacing
+            except Exception:
+                pass
             try:
                 pos = None
                 ori = None
@@ -473,7 +573,108 @@ def import_dicom_seg(path: str | Path) -> dict[str, Any]:
     return {"pixel_array": arr, "meta": meta, "dataset": ds}
 
 
-def map_dicom_seg_to_volume(seg_result: dict[str, Any], volume_images: list[Any], volume_shape: tuple[int, int, int]) -> dict[str, Any]:
+def _resample_segmentation_volume_to_geometry(
+    seg_result: dict[str, Any],
+    volume_geometry: Any,
+    volume_shape: tuple[int, int, int],
+    volume_images: list[Any],
+) -> tuple[np.ndarray | None, str | None, bool]:
+    """Use DICOM SEG patient-space geometry to map labels to the active grid.
+
+    Returns (labels, error, did_resample). The source SEG may be irregularly
+    spaced; highdicom constructs a spatial volume when possible and inserts
+    omitted empty planes before nearest-neighbour sampling onto the target.
+    """
+    try:
+        import highdicom as hd  # type: ignore
+        dataset = seg_result.get("dataset")
+        if dataset is None:
+            return None, "DICOM SEG metadata dataset is unavailable.", False
+        target_shape = tuple(int(value) for value in volume_shape)
+        if tuple(int(value) for value in getattr(volume_geometry, "shape", ())) != target_shape:
+            return None, "Target geometry shape does not match the active segmentation volume.", False
+        seg_for = str(getattr(dataset, "FrameOfReferenceUID", "") or "")
+        target_for = ""
+        for image in volume_images or []:
+            source_dataset = getattr(image, "dataset", None)
+            target_for = str(getattr(source_dataset, "FrameOfReferenceUID", "") or "")
+            if target_for:
+                break
+        if seg_for and target_for and seg_for != target_for:
+            return None, "DICOM SEG FrameOfReferenceUID does not match the loaded source stack.", False
+
+        segmentation = hd.seg.Segmentation.from_dataset(dataset)
+        source_volume = segmentation.get_volume(
+            combine_segments=True,
+            relabel=False,
+            skip_overlap_checks=True,
+            allow_missing_positions=True,
+            dtype=np.uint16,
+        )
+        source_labels = np.asarray(source_volume.array)
+        if source_labels.ndim != 3:
+            return None, f"DICOM SEG spatial label volume has unsupported shape {source_labels.shape}.", False
+        source_affine = np.asarray(source_volume.affine, dtype=np.float64)
+        if source_affine.shape != (4, 4) or not np.all(np.isfinite(source_affine)):
+            return None, "DICOM SEG patient-space affine is invalid.", False
+        try:
+            inverse = np.linalg.inv(source_affine)
+        except np.linalg.LinAlgError:
+            return None, "DICOM SEG patient-space affine is singular.", False
+
+        origin = np.asarray(volume_geometry.origin, dtype=np.float64).reshape(3)
+        axis_x = np.asarray(volume_geometry.row_dir, dtype=np.float64).reshape(3) * float(volume_geometry.spacing_col)
+        axis_y = np.asarray(volume_geometry.col_dir, dtype=np.float64).reshape(3) * float(volume_geometry.spacing_row)
+        axis_z = np.asarray(volume_geometry.slice_dir, dtype=np.float64).reshape(3) * float(volume_geometry.spacing_slice)
+        nz, ny, nx = target_shape
+        output = np.zeros(target_shape, dtype=np.uint16)
+        x_index = np.arange(nx, dtype=np.float64)
+        inside_count = 0
+        for zi in range(nz):
+            for row_start in range(0, ny, 32):
+                row_end = min(ny, row_start + 32)
+                y_index = np.arange(row_start, row_end, dtype=np.float64)
+                yy, xx = np.meshgrid(y_index, x_index, indexing="ij")
+                points = (
+                    origin[:, None, None]
+                    + axis_z[:, None, None] * float(zi)
+                    + axis_y[:, None, None] * yy[None, :, :]
+                    + axis_x[:, None, None] * xx[None, :, :]
+                )
+                flat_points = points.reshape(3, -1)
+                source_indices = inverse[:3, :3] @ flat_points + inverse[:3, 3:4]
+                nearest = np.rint(source_indices).astype(np.int64)
+                source_z, source_y, source_x = nearest
+                valid = (
+                    (source_z >= 0) & (source_z < source_labels.shape[0])
+                    & (source_y >= 0) & (source_y < source_labels.shape[1])
+                    & (source_x >= 0) & (source_x < source_labels.shape[2])
+                )
+                inside_count += int(np.count_nonzero(valid))
+                flat_output = output[zi, row_start:row_end, :].reshape(-1)
+                flat_output[valid] = source_labels[source_z[valid], source_y[valid], source_x[valid]]
+        if inside_count == 0:
+            return None, "DICOM SEG geometry does not overlap the loaded patient-space volume.", False
+        return output, None, tuple(source_labels.shape) != target_shape or not np.allclose(
+            source_affine, np.array([
+                [axis_z[0], axis_y[0], axis_x[0], origin[0]],
+                [axis_z[1], axis_y[1], axis_x[1], origin[1]],
+                [axis_z[2], axis_y[2], axis_x[2], origin[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ], dtype=np.float64), rtol=1e-4, atol=1e-4
+        )
+    except Exception as exc:
+        return None, f"Unable to construct/map DICOM SEG patient-space volume: {exc}", False
+
+
+def map_dicom_seg_to_volume(
+    seg_result: dict[str, Any],
+    volume_images: list[Any],
+    volume_shape: tuple[int, int, int],
+    *,
+    volume_geometry: Any | None = None,
+    allow_source_index_mapping: bool = True,
+) -> dict[str, Any]:
     """Best-effort map a DICOM SEG pixel array to a target volume labelmap.
 
     Returns:
@@ -500,6 +701,38 @@ def map_dicom_seg_to_volume(seg_result: dict[str, Any], volume_images: list[Any]
         'position_matches': 0,
         'unmapped_frame_indices': [],
     }
+
+    if volume_geometry is not None:
+        labels, geometry_error, did_resample = _resample_segmentation_volume_to_geometry(
+            seg_result, volume_geometry, volume_shape, volume_images
+        )
+        if labels is not None:
+            report['mapped'] = True
+            report['mapping_mode'] = (
+                'patient_space_nearest_neighbor_resample'
+                if did_resample else 'patient_space_geometry'
+            )
+            report['frames_mapped'] = report['frames_total']
+            report['notes'].append(
+                'Mapped SEG using its patient-space affine and nearest-neighbour label sampling.'
+            )
+            if did_resample:
+                report['warnings'].append(
+                    'DICOM SEG labels were resampled onto the loaded volume grid with nearest-neighbour interpolation.'
+                )
+            return {'labels': labels, 'report': report}
+        if not allow_source_index_mapping:
+            report['warnings'].append(
+                geometry_error or "DICOM SEG could not be mapped to the active patient-space grid."
+            )
+            report['warnings'].append(
+                'Source-frame index fallback was disabled because the loaded volume was resampled.'
+            )
+            return {'labels': None, 'report': report}
+        if geometry_error:
+            report['warnings'].append(
+                f"Patient-space SEG mapping was unavailable: {geometry_error}"
+            )
 
     if arr.ndim == 2:
         arr = arr[np.newaxis, ...]

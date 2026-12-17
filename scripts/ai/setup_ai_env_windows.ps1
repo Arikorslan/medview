@@ -2,10 +2,12 @@
 # Run from anywhere:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\ai\setup_ai_env_windows.ps1
 # Optional: -Torch cpu | cuda118 | cuda121 | cuda124 | skip
+# Optional: -WithTotalSegmentator (adds the nnU-Net-based runtime)
 
 param(
     [string]$Torch = "cuda121",
-    [string]$Venv = ".venv-ai"
+    [string]$Venv = ".venv-ai",
+    [switch]$WithTotalSegmentator
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +20,11 @@ Write-Host "Venv: $Venv"
 Write-Host "Torch: $Torch"
 Write-Host ""
 
-python scripts/ai/setup_ai_env.py --venv $Venv --torch $Torch
+if ($WithTotalSegmentator) {
+    python scripts/ai/setup_ai_env.py --venv $Venv --torch $Torch --with-totalsegmentator
+} else {
+    python scripts/ai/setup_ai_env.py --venv $Venv --torch $Torch
+}
 if ($LASTEXITCODE -ne 0) { throw "Setup failed." }
 
 Write-Host ""

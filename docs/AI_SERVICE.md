@@ -1,149 +1,110 @@
-# MedView Local AI Service (MONAI)
+# MedView Local AI Service (MONAI + TotalSegmentator)
 
 > **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
 
-This is the **independent** local AI inference service for MedView. It runs as a separate process from the PySide6 GUI and communicates over localhost HTTP (`/api/v1`).
+The independent AI inference service runs as a separate process from the PySide6 GUI and communicates over the local `/api/v1` HTTP API. MONAI bundle support is already scaffolded; TotalSegmentator is an optional, separate backend. AI outputs are candidate masks for review, not diagnoses.
 
-## Why a separate service
+## Architecture
 
-- Keeps MONAI/PyTorch/CUDA dependencies isolated from the GUI environment.
-- Prevents AI inference from freezing the viewer UI.
-- Allows the GUI to start/stop/monitor the service and show job progress.
-- Keeps segmentation ownership in the viewer: AI returns **candidate masks** that the user reviews/edits/approves before use.
+- `medview/` — viewer, segmentation UI, AI client/service manager.
+- `ai_service/` — FastAPI service, model registry, job manager and inference backends.
+- `shared/ai_protocol/` — request/response contracts.
+- `scripts/ai/` — separate AI environment and model-bundle setup helpers.
 
-## Architecture (current scaffold)
-
-- `medview/` — PySide6 GUI (viewer, MPR, segmentation UI, AI client/manager).
-- `ai_service/` — FastAPI service (health/system/models/jobs, threaded job manager, inference engine).
-- `shared/ai_protocol/` — Pydantic request/response contracts.
-- `scripts/` — start/stop/check helpers.
+The GUI hands off a 3D volume (NIfTI where possible, otherwise NPZ) plus a geometry manifest. Jobs run off the GUI thread. Masks return with a JSON provenance sidecar; the user confirms import and can edit the result.
 
 ## API (v1)
 
 - `GET /api/v1/health`
-- `GET /api/v1/system` (GPU/torch/MONAI availability)
+- `GET /api/v1/system` — device, PyTorch, MONAI and TotalSegmentator versions/availability
 - `GET /api/v1/models`
 - `POST /api/v1/models/{id}/load`
 - `POST /api/v1/models/{id}/unload`
-- `POST /api/v1/models/{id}/install` (best-effort MONAI bundle download; only for registered bundle IDs)
-- `POST /api/v1/jobs` (submit inference job)
+- `POST /api/v1/models/{id}/install` — registered MONAI bundles only
+- `POST /api/v1/jobs` — submit inference
 - `GET /api/v1/jobs/{id}`
 - `POST /api/v1/jobs/{id}/cancel`
 - `GET /api/v1/jobs/{id}/result`
-- `WS /api/v1/ws/jobs/{id}` (progress stream)
+- `WS /api/v1/ws/jobs/{id}` — progress stream (the GUI currently polls status)
 
-The service binds to `127.0.0.1` by default. If `MEDVIEW_AI_TOKEN` is set, requests must include `X-MedView-AI-Token` (missing/wrong token → HTTP 401). The WebSocket stream accepts the token either as the same header or as a `?token=` query parameter (rejected connections close with code 4401). `GET /api/v1/health` is always reachable without a token.
+The service binds to `127.0.0.1` by default. If `MEDVIEW_AI_TOKEN` is set, HTTP requests require `X-MedView-AI-Token` (otherwise HTTP 401); WebSocket accepts that header or `?token=` (rejected connections close with code 4401). `/health` remains public for readiness checks.
 
-When started from the GUI, MedView will prefer `.venv-ai` (if present in the project root) or the `MEDVIEW_AI_PYTHON` environment variable; otherwise it uses the current Python interpreter.
+When started from the GUI, MedView prefers `.venv-ai` or `MEDVIEW_AI_PYTHON`; otherwise it uses the current Python interpreter. Install optional model runtimes into the same Python environment that starts the service.
 
-## Volume handoff contract
+## Models currently registered
 
-The viewer exports the current 3D volume to a file (NPZ; NIfTI when SimpleITK is available) plus a JSON geometry manifest (`medview/ai/volume_export.py`).
+| Model ID | Backend | Input | Install state |
+|---|---|---|---|
+| `pipeline_test_threshold` | built-in test utility | 3D volume | available; **not AI** |
+| `spleen_ct_segmentation` | MONAI bundle | single-channel CT | bundle must be downloaded |
+| `totalsegmentator_total` | TotalSegmentator | single 3D CT | optional Python package; task weights may download on first run |
+| `totalsegmentator_total_mr` | TotalSegmentator | single 3D MR | optional Python package; task weights may download on first run |
 
-Geometry manifest includes:
-- `shape_zyx`, `spacing_zyx_mm`, `origin_xyz_mm`
-- direction cosines (`row_dir_xyz`, `col_dir_xyz`, `slice_dir_xyz`)
-- `space` (LPS), orientation label
-- UIDs (`study/series/frame_of_reference/source SOP UIDs`)
-- rescale slope/intercept/modality
+The TotalSegmentator entries use upstream task `total` or `total_mr`; CT/MR mismatch is rejected when modality is present. The label map is read from the installed package/task metadata, not copied into MedView. Other TotalSegmentator tasks can be added after their modality, license, output and import behavior are reviewed.
 
-The service validates input shape against the manifest before inference and saves a mask + metadata sidecar. The viewer imports the mask only after user confirmation and keeps it editable.
+The MONAI registry currently includes the spleen bundle target. Bundle configs and labels remain authoritative; support for a named bundle does not mean its weights are installed or that every bundle's workflow has been validated with MedView.
 
-## Running locally (development)
+## Setup
 
-### 1. GUI environment (existing)
+### GUI environment
+
 ```bash
 python -m pip install -r requirements.txt
 python run.py
 ```
 
-### 2. AI service environment (separate, recommended)
+### Separate AI environment (recommended)
 
-The easiest way is the setup script, which creates a dedicated `.venv-ai` and installs the AI service dependencies + PyTorch + MONAI + SimpleITK.
+The default script installs the service dependencies, SimpleITK, a selected PyTorch build and MONAI. TotalSegmentator is deliberately optional because it adds nnU-Net dependencies and downloads its model weights separately.
 
-**Windows (RTX 4050 / NVIDIA CUDA — recommended default):**
-```bat
-scripts\ai\setup_ai_env_windows.cmd
-```
-Or PowerShell:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\ai\setup_ai_env_windows.ps1 -Torch cuda121
-```
+**Install both MONAI and TotalSegmentator:**
 
-**CPU-only (no NVIDIA GPU):**
-```bat
-python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cpu
-```
-
-**Linux/macOS:**
 ```bash
-./scripts/ai/setup_ai_env.sh
-# or: python3 scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
 ```
 
-**Manual install (if you prefer):**
-```bash
-python -m venv .venv-ai
-# activate the venv, then:
-python -m pip install -U pip
-python -m pip install -r ai_service/requirements.txt
-python -m pip install SimpleITK
-# Install PyTorch matching your machine (pick ONE):
-#   CUDA 12.1 (common for RTX 40-series):
-python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-#   CPU only:
-# python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -U monai
-```
+- Windows CMD: `scripts\ai\setup_ai_env_windows.cmd --torch cuda121 --with-totalsegmentator`
+- Windows PowerShell: `powershell -ExecutionPolicy Bypass -File .\scripts\ai\setup_ai_env_windows.ps1 -Torch cuda121 -WithTotalSegmentator`
+- CPU-only: `python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cpu --with-totalsegmentator`
 
-Check status:
-```bash
-python scripts/ai/check_gpu.py
-```
+If `.venv-ai` already exists, activate it and install with `python -m pip install TotalSegmentator`, then restart the service. Verify the selected environment with `python scripts/ai/check_gpu.py` and the AI tab's service status. If installation changes the PyTorch build, verify CUDA again and reinstall the matching PyTorch wheel as needed.
 
 Start the service:
+
 ```bash
-python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765
+.venv-ai/bin/python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765
+# Windows: .venv-ai\Scripts\python.exe scripts\ai\start_ai_service.py --host 127.0.0.1 --port 8765
 ```
 
-Stop:
+### Install the MONAI spleen bundle
+
+In the AI environment:
+
 ```bash
-python scripts/ai/stop_ai_service.py
+.venv-ai/bin/python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
 ```
 
-## Built-in models / current status
+The GUI can also download this registered MONAI bundle. The TotalSegmentator package is installed with pip, not with the MONAI-bundle install button; upstream model weights are fetched on first inference.
 
-- `pipeline_test_threshold` — **dev-only** non-AI threshold pipeline used to validate the full GUI↔service↔mask-import workflow. It is not a clinical model.
-- `spleen_ct_segmentation` — MONAI bundle target (bundle id `spleen_ct_segmentation`). **Not installed by default**.
+## TotalSegmentator runtime, output and privacy
 
-To install the spleen bundle (in the activated AI env, with MONAI installed):
-```bash
-python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
-```
-Or from the GUI: Segmentation > AI tab > select `spleen_ct_segmentation` > **Install Selected Bundle**.
+- MedView runs the upstream CLI as a child process using the AI service's own Python interpreter. This allows job cancellation to terminate inference; output and logs are kept under that job's results directory.
+- The service uses `--ml` to request a single multilabel NIfTI file. It validates label IDs against the installed task map and restores output to the input physical grid with nearest-neighbor resampling if needed.
+- The GUI's **Fast mode** checkbox is available for TotalSegmentator only. It selects the upstream lower-resolution mode; it is off by default. CPU inference can be slow, especially at the default resolution. Optional API parameters are `fast` (boolean), `roi_subset` (list of task class names) and `nr_thr_saving` (1–16).
+- For non-NIfTI 3D inputs, the service stages a NIfTI copy using SimpleITK. It never invokes a shell with user-supplied arguments.
+- TotalSegmentator's upstream package enables anonymous usage statistics by default. MedView creates a service-owned config under `<models_dir>/_totalsegmentator` and disables that setting by default. To explicitly opt in, set `MEDVIEW_AI_TOTALSEG_USAGE_STATS=1` in the service environment before starting it. MedView does not send the image volume to the statistics endpoint.
+- Model weights may be downloaded from upstream on first use; plan for network access and disk space. The download itself is distinct from inference.
 
-Verify the bundle downloaded into the service models directory (default: `%USERPROFILE%\.medview_ai\models\spleen_ct_segmentation\` on Windows, or `~/.medview_ai/models/spleen_ct_segmentation/` on Linux/mac) and that its config/label mapping comes from the official MONAI bundle metadata (do not guess). You can see the active models directory in the app via **AI Service > Check AI Service Status** or the AI tab log.
+## Geometry and volume handoff
 
-## GUI usage (AI tab in Segmentation)
+The viewer exports the current volume to NIfTI when SimpleITK is available, otherwise NPZ, plus a JSON manifest (`medview/ai/volume_export.py`). The manifest includes `shape_zyx`, spacing/origin, axis directions, modality, rescale values and pseudonymous DICOM UID fingerprints (not patient name/ID). The service checks input shape against the manifest, and TotalSegmentator checks task modality and output geometry before returning a mask.
 
-1. Open a CT series and open **Segmentation**.
-2. Go to the **AI** tab.
-3. Click **Start Service** (or start it manually with `scripts/ai/start_ai_service.py`).
-4. Click **Refresh Models**, select a model, and (optionally) **Load Selected Model**.
-5. Click **Run AI Segmentation**. The job runs in the background (GUI stays responsive).
-6. When complete, click **Import Result to Mask**. The mask is imported only after confirmation and remains editable.
+The viewer imports a mask only after user confirmation. Upstream labels are applied to segment names when available; imported AI masks are marked `AUTOMATIC` in provenance and remain editable.
 
-## Safety / validation notes
+## Safety and validation notes
 
-- AI outputs are candidate segmentations and require human review.
-- The service validates volume shape against the geometry manifest before producing results.
-- Do not use the dev threshold pipeline for clinical decisions.
-- Real MONAI model names/configs/labels must come from official bundle metadata/config; this repo does not invent bundle weights.
-- GPU/CPU behavior, MONAI bundle compatibility, and real DICOM/NIfTI round-trips must be validated on the target machine.
-
-## Known limitations (this environment)
-
-- MONAI/PyTorch/SimpleITK may not be installed in this sandbox; only the threshold pipeline was smoke-tested here.
-- No real spleen CT bundle was downloaded/validated in this environment.
-- NIfTI export uses SimpleITK when available; otherwise NPZ is used for the local service handoff.
-- WebSocket progress is available, but the GUI currently polls job status.
+- TotalSegmentator's upstream project states that it is not a medical device and is not intended for clinical use. MedView likewise treats all model output as a candidate for human review; this integration is not clinically validated.
+- The development threshold pipeline is not AI and must not be used for clinical decisions.
+- MONAI bundle preprocessing, output semantics and licenses are bundle-specific. Do not infer them from the model name.
+- Tests use synthetic volumes and a fake TotalSegmentator CLI to verify routing, geometry, labels, telemetry defaults and cancellation. MONAI, PyTorch, TotalSegmentator and real weights are not installed in the development sandbox, so real-model inference still needs validation in the target AI environment.
+- Full MR multi-sequence bundles (for example, models requiring four aligned MRI channels) are not exposed through the current single-volume UI.

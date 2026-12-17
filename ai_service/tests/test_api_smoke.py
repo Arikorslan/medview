@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from ai_service.main import create_app
+from ai_service.config import load_config
 from medview.ai.volume_export import export_volume_for_ai
 
 
@@ -45,6 +46,17 @@ def _export_synthetic(tmp_path: Path):
     return vol, export
 
 
+def test_models_directory_defaults_under_data_dir_and_respects_override(tmp_path: Path, monkeypatch):
+    data_dir = tmp_path / "service-data"
+    monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MEDVIEW_AI_MODELS_DIR", raising=False)
+    assert load_config().models_dir == (data_dir / "models").resolve()
+
+    custom_dir = tmp_path / "custom-models"
+    monkeypatch.setenv("MEDVIEW_AI_MODELS_DIR", str(custom_dir))
+    assert load_config().models_dir == custom_dir.resolve()
+
+
 def test_health_and_models(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(tmp_path / "data"))
     app = create_app()
@@ -63,6 +75,11 @@ def test_health_and_models(tmp_path: Path, monkeypatch):
     ids = [m["id"] for m in r.json()["models"]]
     assert "pipeline_test_threshold" in ids
     assert "spleen_ct_segmentation" in ids
+    assert "totalsegmentator_total" in ids
+    assert "totalsegmentator_total_mr" in ids
+    records = {m["id"]: m for m in r.json()["models"]}
+    assert records["totalsegmentator_total"]["backend"] == "totalsegmentator"
+    assert records["totalsegmentator_total"]["task_id"] == "total"
 
 
 def test_threshold_job_end_to_end(tmp_path: Path, monkeypatch):
@@ -133,6 +150,73 @@ def test_install_bundle_without_monai_reports_clear_error(tmp_path: Path, monkey
     assert r.status_code in (400, 500)
     detail = r.json().get("detail", "")
     assert "monai" in detail.lower() or "bundle" in detail.lower()
+
+
+def test_totalsegmentator_install_route_explains_environment_install(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(tmp_path / "data"))
+    app = create_app()
+    client = TestClient(app)
+
+    response = client.post("/api/v1/models/totalsegmentator_total/install")
+    assert response.status_code == 400
+    assert "AI-service environment" in response.json().get("detail", "")
+
+
+def test_npy_input_is_supported_by_the_api_end_to_end(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(tmp_path / "data"))
+    vol, export = _export_synthetic(tmp_path)
+    input_path = tmp_path / "input_volume.npy"
+    np.save(input_path, vol, allow_pickle=False)
+
+    app = create_app()
+    client = TestClient(app)
+    payload = {
+        "model_id": "pipeline_test_threshold",
+        "input_path": str(input_path),
+        "geometry": export["geometry"],
+        "device": "cpu",
+        "parameters": {"lower": 100.0, "upper": 300.0},
+    }
+    response = client.post("/api/v1/jobs", json=payload)
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    for _ in range(50):
+        job = client.get(f"/api/v1/jobs/{job_id}").json()
+        if job["status"] in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.05)
+    assert job["status"] == "completed", job
+    result = client.get(f"/api/v1/jobs/{job_id}/result").json()
+    with np.load(result["mask_path"], allow_pickle=False) as data:
+        assert int(np.count_nonzero(data["volume"])) == 4 * 6 * 6
+
+
+def test_jobs_api_rejects_malformed_geometry_before_accepting_job(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(tmp_path / "data"))
+    _vol, export = _export_synthetic(tmp_path)
+    app = create_app()
+    client = TestClient(app)
+    bad_geometry = dict(export["geometry"])
+    bad_geometry["shape_zyx"] = [8, 16]
+    response = client.post("/api/v1/jobs", json={
+        "model_id": "pipeline_test_threshold",
+        "input_path": export["input_path"],
+        "geometry": bad_geometry,
+        "device": "cpu",
+        "parameters": {},
+    })
+    assert response.status_code == 422, response.text
+
+
+def test_invalid_input_size_environment_value_keeps_default_guard(monkeypatch):
+    from ai_service.api.routes.jobs import _DEFAULT_MAX_INPUT_BYTES, _max_input_bytes
+
+    monkeypatch.setenv("MEDVIEW_AI_MAX_INPUT_BYTES", "not-an-integer")
+    assert _max_input_bytes() == _DEFAULT_MAX_INPUT_BYTES
+    monkeypatch.setenv("MEDVIEW_AI_MAX_INPUT_BYTES", "0")
+    assert _max_input_bytes() == _DEFAULT_MAX_INPUT_BYTES
+    monkeypatch.setenv("MEDVIEW_AI_MAX_INPUT_BYTES", "1234")
+    assert _max_input_bytes() == 1234
 
 
 def test_threshold_alias_param(tmp_path: Path, monkeypatch):

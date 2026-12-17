@@ -7,7 +7,7 @@ from .. import notifications
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QPoint, Signal
+from PySide6.QtCore import Qt, QPoint, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QGridLayout,
@@ -16,11 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..dicom_loader import DicomImage
-from .mpr_dialog import _normalize_to_u8, _np_to_qimage, _estimate_slice_spacing
+from .mpr_dialog import _normalize_to_u8, _np_to_qimage
 from .volume_view import VolumeViewWidget
 from .body_localizer import BodyLocalizerWidget
 from ..localization import LocalizationStore
-from ..mpr.volume_geometry import geometry_from_images
+from ..volume_preparation import PreparedVolume, prepare_series_volume
 
 
 class _InteractiveSliceView(QWidget):
@@ -235,7 +235,15 @@ class _InteractiveSliceView(QWidget):
 class Slicer3DWindow(QWidget):
     """Advanced 4-panel slicer: 3x MPR + 3D volume render."""
 
-    def __init__(self, images: list[DicomImage], mask_volume: Optional[np.ndarray] = None, parent=None, standalone: bool = True):
+    def __init__(
+        self,
+        images: list[DicomImage],
+        mask_volume: Optional[np.ndarray] = None,
+        parent=None,
+        standalone: bool = True,
+        *,
+        prepared_volume: PreparedVolume | None = None,
+    ):
         if standalone:
             super().__init__(parent, Qt.WindowType.Window)
         else:
@@ -254,6 +262,19 @@ class Slicer3DWindow(QWidget):
         self._loading = False
         self.geometry = None
         self.localization = LocalizationStore()
+        self._prepared_min_max = None
+        self._volume_prepare_task = None
+        self._volume_prepare_generation = 0
+        self._mpr_refresh_task = None
+        self._mpr_pending_request = None
+        self._mpr_generation = 0
+        self._mpr_debounce_timer = QTimer(self)
+        self._mpr_debounce_timer.setSingleShot(True)
+        self._mpr_debounce_timer.setInterval(25)
+        self._mpr_debounce_timer.timeout.connect(self._start_pending_mpr_refresh)
+        self._volume_images: list[DicomImage] = []
+        self._localizer_z_positions: list[float] | None = None
+        self._closing = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -398,13 +419,63 @@ class Slicer3DWindow(QWidget):
         self.status.setStyleSheet("color: #9fb3c8; padding: 4px;")
         root.addWidget(self.status)
 
-        self._build_volume()
+        self.volume_view.volumeReady.connect(self._on_volume_ready)
+        self.volume_view.maskSurfaceReady.connect(self._on_mask_surface_ready)
+        self.volume_view.statusMessage.connect(self._on_3d_status)
+        if prepared_volume is not None:
+            self._install_prepared_volume(prepared_volume)
+        elif self.images:
+            self.status.setText("Preparing volume in the background...")
+        else:
+            self.status.setText("No input series is available.")
         self._wire()
         self._refresh_all()
-        self._init_3d()
+        if prepared_volume is not None:
+            self._init_3d()
+        elif self.images:
+            self.prepare_volume_async()
 
         self._theme = "light"
         self.apply_theme("light")
+
+    def shutdown_background(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._volume_prepare_generation += 1
+        self._mpr_generation += 1
+        self._mpr_pending_request = None
+        try:
+            self._mpr_debounce_timer.stop()
+        except Exception:
+            pass
+        handles = (self._volume_prepare_task, self._mpr_refresh_task)
+        self._volume_prepare_task = None
+        self._mpr_refresh_task = None
+        for handle in handles:
+            if handle is None:
+                continue
+            try:
+                handle.cancel()
+                from ..background import stop_thread
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        for handle in tuple(getattr(self, "_background_tasks", ()) or ()):
+            try:
+                handle.cancel()
+                from ..background import stop_thread
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        try:
+            self.volume_view.shutdown_background()
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self.shutdown_background()
+        super().closeEvent(event)
 
     def _apply_style(self) -> None:
         # Backward-compatible name.
@@ -574,65 +645,143 @@ class Slicer3DWindow(QWidget):
             notifications.warning(self, "Export failed", str(e))
 
     def _build_volume(self) -> None:
-        imgs = [im for im in self.images if im.modality_pixels is not None and im.modality_pixels.ndim == 2]
-        if not imgs:
-            self.status.setText("No suitable images to build a volume.")
+        """Compatibility synchronous build for already-decoded inputs."""
+        try:
+            prepared = prepare_series_volume(
+                self.images, decode_missing=False, min_slices=2
+            )
+        except Exception as exc:
+            self.status.setText(f"Volume preparation failed: {exc}")
             return
-        rows, cols = imgs[0].rows, imgs[0].cols
-        filtered = [im for im in imgs if im.rows == rows and im.cols == cols]
-        if len(filtered) < 2:
-            self.status.setText("Need at least 2 slices with same dimensions for 3D slicing.")
-            if filtered:
-                self.volume = filtered[0].modality_pixels[np.newaxis, :, :]
-            return
-        def key(im: DicomImage):
-            loc = im.slice_location if im.slice_location is not None else float("inf")
-            inst = im.instance_number if im.instance_number is not None else 10**9
-            # Multi-frame series: every frame of a file shares instance_number,
-            # so frame_index is the tie-breaker that preserves frame order.
-            fidx = int(getattr(im, "frame_index", 0) or 0)
-            return (loc, inst, fidx)
-        filtered.sort(key=key)
-        self.volume = np.stack([im.modality_pixels for im in filtered], axis=0)
-        mid = filtered[len(filtered)//2]
-        self._wc = float(mid.window_center)
-        self._ww = float(mid.window_width)
-        sp = filtered[0].pixel_spacing
-        self._spacing_row = float(sp[0]) if sp else 1.0
-        self._spacing_col = float(sp[1]) if sp else 1.0
-        sl = _estimate_slice_spacing(filtered)
-        self._slice_spacing = float(sl) if sl and sl > 0 else 1.0
+        self._install_prepared_volume(prepared)
 
-        self.wc_slider.blockSignals(True); self.ww_slider.blockSignals(True)
+    def prepare_volume_async(self):
+        """Decode/stack DICOM slices in a worker when no prepared volume exists."""
+        if self.volume is not None or self._volume_prepare_task is not None or self._closing:
+            return self._volume_prepare_task
+        from ..qt_tasks import run_background_task
+
+        self._volume_prepare_generation += 1
+        generation = self._volume_prepare_generation
+        images = list(self.images)
+
+        def work(progress=None):
+            return prepare_series_volume(
+                images, progress=progress, decode_missing=True, min_slices=2
+            )
+
+        def current() -> bool:
+            return not self._closing and generation == self._volume_prepare_generation
+
+        def ready(prepared):
+            if not current():
+                return
+            self._volume_prepare_task = None
+            self._install_prepared_volume(prepared)
+            self._refresh_all()
+            self._init_3d()
+            if prepared.decode_errors:
+                self.status.setText(
+                    f"Volume loaded with {len(prepared.decode_errors)} unreadable slice(s)."
+                )
+
+        def failed(message):
+            if current():
+                self._volume_prepare_task = None
+                self.status.setText(f"Volume preparation failed: {message}")
+
+        def cancelled():
+            if current():
+                self._volume_prepare_task = None
+                self.status.setText("Volume preparation cancelled.")
+
+        self._volume_prepare_task = run_background_task(
+            self,
+            title="Prepare 3D Slicer Volume",
+            label="Decoding and preparing the series volume...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=max(1, len(self.images)),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        return self._volume_prepare_task
+
+    def _install_prepared_volume(self, prepared: PreparedVolume) -> None:
+        """Install precomputed data and geometry on the GUI thread."""
+        # Keep display/localizer metadata aligned with the exact sorted and
+        # dimension-compatible slice stack used to build the volume.
+        self._volume_images = list(prepared.images)
+        self._localizer_z_positions = None
+        if self._volume_images:
+            def slice_z(image: DicomImage) -> float | None:
+                if getattr(image, "frame_index", 0):
+                    value = getattr(image, "slice_location", None)
+                    return float(value) if value is not None else None
+                try:
+                    ipp = getattr(image.dataset, "ImagePositionPatient", None)
+                    if ipp is not None and len(ipp) >= 3:
+                        return float(ipp[2])
+                except Exception:
+                    pass
+                value = getattr(image, "slice_location", None)
+                return float(value) if value is not None else None
+
+            first_z = slice_z(self._volume_images[0])
+            last_z = slice_z(self._volume_images[-1])
+            if first_z is not None and last_z is not None:
+                self._localizer_z_positions = [first_z, last_z]
+
+        self._prepared_min_max = (float(prepared.min_value), float(prepared.max_value))
+        self.volume = prepared.volume
+        self.geometry = prepared.geometry
+        self._spacing_row = prepared.spacing_row
+        self._spacing_col = prepared.spacing_col
+        self._slice_spacing = prepared.spacing_slice
+        mid = prepared.images[len(prepared.images) // 2]
+        self._wc = float(getattr(mid, "window_center", 40.0))
+        self._ww = float(getattr(mid, "window_width", 400.0))
+        self.wc_slider.blockSignals(True)
+        self.ww_slider.blockSignals(True)
         self.wc_slider.setValue(int(round(self._wc)))
         self.ww_slider.setValue(int(round(max(1, self._ww))))
-        self.wc_slider.blockSignals(False); self.ww_slider.blockSignals(False)
+        self.wc_slider.blockSignals(False)
+        self.ww_slider.blockSignals(False)
         self.wc_label.setText(str(int(round(self._wc))))
         self.ww_label.setText(str(int(round(self._ww))))
 
         z, y, x = self.volume.shape
-        self.axial.slider.setRange(0, z - 1); self.axial.slider.setValue(z // 2)
-        self.coronal.slider.setRange(0, y - 1); self.coronal.slider.setValue(y // 2)
-        self.sagittal.slider.setRange(0, x - 1); self.sagittal.slider.setValue(x // 2)
+        for slider, count, value in (
+            (self.axial.slider, z, z // 2),
+            (self.coronal.slider, y, y // 2),
+            (self.sagittal.slider, x, x // 2),
+        ):
+            slider.blockSignals(True)
+            slider.setRange(0, max(0, count - 1))
+            slider.setValue(value)
+            slider.blockSignals(False)
 
-        try:
-            self.geometry = geometry_from_images(filtered)
-        except Exception:
-            self.geometry = None
-
-        modality = filtered[0].modality
-        extra = ""
-        if self.geometry is not None:
-            extra = f"\nOrigin (LPS): {self.geometry.origin[0]:.1f}, {self.geometry.origin[1]:.1f}, {self.geometry.origin[2]:.1f} mm"
+        extra = (
+            f"\nOrigin (LPS): {self.geometry.origin[0]:.1f}, "
+            f"{self.geometry.origin[1]:.1f}, {self.geometry.origin[2]:.1f} mm"
+            if self.geometry is not None else ""
+        )
         self.info_text.setText(
-            f"Modality: {modality}\n"
+            f"Modality: {getattr(prepared.images[0], 'modality', '')}\n"
             f"Slices (Z): {z}\nRows (Y): {y}\nCols (X): {x}\n"
             f"Pixel spacing: {self._spacing_row:.3f} x {self._spacing_col:.3f} mm\n"
             f"Slice spacing: {self._slice_spacing:.3f} mm\n"
-            f"Volume size: {x*self._spacing_col:.1f} x {y*self._spacing_row:.1f} x {z*self._slice_spacing:.1f} mm\n"
-            f"Scalar range: {int(np.min(self.volume))} .. {int(np.max(self.volume))}" + extra
+            f"Volume size: {x*self._spacing_col:.1f} x {y*self._spacing_row:.1f} x "
+            f"{z*self._slice_spacing:.1f} mm\n"
+            f"Scalar range: {prepared.min_value:.1f} .. {prepared.max_value:.1f}" + extra
         )
-        self.status.setText(f"Volume loaded: {z}x{y}x{x}. Spacing-aware MPR active. Drag crosshairs in any MPR view.")
+        self.status.setText(
+            f"Volume loaded: {z}x{y}x{x}. Spacing-aware MPR active. "
+            "Drag crosshairs in any MPR view."
+        )
 
     def _wire(self) -> None:
         self.axial.slider.valueChanged.connect(self._refresh_all)
@@ -750,96 +899,210 @@ class Slicer3DWindow(QWidget):
         self.sagittal.slider.setValue(x//2)
 
     def _refresh_all(self) -> None:
-        if self.volume is None:
+        """Queue a debounced MPR refresh; array projection runs off the GUI thread."""
+        if self.volume is None or self._closing:
             return
-        z, y, x = self.volume.shape
+        volume = self.volume
+        z, y, x = volume.shape
+        if min(z, y, x) <= 0:
+            return
         zi = min(max(0, self.axial.slider.value()), z - 1)
         yi = min(max(0, self.coronal.slider.value()), y - 1)
         xi = min(max(0, self.sagittal.slider.value()), x - 1)
+        mode = self.mode_combo.currentText()
+        slab = int(self.slab_spin.value())
+        self._mpr_generation += 1
+        self._mpr_pending_request = {
+            "generation": self._mpr_generation,
+            "volume": volume,
+            "indices": (zi, yi, xi),
+            "mode": mode,
+            "slab": slab,
+            "wc": float(self._wc),
+            "ww": float(self._ww),
+            "spacing": (
+                float(self._spacing_col), float(self._spacing_row),
+                float(self._slice_spacing),
+            ),
+        }
+
         try:
             self._update_coord_label()
         except Exception:
             pass
-        # Update body localizer with current slice level
         try:
-            if hasattr(self, 'body_localizer') and self.images:
-                mid = self.images[min(len(self.images)-1, zi)]
+            if self._volume_images:
+                mid = self._volume_images[min(len(self._volume_images) - 1, zi)]
                 desc_text = " ".join([
-                    getattr(mid, 'series_description', '') or '',
-                    getattr(mid, 'study_description', '') or '',
-                    str(getattr(getattr(mid, 'dataset', None), 'ProtocolName', '') or ''),
+                    getattr(mid, "series_description", "") or "",
+                    getattr(mid, "study_description", "") or "",
+                    str(getattr(getattr(mid, "dataset", None), "ProtocolName", "") or ""),
                 ]).strip()
-                body_part = getattr(mid, 'body_part_examined', '') or str(getattr(getattr(mid, 'dataset', None), 'BodyPartExamined', '') or '')
-                z_positions = None
-                if len(self.images) > 1:
-                    z_positions = []
-                    for im in self.images:
-                        zv = None
-                        if getattr(im, 'frame_index', 0):
-                            # Multi-frame: the dataset IPP is shared, use the
-                            # per-frame position instead.
-                            zv = im.slice_location
-                        else:
-                            try:
-                                ipp = getattr(im.dataset, 'ImagePositionPatient', None)
-                                if ipp is not None and len(ipp) >= 3:
-                                    zv = float(ipp[2])
-                            except Exception:
-                                zv = None
-                            if zv is None and im.slice_location is not None:
-                                zv = float(im.slice_location)
-                        if zv is None:
-                            zv = 0.0
-                        z_positions.append(float(zv))
+                body_part = getattr(mid, "body_part_examined", "") or str(
+                    getattr(getattr(mid, "dataset", None), "BodyPartExamined", "") or ""
+                )
                 self.body_localizer.set_scan(
                     body_part=body_part,
                     description=desc_text,
-                    modality=getattr(mid, 'modality', '') or '',
+                    modality=getattr(mid, "modality", "") or "",
                     slice_index=zi,
                     slice_count=z,
-                    z_positions=z_positions,
+                    z_positions=self._localizer_z_positions,
                 )
         except Exception:
             pass
+        self._mpr_debounce_timer.start()
 
-        mode = self.mode_combo.currentText()
-        slab = int(self.slab_spin.value())
-        half = max(0, slab // 2)
+    def _start_pending_mpr_refresh(self) -> None:
+        request = self._mpr_pending_request
+        if request is None or self._closing:
+            return
+        if self._mpr_refresh_task is not None:
+            try:
+                self._mpr_refresh_task.cancel()
+            except Exception:
+                pass
+            return
 
-        def project(arr2d_stack: np.ndarray) -> np.ndarray:
-            if arr2d_stack.shape[0] == 1 or mode == "MPR":
-                return arr2d_stack[arr2d_stack.shape[0] // 2]
-            if mode == "MIP":
-                return np.max(arr2d_stack, axis=0)
-            if mode == "MinIP":
-                return np.min(arr2d_stack, axis=0)
-            return np.mean(arr2d_stack, axis=0)
+        from ..qt_tasks import run_background_task
 
-        z0 = max(0, zi - half); z1 = min(z, zi + half + 1)
-        axial = project(self.volume[z0:z1, :, :])
-        y0 = max(0, yi - half); y1 = min(y, yi + half + 1)
-        coronal = project(np.transpose(self.volume[::-1, y0:y1, :], (1, 0, 2)))
-        x0 = max(0, xi - half); x1 = min(x, xi + half + 1)
-        sagittal = project(np.transpose(self.volume[::-1, :, x0:x1], (2, 0, 1)))
+        self._mpr_pending_request = None
+        generation = request["generation"]
+        volume = request["volume"]
+        zi, yi, xi = request["indices"]
+        mode = request["mode"]
+        slab = request["slab"]
+        wc = request["wc"]
+        ww = request["ww"]
+        spacing_col, spacing_row, slice_spacing = request["spacing"]
+        scale_image = self._scale_image
+        handle_ref = {}
 
-        axial_img = self._scale_image(_np_to_qimage(_normalize_to_u8(axial, self._wc, self._ww)), self._spacing_col, self._spacing_row)
-        axial_cx = int(round(xi * (axial_img.width() / max(1, axial.shape[1]))))
-        axial_cy = int(round(yi * (axial_img.height() / max(1, axial.shape[0]))))
-        self.axial.set_image(axial_img, axial_cx, axial_cy, f"Slice {zi + 1}/{z}  {mode} slab={slab}", f"Z={zi+1}")
-        self.axial.index_label.setText(f"{zi+1} / {z}")
+        def clear_handle() -> None:
+            handle = handle_ref.get("handle")
+            if self._mpr_refresh_task is handle:
+                self._mpr_refresh_task = None
 
-        coronal_img = self._scale_image(_np_to_qimage(_normalize_to_u8(coronal, self._wc, self._ww)), self._spacing_col, self._slice_spacing)
-        cor_cx = int(round(xi * (coronal_img.width() / max(1, coronal.shape[1]))))
-        zi_display = (z - 1 - zi)
-        cor_cy = int(round(zi_display * (coronal_img.height() / max(1, coronal.shape[0]))))
-        self.coronal.set_image(coronal_img, cor_cx, cor_cy, f"Row {yi + 1}/{y}  {mode} slab={slab}", f"Y={yi+1}")
-        self.coronal.index_label.setText(f"{yi+1} / {y}")
+        def current() -> bool:
+            return not self._closing and generation == self._mpr_generation
 
-        sagittal_img = self._scale_image(_np_to_qimage(_normalize_to_u8(sagittal, self._wc, self._ww)), self._spacing_row, self._slice_spacing)
-        sag_cx = int(round(yi * (sagittal_img.width() / max(1, sagittal.shape[1]))))
-        sag_cy = int(round(zi_display * (sagittal_img.height() / max(1, sagittal.shape[0]))))
-        self.sagittal.set_image(sagittal_img, sag_cx, sag_cy, f"Col {xi + 1}/{x}  {mode} slab={slab}", f"X={xi+1}")
-        self.sagittal.index_label.setText(f"{xi+1} / {x}")
+        def work(progress=None):
+            z, y, x = volume.shape
+            half = max(0, slab // 2)
+
+            def project(stack: np.ndarray) -> np.ndarray:
+                if stack.shape[0] == 1 or mode == "MPR":
+                    return stack[stack.shape[0] // 2]
+                if mode == "MIP":
+                    return np.max(stack, axis=0)
+                if mode == "MinIP":
+                    return np.min(stack, axis=0)
+                return np.mean(stack, axis=0)
+
+            z0, z1 = max(0, zi - half), min(z, zi + half + 1)
+            axial = project(volume[z0:z1, :, :])
+            y0, y1 = max(0, yi - half), min(y, yi + half + 1)
+            coronal = project(np.transpose(volume[::-1, y0:y1, :], (1, 0, 2)))
+            x0, x1 = max(0, xi - half), min(x, xi + half + 1)
+            sagittal = project(np.transpose(volume[::-1, :, x0:x1], (2, 0, 1)))
+
+            if progress:
+                progress(1, 3, "Preparing axial MPR...")
+            axial_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(axial, wc, ww)),
+                spacing_col, spacing_row,
+            )
+            if progress:
+                progress(2, 3, "Preparing coronal MPR...")
+            coronal_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(coronal, wc, ww)),
+                spacing_col, slice_spacing,
+            )
+            if progress:
+                progress(3, 3, "Preparing sagittal MPR...")
+            sagittal_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(sagittal, wc, ww)),
+                spacing_row, slice_spacing,
+            )
+            return {
+                "axial": axial_img,
+                "coronal": coronal_img,
+                "sagittal": sagittal_img,
+                "shapes": (axial.shape, coronal.shape, sagittal.shape),
+                "indices": (zi, yi, xi),
+                "volume_shape": (z, y, x),
+                "mode": mode,
+                "slab": slab,
+            }
+
+        def ready(result) -> None:
+            clear_handle()
+            if current():
+                try:
+                    zi_result, yi_result, xi_result = result["indices"]
+                    z_result, y_result, x_result = result["volume_shape"]
+                    axial_shape, coronal_shape, sagittal_shape = result["shapes"]
+                    axial_img = result["axial"]
+                    coronal_img = result["coronal"]
+                    sagittal_img = result["sagittal"]
+                    self.axial.set_image(
+                        axial_img,
+                        int(round(xi_result * axial_img.width() / max(1, axial_shape[1]))),
+                        int(round(yi_result * axial_img.height() / max(1, axial_shape[0]))),
+                        f"Slice {zi_result + 1}/{z_result}  {result['mode']} slab={result['slab']}",
+                        f"Z={zi_result + 1}",
+                    )
+                    zi_display = z_result - 1 - zi_result
+                    self.coronal.set_image(
+                        coronal_img,
+                        int(round(xi_result * coronal_img.width() / max(1, coronal_shape[1]))),
+                        int(round(zi_display * coronal_img.height() / max(1, coronal_shape[0]))),
+                        f"Row {yi_result + 1}/{y_result}  {result['mode']} slab={result['slab']}",
+                        f"Y={yi_result + 1}",
+                    )
+                    self.sagittal.set_image(
+                        sagittal_img,
+                        int(round(yi_result * sagittal_img.width() / max(1, sagittal_shape[1]))),
+                        int(round(zi_display * sagittal_img.height() / max(1, sagittal_shape[0]))),
+                        f"Col {xi_result + 1}/{x_result}  {result['mode']} slab={result['slab']}",
+                        f"X={xi_result + 1}",
+                    )
+                    self.axial.index_label.setText(f"{zi_result + 1} / {z_result}")
+                    self.coronal.index_label.setText(f"{yi_result + 1} / {y_result}")
+                    self.sagittal.index_label.setText(f"{xi_result + 1} / {x_result}")
+                except Exception as exc:
+                    self.status.setText(f"MPR display update failed: {exc}")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        def failed(message: str) -> None:
+            clear_handle()
+            if current():
+                self.status.setText(f"MPR refresh failed: {message}")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        def cancelled() -> None:
+            clear_handle()
+            if current() and self._mpr_pending_request is None:
+                self.status.setText("MPR refresh cancelled; showing the previous view.")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        self._mpr_refresh_task = run_background_task(
+            self,
+            title="Refresh 3D Slicer MPR",
+            label="Preparing multiplanar views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=3,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=500,
+        )
+        handle_ref["handle"] = self._mpr_refresh_task
 
     def _scale_image(self, img: QImage, scale_x: float, scale_y: float) -> QImage:
         if scale_x <= 0 or scale_y <= 0:
@@ -857,19 +1120,49 @@ class Slicer3DWindow(QWidget):
         if self.volume is None:
             return
         spacing = (self._spacing_col, self._spacing_row, self._slice_spacing)
-        self.volume_view.set_volume(self.volume, spacing_xyz=spacing)
+        self.volume_view.set_volume_async(
+            self.volume,
+            spacing_xyz=spacing,
+            scalar_range=self._prepared_min_max,
+        )
+        if not self.volume_view._vtk_ok:
+            self.status.setText("MPR ready; VTK is unavailable for 3D volume rendering.")
+            if self.mask_volume is not None:
+                self.seg_info.setText("Mask loaded; 3D surface rendering requires VTK.")
+
+    def _on_volume_ready(self) -> None:
+        if self._closing:
+            return
         if self.mask_volume is not None:
             self.set_mask(self.mask_volume)
 
+    def _on_3d_status(self, text: str) -> None:
+        if not self._closing and text:
+            self.status.setText(str(text))
+
+    def _on_mask_surface_ready(self, voxels: int) -> None:
+        if self._closing:
+            return
+        volume_mm3 = int(voxels) * self._spacing_col * self._spacing_row * self._slice_spacing
+        self.seg_info.setText(
+            f"Mask loaded.\nVoxels: {int(voxels)}\n"
+            f"Approx volume: {volume_mm3/1000.0:.2f} cm³ ({volume_mm3:.0f} mm³)"
+        )
+
     def set_mask(self, mask_volume: np.ndarray) -> None:
         self.mask_volume = mask_volume
+        if self.volume is None:
+            self.seg_info.setText("Mask received; waiting for 3D volume preparation.")
+            return
         spacing = (self._spacing_col, self._spacing_row, self._slice_spacing)
-        if self.volume is not None:
-            self.volume_view.set_mask_surface(mask_volume, spacing_xyz=spacing, color=(0.25, 0.55, 1.0), opacity=0.35)
-            voxels = int(np.count_nonzero(mask_volume))
-            # approximate volume
-            vol_mm3 = voxels * self._spacing_col * self._spacing_row * self._slice_spacing
-            self.seg_info.setText(f"Mask loaded.\nVoxels: {voxels}\nApprox volume: {vol_mm3/1000.0:.2f} cm³ ({vol_mm3:.0f} mm³)")
+        self.seg_info.setText("Updating 3D segmentation surface...")
+        self.volume_view.set_mask_surface_async(
+            mask_volume,
+            spacing_xyz=spacing,
+            color=(0.25, 0.55, 1.0),
+            opacity=0.35,
+            snapshot_in_worker=True,
+        )
 
     def clear_mask(self) -> None:
         self.mask_volume = None

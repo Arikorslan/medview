@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QVBoxLayout,
@@ -26,17 +26,32 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 
-from ..dicom_loader import DicomImage
+from ..dicom_loader import DicomImage, apply_window_level_array
+from ..volume_preparation import PreparedVolume, prepare_series_volume
 
 
-def _normalize_to_u8(volume_slice: np.ndarray, wc: float, ww: float) -> np.ndarray:
-    ww = max(1.0, float(ww))
-    wc = float(wc)
-    lo = wc - ww / 2.0
-    hi = wc + ww / 2.0
-    out = np.clip(volume_slice, lo, hi)
-    out = (out - lo) / (hi - lo) * 255.0
-    return np.ascontiguousarray(out.astype(np.uint8))
+def _normalize_to_u8(
+    volume_slice: np.ndarray,
+    wc: float,
+    ww: float,
+    *,
+    photometric: str = "MONOCHROME2",
+    invert: bool = False,
+    voi_lut_function: str = "LINEAR",
+    dataset=None,
+    use_voi_lut: bool = False,
+) -> np.ndarray:
+    """DICOM-consistent grayscale normalization shared with the native view."""
+    return apply_window_level_array(
+        volume_slice,
+        wc,
+        ww,
+        photometric=photometric,
+        invert=invert,
+        voi_lut_function=voi_lut_function,
+        dataset=dataset,
+        use_voi_lut=use_voi_lut,
+    )
 
 
 def _np_to_qimage(arr_u8: np.ndarray) -> QImage:
@@ -319,13 +334,31 @@ class MPRDialog(QWidget):
         self.setWindowTitle("MPR (Multi-Planar Reconstruction)")
         self.resize(1300, 860)
 
-        self.images = images
+        self.images = list(images)
         self.volume: Optional[np.ndarray] = None
+        self.geometry = None
+        self._volume_images: list[DicomImage] = []
         self._wc = 40.0
         self._ww = 400.0
         self._spacing_row = 1.0
         self._spacing_col = 1.0
         self._slice_spacing = 1.0
+        self._photometric = "MONOCHROME2"
+        self._voi_lut_function = "LINEAR"
+        self._display_dataset = None
+        self._default_wc = 40.0
+        self._default_ww = 400.0
+        self._use_voi_lut = False
+        self._volume_prepare_task = None
+        self._volume_prepare_generation = 0
+        self._mpr_refresh_task = None
+        self._mpr_pending_request = None
+        self._mpr_generation = 0
+        self._closing = False
+        self._mpr_debounce_timer = QTimer(self)
+        self._mpr_debounce_timer.setSingleShot(True)
+        self._mpr_debounce_timer.setInterval(25)
+        self._mpr_debounce_timer.timeout.connect(self._start_pending_mpr_refresh)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -397,44 +430,90 @@ class MPRDialog(QWidget):
         self.status.setStyleSheet("color: #9aa3af; padding: 4px;")
         layout.addWidget(self.status)
 
-        self._build_volume()
         self._wire()
-        self._refresh_all()
+        if self.images:
+            self.status.setText("Preparing MPR volume in the background...")
+            self.prepare_volume_async()
+        else:
+            self.status.setText("No input series is available for MPR.")
 
     def _build_volume(self) -> None:
-        imgs = [im for im in self.images if im.modality_pixels is not None and im.modality_pixels.ndim == 2]
-        if not imgs:
-            self.status.setText("No suitable images to build a volume.")
+        """Synchronous compatibility path for already-decoded inputs."""
+        try:
+            prepared = prepare_series_volume(
+                self.images, decode_missing=False, min_slices=2
+            )
+        except Exception as exc:
+            self.status.setText(f"MPR volume unavailable: {exc}")
             return
+        self._install_prepared_volume(prepared)
 
-        # Ensure consistent shape
-        rows, cols = imgs[0].rows, imgs[0].cols
-        filtered = [im for im in imgs if im.rows == rows and im.cols == cols]
-        if len(filtered) < 2:
-            self.status.setText("Need at least 2 slices with the same dimensions for MPR.")
-            if filtered:
-                self.volume = filtered[0].modality_pixels[np.newaxis, :, :]
-            return
+    def prepare_volume_async(self):
+        """Decode and stack DICOM slices without blocking the MPR dialog."""
+        if self.volume is not None or self._volume_prepare_task is not None or self._closing:
+            return self._volume_prepare_task
+        from ..qt_tasks import run_background_task
 
-        # Sort by slice location / instance number
-        def key(im: DicomImage):
-            loc = im.slice_location if im.slice_location is not None else float("inf")
-            inst = im.instance_number if im.instance_number is not None else 10**9
-            # Multi-frame files share InstanceNumber across frames; frame_index
-            # preserves the native frame order as the tiebreaker.
-            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
+        self._volume_prepare_generation += 1
+        generation = self._volume_prepare_generation
+        images = list(self.images)
 
-        filtered.sort(key=key)
-        self.volume = np.stack([im.modality_pixels for im in filtered], axis=0)  # (Z, Y, X)
-        self._wc = float(filtered[len(filtered) // 2].window_center)
-        self._ww = float(filtered[len(filtered) // 2].window_width)
+        def work(progress=None):
+            return prepare_series_volume(
+                images, progress=progress, decode_missing=True, min_slices=2
+            )
 
-        # Spacing
-        sp = filtered[0].pixel_spacing
-        self._spacing_row = float(sp[0]) if sp else 1.0
-        self._spacing_col = float(sp[1]) if sp else 1.0
-        sl = _estimate_slice_spacing(filtered)
-        self._slice_spacing = float(sl) if sl and sl > 0 else 1.0
+        def current() -> bool:
+            return not self._closing and generation == self._volume_prepare_generation
+
+        def ready(prepared):
+            if not current():
+                return
+            self._volume_prepare_task = None
+            self._install_prepared_volume(prepared)
+            self._refresh_all()
+
+        def failed(message):
+            if current():
+                self._volume_prepare_task = None
+                self.status.setText(f"MPR volume preparation failed: {message}")
+
+        def cancelled():
+            if current():
+                self._volume_prepare_task = None
+                self.status.setText("MPR volume preparation cancelled.")
+
+        self._volume_prepare_task = run_background_task(
+            self,
+            title="Prepare MPR Volume",
+            label="Decoding slices and preparing orthogonal views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=max(1, len(images)),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        return self._volume_prepare_task
+
+    def _install_prepared_volume(self, prepared: PreparedVolume) -> None:
+        self._volume_images = list(prepared.images)
+        self.geometry = prepared.geometry
+        self.volume = np.asarray(prepared.volume, dtype=np.float32)
+        self._wc = float(getattr(prepared.images[len(prepared.images) // 2], "window_center", 40.0))
+        self._ww = float(getattr(prepared.images[len(prepared.images) // 2], "window_width", 400.0))
+        self._spacing_row = float(prepared.spacing_row)
+        self._spacing_col = float(prepared.spacing_col)
+        self._slice_spacing = float(prepared.spacing_slice)
+        display_image = prepared.images[len(prepared.images) // 2]
+        self._photometric = str(getattr(display_image, "photometric", "MONOCHROME2"))
+        self._voi_lut_function = str(getattr(display_image, "voi_lut_function", "LINEAR"))
+        self._display_dataset = getattr(display_image, "dataset", None)
+        self._default_wc = self._wc
+        self._default_ww = self._ww
+        self._use_voi_lut = bool(getattr(self._display_dataset, "VOILUTSequence", None))
 
         self.wc_slider.blockSignals(True)
         self.ww_slider.blockSignals(True)
@@ -446,20 +525,21 @@ class MPRDialog(QWidget):
         self.ww_label.setText(str(int(round(self._ww))))
 
         z, y, x = self.volume.shape
-        sp_text = f"px={self._spacing_row:.3f}x{self._spacing_col:.3f}mm"
-        sl_text = f"slice={self._slice_spacing:.3f}mm"
         self.status.setText(
-            f"Volume: {z} slices x {y} rows x {x} cols  |  {sp_text}  |  {sl_text}  |  "
-            f"Spacing-aware aspect ratio enabled (basic orthogonal MPR)."
+            f"Volume: {z} slices x {y} rows x {x} cols  |  "
+            f"px={self._spacing_row:.3f}x{self._spacing_col:.3f}mm  |  "
+            f"k-step={self._slice_spacing:.3f}mm  |  "
+            f"plane gap={self.geometry.slice_plane_spacing:.3f}mm  |  Spacing-aware MPR active."
         )
-
-        # Configure sliders
-        self.axial.slider.setRange(0, z - 1)
-        self.axial.slider.setValue(z // 2)
-        self.coronal.slider.setRange(0, y - 1)
-        self.coronal.slider.setValue(y // 2)
-        self.sagittal.slider.setRange(0, x - 1)
-        self.sagittal.slider.setValue(x // 2)
+        for slider, count, value in (
+            (self.axial.slider, z, z // 2),
+            (self.coronal.slider, y, y // 2),
+            (self.sagittal.slider, x, x // 2),
+        ):
+            slider.blockSignals(True)
+            slider.setRange(0, max(0, count - 1))
+            slider.setValue(value)
+            slider.blockSignals(False)
 
     def _wire(self) -> None:
         self.axial.slider.valueChanged.connect(self._refresh_all)
@@ -549,68 +629,229 @@ class MPRDialog(QWidget):
         self._ww = float(max(1, self.ww_slider.value()))
         self.wc_label.setText(str(int(self._wc)))
         self.ww_label.setText(str(int(self._ww)))
+        self._use_voi_lut = bool(
+            getattr(self._display_dataset, "VOILUTSequence", None)
+            and abs(self._wc - self._default_wc) <= 0.5
+            and abs(self._ww - self._default_ww) <= 0.5
+        )
         self._refresh_all()
 
     def _refresh_all(self) -> None:
-        if self.volume is None:
+        """Schedule orthogonal plane projection on a coalesced worker task."""
+        if self.volume is None or self._closing:
             return
         z, y, x = self.volume.shape
+        if min(z, y, x) <= 0:
+            return
+        self._mpr_generation += 1
+        self._mpr_pending_request = {
+            "generation": self._mpr_generation,
+            "volume": self.volume,
+            "indices": (
+                min(max(0, self.axial.slider.value()), z - 1),
+                min(max(0, self.coronal.slider.value()), y - 1),
+                min(max(0, self.sagittal.slider.value()), x - 1),
+            ),
+            "mode": self.mode_combo.currentText(),
+            "slab": int(self.slab_spin.value()),
+            "wc": float(self._wc),
+            "ww": float(self._ww),
+            "photometric": self._photometric,
+            "voi_lut_function": self._voi_lut_function,
+            "dataset": self._display_dataset,
+            "use_voi_lut": bool(self._use_voi_lut),
+            "invert": bool(self._invert) if hasattr(self, "_invert") else False,
+            "spacing": (
+                float(self._spacing_row), float(self._spacing_col),
+                float(self._slice_spacing),
+            ),
+        }
+        self._mpr_debounce_timer.start()
 
-        zi = min(max(0, self.axial.slider.value()), z - 1)
-        yi = min(max(0, self.coronal.slider.value()), y - 1)
-        xi = min(max(0, self.sagittal.slider.value()), x - 1)
+    def _start_pending_mpr_refresh(self) -> None:
+        request = self._mpr_pending_request
+        if request is None or self._closing:
+            return
+        if self._mpr_refresh_task is not None:
+            try:
+                self._mpr_refresh_task.cancel()
+            except Exception:
+                pass
+            return
 
-        mode = self.mode_combo.currentText() if hasattr(self, "mode_combo") else "MPR"
-        slab = int(self.slab_spin.value()) if hasattr(self, "slab_spin") else 1
-        half = max(0, slab // 2)
+        from ..qt_tasks import run_background_task
 
-        def project(arr2d_stack: np.ndarray) -> np.ndarray:
-            # arr2d_stack shape: (N, H, W)
-            if arr2d_stack.shape[0] == 1 or mode == "MPR":
-                return arr2d_stack[arr2d_stack.shape[0] // 2]
-            if mode == "MIP":
-                return np.max(arr2d_stack, axis=0)
-            if mode == "MinIP":
-                return np.min(arr2d_stack, axis=0)
-            # AIP/Mean
-            return np.mean(arr2d_stack, axis=0)
+        self._mpr_pending_request = None
+        generation = request["generation"]
+        volume = request["volume"]
+        zi, yi, xi = request["indices"]
+        mode = request["mode"]
+        slab = request["slab"]
+        wc = request["wc"]
+        ww = request["ww"]
+        photometric = request["photometric"]
+        voi_lut_function = request["voi_lut_function"]
+        dataset = request["dataset"]
+        use_voi_lut = request["use_voi_lut"]
+        invert = request["invert"]
+        display = {
+            "photometric": photometric,
+            "voi_lut_function": voi_lut_function,
+            "dataset": dataset,
+            "use_voi_lut": use_voi_lut,
+            "invert": invert,
+        }
+        spacing_row, spacing_col, slice_spacing = request["spacing"]
+        scale_image = self._scale_image
+        handle_ref = {}
 
-        # Axial: stack along Z
-        z0 = max(0, zi - half)
-        z1 = min(z, zi + half + 1)
-        axial = project(self.volume[z0:z1, :, :])      # (Y, X)
+        def clear_handle() -> None:
+            handle = handle_ref.get("handle")
+            if self._mpr_refresh_task is handle:
+                self._mpr_refresh_task = None
 
-        # Coronal: stack along Y (flip Z so superior is at top)
-        y0 = max(0, yi - half)
-        y1 = min(y, yi + half + 1)
-        coronal = project(np.transpose(self.volume[::-1, y0:y1, :], (1, 0, 2)))    # (slabY, Z, X) -> (Z,X)
+        def current() -> bool:
+            return not self._closing and generation == self._mpr_generation
 
-        # Sagittal: stack along X (flip Z so superior is at top)
-        x0 = max(0, xi - half)
-        x1 = min(x, xi + half + 1)
-        sagittal = project(np.transpose(self.volume[::-1, :, x0:x1], (2, 0, 1)))   # (slabX, Z, Y) -> (Z,Y)
+        def work(progress=None):
+            z, y, x = volume.shape
+            half = max(0, slab // 2)
 
-        # Axial: x horizontal, y vertical. Crosshair at (xi, yi)
-        axial_img = _np_to_qimage(_normalize_to_u8(axial, self._wc, self._ww))
-        axial_img = self._scale_image(axial_img, scale_x=self._spacing_col, scale_y=self._spacing_row)
-        axial_cx = int(round(xi * (axial_img.width() / max(1, axial.shape[1]))))
-        axial_cy = int(round(yi * (axial_img.height() / max(1, axial.shape[0]))))
-        self.axial.set_image(axial_img, axial_cx, axial_cy, f"Slice {zi + 1} / {z} | {mode} slab={slab}")
+            def project(stack: np.ndarray) -> np.ndarray:
+                if stack.shape[0] == 1 or mode == "MPR":
+                    return stack[stack.shape[0] // 2]
+                if mode == "MIP":
+                    return np.max(stack, axis=0)
+                if mode == "MinIP":
+                    return np.min(stack, axis=0)
+                return np.mean(stack, axis=0)
 
-        # Coronal: x horizontal (X), y vertical (Z, flipped so superior at top). Crosshair at (xi, zi_flipped)
-        coronal_img = _np_to_qimage(_normalize_to_u8(coronal, self._wc, self._ww))
-        coronal_img = self._scale_image(coronal_img, scale_x=self._spacing_col, scale_y=self._slice_spacing)
-        cor_cx = int(round(xi * (coronal_img.width() / max(1, coronal.shape[1]))))
-        zi_display = (z - 1 - zi)
-        cor_cy = int(round(zi_display * (coronal_img.height() / max(1, coronal.shape[0]))))
-        self.coronal.set_image(coronal_img, cor_cx, cor_cy, f"Row {yi + 1} / {y} | {mode} slab={slab}")
+            z0, z1 = max(0, zi - half), min(z, zi + half + 1)
+            axial = project(volume[z0:z1, :, :])
+            y0, y1 = max(0, yi - half), min(y, yi + half + 1)
+            coronal = project(np.transpose(volume[::-1, y0:y1, :], (1, 0, 2)))
+            x0, x1 = max(0, xi - half), min(x, xi + half + 1)
+            sagittal = project(np.transpose(volume[::-1, :, x0:x1], (2, 0, 1)))
 
-        # Sagittal: x horizontal (Y), y vertical (Z, flipped so superior at top). Crosshair at (yi, zi_flipped)
-        sagittal_img = _np_to_qimage(_normalize_to_u8(sagittal, self._wc, self._ww))
-        sagittal_img = self._scale_image(sagittal_img, scale_x=self._spacing_row, scale_y=self._slice_spacing)
-        sag_cx = int(round(yi * (sagittal_img.width() / max(1, sagittal.shape[1]))))
-        sag_cy = int(round(zi_display * (sagittal_img.height() / max(1, sagittal.shape[0]))))
-        self.sagittal.set_image(sagittal_img, sag_cx, sag_cy, f"Col {xi + 1} / {x} | {mode} slab={slab}")
+            if progress:
+                progress(1, 3, "Preparing axial MPR...")
+            axial_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(axial, wc, ww, **display)),
+                scale_x=spacing_col, scale_y=spacing_row,
+            )
+            if progress:
+                progress(2, 3, "Preparing coronal MPR...")
+            coronal_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(coronal, wc, ww, **display)),
+                scale_x=spacing_col, scale_y=slice_spacing,
+            )
+            if progress:
+                progress(3, 3, "Preparing sagittal MPR...")
+            sagittal_img = scale_image(
+                _np_to_qimage(_normalize_to_u8(sagittal, wc, ww, **display)),
+                scale_x=spacing_row, scale_y=slice_spacing,
+            )
+            return {
+                "images": (axial_img, coronal_img, sagittal_img),
+                "shapes": (axial.shape, coronal.shape, sagittal.shape),
+                "indices": (zi, yi, xi),
+                "volume_shape": (z, y, x),
+                "mode": mode,
+                "slab": slab,
+            }
+
+        def ready(result):
+            clear_handle()
+            if current():
+                try:
+                    zi_result, yi_result, xi_result = result["indices"]
+                    z_result, y_result, x_result = result["volume_shape"]
+                    axial_shape, coronal_shape, sagittal_shape = result["shapes"]
+                    axial_img, coronal_img, sagittal_img = result["images"]
+                    mode_text = result["mode"]
+                    slab_count = result["slab"]
+                    self.axial.set_image(
+                        axial_img,
+                        int(round(xi_result * axial_img.width() / max(1, axial_shape[1]))),
+                        int(round(yi_result * axial_img.height() / max(1, axial_shape[0]))),
+                        f"Slice {zi_result + 1} / {z_result} | {mode_text} slab={slab_count}",
+                    )
+                    zi_display = z_result - 1 - zi_result
+                    self.coronal.set_image(
+                        coronal_img,
+                        int(round(xi_result * coronal_img.width() / max(1, coronal_shape[1]))),
+                        int(round(zi_display * coronal_img.height() / max(1, coronal_shape[0]))),
+                        f"Row {yi_result + 1} / {y_result} | {mode_text} slab={slab_count}",
+                    )
+                    self.sagittal.set_image(
+                        sagittal_img,
+                        int(round(yi_result * sagittal_img.width() / max(1, sagittal_shape[1]))),
+                        int(round(zi_display * sagittal_img.height() / max(1, sagittal_shape[0]))),
+                        f"Col {xi_result + 1} / {x_result} | {mode_text} slab={slab_count}",
+                    )
+                except Exception as exc:
+                    self.status.setText(f"MPR display update failed: {exc}")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        def failed(message):
+            clear_handle()
+            if current():
+                self.status.setText(f"MPR refresh failed: {message}")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        def cancelled():
+            clear_handle()
+            if current() and self._mpr_pending_request is None:
+                self.status.setText("MPR refresh cancelled; showing the previous view.")
+            if self._mpr_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr_refresh)
+
+        self._mpr_refresh_task = run_background_task(
+            self,
+            title="Refresh MPR Views",
+            label="Preparing orthogonal multiplanar views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=3,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=500,
+        )
+        handle_ref["handle"] = self._mpr_refresh_task
+
+    def shutdown_background(self) -> None:
+        """Cancel volume and MPR workers before the dialog closes."""
+        if self._closing:
+            return
+        self._closing = True
+        self._volume_prepare_generation += 1
+        self._mpr_generation += 1
+        self._mpr_pending_request = None
+        self._mpr_debounce_timer.stop()
+        from ..background import stop_thread
+        for handle in (self._volume_prepare_task, self._mpr_refresh_task):
+            if handle is not None:
+                try:
+                    handle.cancel()
+                    stop_thread(handle.thread, timeout_ms=0)
+                except Exception:
+                    pass
+        for handle in tuple(getattr(self, "_background_tasks", ()) or ()):
+            try:
+                handle.cancel()
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        self._volume_prepare_task = None
+        self._mpr_refresh_task = None
+
+    def closeEvent(self, event) -> None:
+        self.shutdown_background()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape and self._maximized_view is not None:

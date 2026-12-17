@@ -155,14 +155,23 @@ class SegmentationModel:
         lbl = self.ensure_active()
         return (self.labels == lbl).astype(np.uint8)
 
-    def set_labels(self, labels: np.ndarray) -> None:
-        """Replace the full multi-label volume (validated, copied)."""
+    def set_labels(self, labels: np.ndarray, *, copy_data: bool = True) -> None:
+        """Replace the full multi-label volume after shape validation.
+
+        By default the model owns a defensive copy. Internal worker results can
+        pass ``copy_data=False`` to transfer ownership and avoid a second
+        full-volume copy on the GUI thread; callers must not mutate that array
+        after transfer.
+        """
         arr = np.asarray(labels)
         if arr.shape != self.labels.shape:
             raise ValueError(
                 f"Label volume shape mismatch: got {arr.shape}, expected {self.labels.shape}"
             )
-        self.labels = np.array(arr, copy=True).astype(self.labels.dtype, copy=False)
+        if copy_data:
+            self.labels = np.array(arr, copy=True).astype(self.labels.dtype, copy=False)
+        else:
+            self.labels = arr.astype(self.labels.dtype, copy=False)
 
     def set_active_mask(self, mask: np.ndarray) -> None:
         lbl = self.ensure_active()
@@ -173,6 +182,12 @@ class SegmentationModel:
         self.labels[(~m) & (self.labels == lbl)] = 0
 
     def push_history(self) -> None:
+        """Legacy synchronous model-level history helper (non-GUI callers only).
+
+        SegmentationDialog's large-volume undo/redo uses its cancellable Qt
+        worker snapshot service instead. This model API remains synchronous for
+        compatibility with small/pure-model workflows and tests.
+        """
         # Store a compressed copy: full-volume label copies grow quickly
         # (512x512x300 uint8 is ~78 MB per snapshot).
         self._history.append(_compress_labels(self.labels))
@@ -216,7 +231,10 @@ class SegmentationModel:
         spacing_row = float(getattr(geometry, 'spacing_row', 1.0) or 1.0)
         spacing_col = float(getattr(geometry, 'spacing_col', 1.0) or 1.0)
         spacing_slice = float(getattr(geometry, 'spacing_slice', 1.0) or 1.0)
-        voxel_vol = spacing_row * spacing_col * spacing_slice
+        voxel_vol = float(
+            getattr(geometry, "voxel_volume_mm3", spacing_row * spacing_col * spacing_slice)
+            if geometry is not None else spacing_row * spacing_col * spacing_slice
+        )
         stats.volume_mm3 = float(count * voxel_vol)
         stats.volume_cm3 = stats.volume_mm3 / 1000.0
 
@@ -247,6 +265,16 @@ class SegmentationModel:
                 m = mask.astype(np.uint8)
                 pad = np.pad(m, 1, mode='constant', constant_values=0)
                 verts, faces, _, _ = measure.marching_cubes(pad, level=0.5, spacing=(spacing_slice, spacing_row, spacing_col))
+                if geometry is not None:
+                    # The marching-cubes vertices are in local (z,y,x) mm.
+                    # Map them through the full direction basis so tilted/sheared
+                    # slice steps contribute to the physical surface area.
+                    basis_zyx = np.column_stack([
+                        np.asarray(geometry.slice_dir, dtype=np.float64),
+                        np.asarray(geometry.col_dir, dtype=np.float64),
+                        np.asarray(geometry.row_dir, dtype=np.float64),
+                    ])
+                    verts = verts @ basis_zyx.T
                 # triangle areas
                 v0 = verts[faces[:, 0]]
                 v1 = verts[faces[:, 1]]

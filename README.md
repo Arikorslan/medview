@@ -13,6 +13,7 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - [Setup / Environment Guide](docs/SETUP_ENVIRONMENT.md) — Python/venv install, AI env setup, troubleshooting
 - [Build / Compile Guide](docs/BUILD_NUITKA.md) — Nuitka Windows EXE / Linux binary build
 - [Developer Guide](docs/DEVELOPER_GUIDE.md) — code architecture, extension points, MONAI bundle integration
+- [GUI Responsiveness](docs/RESPONSIVENESS.md) — worker-thread patterns, stale-result safeguards, validation
 - [AI Service Guide](docs/AI_SERVICE.md) — local AI sidecar setup, API, safety notes
 - [Feature Status](docs/FEATURE_STATUS.md) — feature/spec status mapping
 - [Medical-Grade Roadmap](docs/MEDICAL_GRADE_ROADMAP.md) — accuracy-critical defects and remediation status
@@ -30,7 +31,7 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
   - [MPR (Multi-Planar Reconstruction)](#mpr-multi-planar-reconstruction)
   - [Segmentation (Experimental)](#segmentation-experimental)
   - [PACS (DICOM Networking)](#pacs-dicom-networking)
-  - [Local AI Segmentation Service (MONAI, Experimental)](#local-ai-segmentation-service-monai-experimental)
+  - [Local AI Segmentation Service (Experimental)](#local-ai-segmentation-service-experimental)
 - [Project Structure](#project-structure)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
@@ -107,13 +108,17 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - C-STORE send current DICOM to PACS
 - Runs in background thread (UI stays responsive)
 
-### Local AI Segmentation Service (MONAI, Experimental)
-- Independent local FastAPI service (`ai_service/`) for AI inference (separate process/env; GUI stays responsive)
-- Viewer-side AI controls in **Segmentation > AI** tab (start/stop service, refresh models, run job, poll progress, import result)
-- File-based volume handoff (NPZ/NIfTI + JSON geometry manifest) to preserve DICOM geometry/provenance
-- Built-in `pipeline_test_threshold` dev pipeline for end-to-end validation (not AI)
-- MONAI bundle scaffold for `spleen_ct_segmentation` (requires MONAI/PyTorch + installed bundle)
+### Local AI Segmentation Service (Experimental)
+- Independent local FastAPI service (`ai_service/`) for model inference (separate process/env; GUI stays responsive)
+- Viewer-side AI controls in **Segmentation > AI** tab (start/stop service, model status, run/cancel jobs, import candidate masks)
+- File-based volume handoff (NPZ/NIfTI + geometry manifest) to preserve DICOM geometry/provenance
+- Built-in `pipeline_test_threshold` workflow for end-to-end validation (not AI)
+- MONAI bundle scaffold with `spleen_ct_segmentation` target
+- Optional TotalSegmentator backend for whole-body CT (`total`) and MR (`total_mr`) tasks; install with `--with-totalsegmentator`
+- TotalSegmentator task labels are read from upstream metadata; weights may download on first run; telemetry is disabled by default in the MedView service
 - One-command AI dependency setup scripts in `scripts/ai/`
+
+The AI integrations are experimental and not clinically validated; model outputs require human review. See the [AI Service Guide](docs/AI_SERVICE.md) for setup, privacy and limitations.
 
 See [AI Service Guide](docs/AI_SERVICE.md) for setup, API, and safety notes.
 
@@ -250,6 +255,8 @@ python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
 .venv-ai/bin/python scripts/ai/check_gpu.py
 .venv-ai/bin/python scripts/ai/start_ai_service.py
 ```
+
+To add the optional TotalSegmentator runtime, append `--with-totalsegmentator` to either setup command above. Model weights are fetched upstream on first inference; MedView disables anonymous usage statistics by default.
 
 See [docs/AI_SERVICE.md](docs/AI_SERVICE.md) for details, safety notes, and troubleshooting.
 

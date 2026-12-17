@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
+import os
 import tempfile
 import zipfile
 
+import numpy as np
 import pydicom
 
 from .dicom_loader import DicomImage, load_dicom_frames
@@ -22,6 +24,8 @@ class SeriesNode:
     description: str
     modality: str
     images: list[DicomImage] = field(default_factory=list)
+    base_description: str = ""
+    dimension_label: str = ""
 
     @property
     def label(self) -> str:
@@ -53,6 +57,190 @@ class PatientNode:
         name = self.patient_name or "Unknown patient"
         pid = self.patient_id or "—"
         return f"{name}  [{pid}]"
+
+
+def _dimension_value(image: DicomImage, dimension: str):
+    frame_meta = getattr(image, "frame_meta", None) or {}
+    dataset = getattr(image, "dataset", None)
+    if dimension == "temporal_position":
+        value = frame_meta.get("temporal_position_index")
+        if value is None:
+            value = getattr(dataset, "TemporalPositionIdentifier", None)
+    elif dimension == "echo_number":
+        value = frame_meta.get("echo_number")
+        if value is None:
+            value = getattr(dataset, "EchoNumbers", None)
+        if value is None:
+            value = getattr(dataset, "EchoNumber", None)
+    elif dimension == "echo_time":
+        value = frame_meta.get("echo_time")
+        if value is None:
+            value = getattr(dataset, "EchoTime", None)
+    elif dimension == "acquisition_number":
+        value = frame_meta.get("acquisition_number")
+        if value is None:
+            value = getattr(dataset, "AcquisitionNumber", None)
+    elif dimension == "trigger_time":
+        value = frame_meta.get("trigger_time")
+        if value is None:
+            value = getattr(dataset, "TriggerTime", None)
+    else:
+        value = None
+    if value is None:
+        return None
+    try:
+        if hasattr(value, "__iter__") and not isinstance(value, (str, bytes)):
+            values = tuple(value)
+            return tuple(round(float(item), 6) if isinstance(item, float) else str(item) for item in values)
+        if isinstance(value, bytes):
+            return value.decode(errors="replace").strip()
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (float,)):
+            return round(float(value), 6)
+        return int(value)
+    except Exception:
+        return str(value).strip()
+
+
+def _partition_acquisition_dimensions(images: list[DicomImage]):
+    """Split repeated spatial coverage only when DICOM dimensions prove it.
+
+    A varying AcquisitionNumber (or similar tag) by itself is not sufficient:
+    some scanners assign it per slice. Candidate partitions must each contain
+    one frame per plane and have strongly overlapping spatial coverage. Exact
+    coverage matches and nested/near-nested reconstructions are supported; a
+    dimension whose groups only touch at a few planes remains ambiguous and is
+    not used to split the stack.
+    """
+    groups: list[tuple[dict[str, object], list[DicomImage]]] = [({}, list(images))]
+    dimensions = (
+        "temporal_position",
+        "echo_number",
+        "echo_time",
+        "acquisition_number",
+        "trigger_time",
+    )
+
+    def plane_coordinates(members: list[DicomImage]) -> list[float] | None:
+        if not members:
+            return None
+        try:
+            from .mpr.volume_geometry import (
+                _explicit_image_position,
+                _image_orientation_patient,
+            )
+            from .mpr.volume_geometry import _normalize as normalize
+        except Exception:
+            return None
+        orientation = next(
+            (candidate for image in members
+             if (candidate := _image_orientation_patient(image)) is not None),
+            None,
+        )
+        if orientation is None:
+            normal = (0.0, 0.0, 1.0)
+        else:
+            normal = normalize(np.cross(orientation[:3], orientation[3:6]))
+        positions = [_explicit_image_position(image) for image in members]
+        if all(position is not None for position in positions):
+            return sorted(float(np.dot(position, normal)) for position in positions)
+        if any(position is not None for position in positions):
+            return None
+        coords: list[float] = []
+        for image in members:
+            frame_meta = getattr(image, "frame_meta", None) or {}
+            location = frame_meta.get("slice_location", getattr(image, "slice_location", None))
+            try:
+                value = float(location)
+            except Exception:
+                return None
+            if not np.isfinite(value):
+                return None
+            coords.append(value)
+        return sorted(coords)
+
+    def overlap_count(left: list[float], right: list[float], tolerance_mm: float) -> int:
+        """Count one-to-one matching slice planes in two sorted coordinate lists."""
+        left_index = right_index = matches = 0
+        while left_index < len(left) and right_index < len(right):
+            difference = left[left_index] - right[right_index]
+            if abs(difference) <= tolerance_mm:
+                matches += 1
+                left_index += 1
+                right_index += 1
+            elif difference < 0:
+                left_index += 1
+            else:
+                right_index += 1
+        return matches
+
+    def proves_repeated_coverage(parts: list[list[DicomImage]]) -> bool:
+        if len(parts) < 2 or any(len(part) < 2 for part in parts):
+            return False
+
+        # Require one frame per spatial plane within each candidate stack.
+        # DICOM decimal rounding is allowed, but duplicates inside a partition
+        # mean that another acquisition dimension is still unresolved.
+        tolerance_mm = 0.1
+        coverages: list[list[float]] = []
+        for part in parts:
+            coordinates = plane_coordinates(part)
+            if coordinates is None or len(coordinates) != len(part):
+                return False
+            coordinates = sorted(coordinates)
+            if any(
+                right - left <= tolerance_mm
+                for left, right in zip(coordinates, coordinates[1:])
+            ):
+                return False
+            coverages.append(coordinates)
+
+        # Some systems put a short reconstruction and a longer reconstruction
+        # in one SeriesInstanceUID. Requiring identical extents rejects those
+        # valid, metadata-separated stacks. Accept a nested/near-nested pair
+        # only when >=95% of the smaller stack's planes match (with at least
+        # all planes for a two-slice stack). Mere adjacency or sparse overlap
+        # is not enough to infer separate acquisitions.
+        for left_index, left in enumerate(coverages):
+            for right in coverages[left_index + 1:]:
+                smaller = min(len(left), len(right))
+                required_overlap = max(2, int(np.ceil(0.95 * smaller)))
+                if overlap_count(left, right, tolerance_mm) < required_overlap:
+                    return False
+        return True
+
+    for dimension in dimensions:
+        next_groups = []
+        for values, members in groups:
+            keys = [_dimension_value(image, dimension) for image in members]
+            if not members or any(value is None for value in keys) or len(set(keys)) <= 1:
+                next_groups.append((values, members))
+                continue
+            split: dict[object, list[DicomImage]] = {}
+            for image, key in zip(members, keys, strict=True):
+                split.setdefault(key, []).append(image)
+            parts = list(split.values())
+            if not proves_repeated_coverage(parts):
+                next_groups.append((values, members))
+                continue
+            for key, part in split.items():
+                updated = dict(values)
+                updated[dimension] = key
+                next_groups.append((updated, part))
+        groups = next_groups
+    return groups
+
+
+def _dimension_label(values: dict[str, object]) -> str:
+    names = {
+        "temporal_position": "time",
+        "echo_number": "echo",
+        "echo_time": "echo ms",
+        "acquisition_number": "acquisition",
+        "trigger_time": "trigger ms",
+    }
+    return " · ".join(f"{names.get(key, key)} {value}" for key, value in values.items())
 
 
 class SeriesManager:
@@ -125,10 +313,49 @@ class SeriesManager:
         return True
 
     def sort_all(self) -> None:
+        # Slice order must follow the ImageOrientationPatient plane normal,
+        # not simply patient Z. Split clearly identified temporal/echo/acquisition
+        # stacks so later volume preparation cannot interleave them.
+        try:
+            from .mpr.volume_geometry import sort_images_by_patient_position
+        except Exception:
+            sort_images_by_patient_position = None
         for patient in self.patients.values():
             for study in patient.studies.values():
+                base_groups: dict[str, list[SeriesNode]] = {}
                 for series in study.series.values():
-                    series.images.sort(key=_instance_sort_key)
+                    base_groups.setdefault(series.series_uid, []).append(series)
+                rebuilt: dict[str, SeriesNode] = {}
+                for base_uid, nodes in base_groups.items():
+                    images = [image for node in nodes for image in node.images]
+                    if sort_images_by_patient_position is not None:
+                        images = sort_images_by_patient_position(images)
+                    else:
+                        images.sort(key=_instance_sort_key)
+                    base_description = next(
+                        (node.base_description for node in nodes if node.base_description),
+                        nodes[0].description,
+                    )
+                    modality = nodes[0].modality
+                    partitions = _partition_acquisition_dimensions(images)
+                    for values, group_images in partitions:
+                        if sort_images_by_patient_position is not None:
+                            group_images = sort_images_by_patient_position(group_images)
+                        label = _dimension_label(values)
+                        description = base_description
+                        if label:
+                            description = f"{base_description or modality or 'Series'} · {label}"
+                        node = SeriesNode(
+                            series_uid=base_uid,
+                            description=description,
+                            modality=modality,
+                            images=list(group_images),
+                            base_description=base_description,
+                            dimension_label=label,
+                        )
+                        key = base_uid if not label else f"{base_uid}::{label}"
+                        rebuilt[key] = node
+                study.series = rebuilt
 
     def load_paths(self, paths: Iterable[str | Path], defer_pixels: bool = False) -> tuple[list[DicomImage], list[tuple[Path, str]]]:
         """Load multiple paths. Returns (loaded_images, errors).
@@ -232,43 +459,75 @@ def _looks_like_legacy_dicom(path: Path) -> bool:
     return False
 
 
-def collect_dicom_files(root: Path) -> list[Path]:
-    """Recursively collect likely DICOM files from a folder/file/zip/DICOMDIR."""
+def collect_dicom_files(
+    root: Path,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[Path]:
+    """Recursively collect likely DICOM files from a folder/file/zip/DICOMDIR.
+
+    ``progress`` is optional and may raise a cooperative cancellation
+    exception. Directory traversal is streamed instead of materializing a
+    sorted recursive glob, allowing a worker to report progress and stop
+    promptly on very large folders.
+    """
     root = Path(root)
+
+    def report(value: int, text: str, maximum: int = 0) -> None:
+        if progress is not None:
+            progress(value, maximum, text)
+
     if root.is_file():
         if root.name.lower().endswith(".zip"):
-            return _collect_from_zip(root)
+            return _collect_from_zip(root, progress=progress)
         if root.name.upper() == "DICOMDIR" or root.name.lower() == "dicomdir":
-            return _collect_from_dicomdir(root)
+            return _collect_from_dicomdir(root, progress=progress)
         return [root]
 
     files: list[Path] = []
-    # If folder contains DICOMDIR, prefer it (common for CD imports)
+    # If folder contains DICOMDIR, prefer it (common for CD imports).
     dicomdir = root / "DICOMDIR"
     if not dicomdir.exists():
-        # case-insensitive search
         for p in root.iterdir():
             if p.is_file() and p.name.lower() == "dicomdir":
                 dicomdir = p
                 break
     if dicomdir.exists():
         try:
-            files = _collect_from_dicomdir(dicomdir)
+            files = _collect_from_dicomdir(dicomdir, progress=progress)
             if files:
                 return files
         except Exception:
-            # Fall back to recursive scan
+            # Fall back to recursive scan. Task cancellation derives from
+            # BaseException so it is not swallowed by this recovery path.
             files = []
 
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and p.name.lower().endswith(".zip"):
-            files.extend(_collect_from_zip(p))
-        elif is_probably_dicom(p):
-            files.append(p)
+    inspected = 0
+    for current, dirs, names in os.walk(root):
+        dirs.sort()
+        names.sort()
+        for name in names:
+            p = Path(current) / name
+            if p.is_file() and name.lower().endswith(".zip"):
+                files.extend(_collect_from_zip(p, progress=progress))
+            elif is_probably_dicom(p):
+                files.append(p)
+            inspected += 1
+            if inspected % 25 == 0:
+                report(inspected, f"Scanning {p.name} ({inspected} files checked)")
+    files.sort()
+    report(inspected, f"Found {len(files)} DICOM file(s)")
     return files
 
 
-def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 20000, max_total_bytes: int = 2 * 1024 * 1024 * 1024) -> None:
+def _safe_extract_zip(
+    zip_path: Path,
+    extract_dir: Path,
+    *,
+    max_files: int = 20000,
+    max_total_bytes: int = 2 * 1024 * 1024 * 1024,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> None:
     """Safely extract a ZIP file, preventing zip-slip/path traversal and basic zip bombs."""
     extract_dir = Path(extract_dir).resolve()
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -278,8 +537,10 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 200
         infos = zf.infolist()
         if len(infos) > max_files:
             raise ValueError(f"ZIP contains too many entries ({len(infos)} > {max_files})")
-        for info in infos:
+        for entry_index, info in enumerate(infos, start=1):
             name = info.filename or ""
+            if progress is not None:
+                progress(entry_index - 1, max(1, len(infos)), f"Extracting ZIP entry {entry_index}/{len(infos)}")
             # Reject absolute paths and drive-letter style paths.
             if name.startswith("/") or name.startswith("\\"):
                 raise ValueError(f"Unsafe ZIP entry (absolute path): {name!r}")
@@ -322,6 +583,10 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 200
                     if (total_bytes - declared + written) > max_total_bytes:
                         raise ValueError("ZIP extracted size exceeds safety limit")
                     out.write(chunk)
+                    if progress is not None and written % (32 * 1024 * 1024) < len(chunk):
+                        progress(entry_index - 1, max(1, len(infos)), f"Extracting {Path(name).name}")
+                if progress is not None:
+                    progress(entry_index, max(1, len(infos)), f"Extracted ZIP entry {entry_index}/{len(infos)}")
                 # adjust total_bytes to actual bytes when declaration was missing/underreported
                 if declared == 0:
                     total_bytes += written
@@ -329,21 +594,40 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path, *, max_files: int = 200
                     total_bytes += (written - declared)
 
 
-def _collect_from_zip(zip_path: Path) -> list[Path]:
+def _collect_from_zip(
+    zip_path: Path,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[Path]:
     """Extract ZIP to a temp directory and collect DICOM files."""
     extract_dir = Path(tempfile.mkdtemp(prefix="medview_zip_"))
     try:
-        _safe_extract_zip(zip_path, extract_dir)
+        _safe_extract_zip(zip_path, extract_dir, progress=progress)
     except Exception:
         return []
     files: list[Path] = []
-    for p in sorted(extract_dir.rglob("*")):
-        if is_probably_dicom(p):
-            files.append(p)
+    inspected = 0
+    for current, dirs, names in os.walk(extract_dir):
+        dirs.sort()
+        names.sort()
+        for name in names:
+            p = Path(current) / name
+            if is_probably_dicom(p):
+                files.append(p)
+            inspected += 1
+            if progress is not None and inspected % 25 == 0:
+                progress(inspected, 0, f"Checking extracted file {p.name}")
+    files.sort()
+    if progress is not None:
+        progress(inspected, 0, f"Found {len(files)} DICOM file(s) in ZIP")
     return files
 
 
-def _collect_from_dicomdir(dicomdir_path: Path) -> list[Path]:
+def _collect_from_dicomdir(
+    dicomdir_path: Path,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[Path]:
     """Parse DICOMDIR and return referenced file paths."""
     try:
         ds = pydicom.dcmread(str(dicomdir_path), force=True)
@@ -358,7 +642,9 @@ def _collect_from_dicomdir(dicomdir_path: Path) -> list[Path]:
     if not records:
         return []
 
-    for rec in records:
+    for record_index, rec in enumerate(records, start=1):
+        if progress is not None and record_index % 25 == 0:
+            progress(record_index - 1, len(records), f"Reading DICOMDIR reference {record_index}/{len(records)}")
         ref = getattr(rec, "ReferencedFileID", None)
         if not ref:
             continue
@@ -377,6 +663,8 @@ def _collect_from_dicomdir(dicomdir_path: Path) -> list[Path]:
             if key not in seen:
                 seen.add(key)
                 files.append(candidate)
+    if progress is not None:
+        progress(len(records), len(records), f"Found {len(files)} DICOMDIR reference(s)")
     return files
 
 

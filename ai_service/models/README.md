@@ -1,29 +1,34 @@
 # AI Models: Registry & Adapters
 
-This folder defines which models the MedView AI service exposes and how bundle-specific defaults are handled.
+This folder describes which runtimes/models the MedView AI service exposes. A registry entry is not proof that its package, weights or inference workflow are installed or validated.
 
 ## Files
 
-- `model_registry.py` — model catalog (`ModelRecord`) + installed/loaded status.
-- `adapters/base.py` — `BundleAdapter` base class (default params, label map, geometry validation hook).
-- `adapters/spleen.py` — example adapter for `spleen_ct_segmentation`.
+- `model_registry.py` — model catalog (`ModelRecord`), backend/task metadata and install-state checks.
+- `totalsegmentator.py` — lazy discovery of TotalSegmentator availability, version and upstream task labels.
+- `adapters/base.py` — MONAI `BundleAdapter` interface (default parameters, label map and geometry hooks).
+- `adapters/spleen.py` — example MONAI spleen adapter.
 
-## Add a new MONAI bundle/model
+## Current model targets
 
-1. **Install the bundle** into the models dir (`data/models` by default):
-   ```bash
-   .venv-ai/Scripts/python scripts/ai/install_ai_model_bundle.py <bundle_name>
-   ```
-2. **Register it** in `model_registry.py` by adding a `ModelRecord` to `DEFAULT_MODELS`.
-3. **Create an adapter** in `adapters/<name>.py` (recommended) with:
-   - `model_id` / `bundle_id`
-   - verified `label_map` (or leave empty if bundle metadata is authoritative)
-   - `default_parameters` (only if known-safe)
-4. **Wire adapter** in `ai_service/engine/inference_engine.py` `_ADAPTERS`.
-5. **Restart AI service** and click **Refresh Models** in the GUI.
+- `spleen_ct_segmentation` — MONAI bundle target; bundle directory and runtime are required.
+- `totalsegmentator_total` — TotalSegmentator task `total` (CT).
+- `totalsegmentator_total_mr` — TotalSegmentator task `total_mr` (MR).
+- `pipeline_test_threshold` — development-only non-AI pipeline check.
 
-## Important
+## Add a MONAI bundle
 
-- Do not guess clinical labels; verify against MONAI bundle metadata/docs.
-- `installed` is detected by the presence of the bundle directory.
-- Bundle configs vary; some bundles may need engine-specific handling in `InferenceEngine.run_bundle()`.
+1. Verify bundle ID, license, preprocessing, input channels, geometry requirements and output semantics against its official `metadata.json`, config and documentation.
+2. Install under the configured models directory (default `~/.medview_ai/models`, or `$MEDVIEW_AI_DATA_DIR/models`; `MEDVIEW_AI_MODELS_DIR` overrides it).
+3. Add a `ModelRecord` with `backend="monai_bundle"` and `bundle_id`.
+4. Add an adapter only for verified defaults/labels; wire it into `ai_service/engine/inference_engine.py` if the bundle needs special execution.
+5. Test a real compatible volume in the target AI environment. The current viewer submits one 3D volume; multi-channel and detection models need a suitable UI/API contract before being listed as runnable.
+
+## Add a TotalSegmentator task
+
+1. Confirm task ID, modality, upstream task license and class map from the installed package.
+2. Add a registry entry with `backend="totalsegmentator"`, `task_id`, and `modality`.
+3. Add the task/modality to the allowlist in `ai_service/engine/totalsegmentator_runner.py` only after reviewing its output and model requirements.
+4. Do not copy labels from memory; the service reads the class map dynamically. Keep telemetry opt-out and child-process cancellation covered by tests.
+
+TotalSegmentator package availability and its model-weight availability are distinct: weights may be downloaded upstream during the first inference. See [AI Service Guide](../../docs/AI_SERVICE.md).

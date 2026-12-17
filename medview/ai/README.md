@@ -41,5 +41,7 @@ This package connects the Qt GUI to the **local AI service** (`ai_service/`) wit
 - New service endpoint: update `client.py` and the corresponding GUI workflow.
 - New export format/preprocessing: update `volume_export.py` and the AI service input handling.
 - New model UI controls: `medview/widgets/segmentation_dialog.py` (AI tab).
+- The service currently routes MONAI bundles separately from TotalSegmentator tasks. The latter uses an optional AI-env package, a cancellable child process, upstream task labels, and a Fast-mode checkbox. Its anonymous usage statistics are disabled by default.
+- When importing a multi-label AI mask, use response label metadata to name segments; keep model/job provenance `AUTOMATIC` and require user confirmation.
 
-See `../../DEVELOPER_GUIDE.md` (sections on AI architecture and MONAI bundles).
+See `../../docs/DEVELOPER_GUIDE.md` (AI architecture and backend extension notes) and `../../docs/AI_SERVICE.md` (setup/privacy details).

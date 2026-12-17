@@ -4,6 +4,7 @@
 #   ./scripts/ai/setup_ai_env.sh                 # default: cuda121
 #   ./scripts/ai/setup_ai_env.sh --torch cpu
 #   ./scripts/ai/setup_ai_env.sh --torch skip
+#   ./scripts/ai/setup_ai_env.sh --torch cuda121 --with-totalsegmentator
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"

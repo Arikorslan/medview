@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import sys
 from fastapi import APIRouter, Request
 from shared.ai_protocol.schemas import SystemResponse, GPUInfo
@@ -19,6 +20,7 @@ def system_status(request: Request) -> SystemResponse:
     loaded = [m.id for m in reg.list_models() if m.loaded]
     torch_version = ""
     monai_version = ""
+    totalsegmentator_version = ""
     try:
         import torch  # type: ignore
         torch_version = str(getattr(torch, "__version__", ""))
@@ -27,6 +29,12 @@ def system_status(request: Request) -> SystemResponse:
     try:
         import monai  # type: ignore
         monai_version = str(getattr(monai, "__version__", ""))
+    except Exception:
+        pass
+    try:
+        totalsegmentator_version = importlib.metadata.version("TotalSegmentator")
+    except importlib.metadata.PackageNotFoundError:
+        pass
     except Exception:
         pass
     return SystemResponse(
@@ -38,6 +46,7 @@ def system_status(request: Request) -> SystemResponse:
         python_version=sys.version.split()[0],
         torch_version=torch_version,
         monai_version=monai_version,
+        totalsegmentator_version=totalsegmentator_version,
         models_dir=str(cfg.models_dir),
         data_dir=str(cfg.data_dir),
         engine_version=ENGINE_VERSION,

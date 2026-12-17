@@ -36,9 +36,17 @@ class PlaneState:
 
     def project_patient_to_uv(self, point: np.ndarray) -> tuple[float, float]:
         rel = np.asarray(point, dtype=np.float64) - self.origin_patient
-        u = float(np.dot(rel, self.axis_u) / max(self.spacing_u, 1e-8))
-        v = float(np.dot(rel, self.axis_v) / max(self.spacing_v, 1e-8))
-        return u, v
+        basis = np.column_stack([
+            self.axis_u * max(self.spacing_u, 1e-8),
+            self.axis_v * max(self.spacing_v, 1e-8),
+        ])
+        try:
+            uv, *_ = np.linalg.lstsq(basis, rel, rcond=None)
+            return float(uv[0]), float(uv[1])
+        except Exception:
+            u = float(np.dot(rel, self.axis_u) / max(self.spacing_u, 1e-8))
+            v = float(np.dot(rel, self.axis_v) / max(self.spacing_v, 1e-8))
+            return u, v
 
 
 def _normalize(v: np.ndarray) -> np.ndarray:
@@ -305,7 +313,8 @@ class MPREngine:
         if name == "axial":
             half = 0
             if mode != "mpr" and thick > 0.5:
-                half = max(0, int(round((thick / max(self.geometry.spacing_slice, 1e-6)) / 2.0)))
+                plane_spacing = self.geometry.slice_plane_spacing
+                half = max(0, int(round((thick / max(plane_spacing, 1e-6)) / 2.0)))
             z0 = max(0, zi - half); z1 = min(self.geometry.slices, zi + half + 1)
             return project_stack(self.volume[z0:z1, :, :])
 

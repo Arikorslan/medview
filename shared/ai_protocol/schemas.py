@@ -6,7 +6,9 @@ filesystem paths (NIfTI/NPZ), not as JSON arrays.
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+import math
+import re
+from pydantic import BaseModel, Field, field_validator
 
 
 class ErrorResponse(BaseModel):
@@ -39,6 +41,7 @@ class SystemResponse(BaseModel):
     python_version: str = ""
     torch_version: str = ""
     monai_version: str = ""
+    totalsegmentator_version: str = ""
     models_dir: str = ""
     data_dir: str = ""
     engine_version: str = ""
@@ -51,6 +54,8 @@ class ModelInfo(BaseModel):
     modality: str = ""
     architecture: str = ""
     bundle_id: Optional[str] = None
+    task_id: str = ""
+    backend: str = "threshold"
     version: str = ""
     description: str = ""
     labels: dict[str, str] = Field(default_factory=dict)
@@ -70,7 +75,9 @@ class ModelsResponse(BaseModel):
 class GeometryManifest(BaseModel):
     """Geometry/provenance for a volume exported for AI inference.
 
-    The volume array is expected in (z, y, x) order.
+    The volume array is expected in (z, y, x) order. Validate fixed-size
+    geometry vectors here so malformed manifests fail with HTTP 422 rather
+    than later in an inference worker after a job has already been accepted.
     """
     space: Literal["LPS"] = "LPS"
     shape_zyx: list[int]
@@ -89,14 +96,52 @@ class GeometryManifest(BaseModel):
     rescale_intercept: Optional[float] = None
     modality: str = ""
 
+    @field_validator("shape_zyx")
+    @classmethod
+    def _validate_shape_zyx(cls, value: list[int]) -> list[int]:
+        if len(value) != 3 or any(int(v) <= 0 for v in value):
+            raise ValueError("shape_zyx must contain exactly three positive dimensions (z, y, x)")
+        return value
+
+    @field_validator("spacing_zyx_mm")
+    @classmethod
+    def _validate_spacing_zyx(cls, value: list[float]) -> list[float]:
+        if len(value) != 3 or any(not math.isfinite(float(v)) or float(v) <= 0 for v in value):
+            raise ValueError("spacing_zyx_mm must contain exactly three positive finite values")
+        return value
+
+    @field_validator("origin_xyz_mm", "row_dir_xyz", "col_dir_xyz", "slice_dir_xyz")
+    @classmethod
+    def _validate_finite_xyz(cls, value: list[float]) -> list[float]:
+        if len(value) != 3 or any(not math.isfinite(float(v)) for v in value):
+            raise ValueError("physical XYZ vectors must contain exactly three finite values")
+        return value
+
+    @field_validator("rescale_slope", "rescale_intercept")
+    @classmethod
+    def _validate_rescale_value(cls, value: Optional[float]) -> Optional[float]:
+        if value is not None and not math.isfinite(float(value)):
+            raise ValueError("rescale values must be finite")
+        return value
+
 
 class InferenceRequest(BaseModel):
     model_id: str
     input_path: str
     geometry: GeometryManifest
     output_dir: Optional[str] = None
-    device: str = "auto"  # auto|cpu|cuda
+    device: Optional[str] = None  # auto|cpu|cuda[:index]; omitted means service default
     parameters: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("device")
+    @classmethod
+    def _validate_device(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        device = value.strip().lower()
+        if device in {"auto", "cpu", "cuda"} or re.fullmatch(r"cuda:\d+", device):
+            return device
+        raise ValueError("device must be auto, cpu, cuda, or cuda:<non-negative index>")
 
 
 class JobStatus(BaseModel):

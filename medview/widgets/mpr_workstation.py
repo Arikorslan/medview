@@ -19,6 +19,7 @@ from .. import notifications
 
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -31,21 +32,36 @@ from PySide6.QtWidgets import (
     QListWidget, QMenu,
 )
 
-from ..dicom_loader import DicomImage
-from ..mpr.volume_geometry import VolumeGeometry, geometry_from_images
+from ..dicom_loader import DicomImage, apply_window_level_array
+from ..mpr.volume_geometry import VolumeGeometry
+from ..volume_preparation import PreparedVolume, prepare_series_volume
 from ..mpr.mpr_engine import MPREngine, PlaneState
 from ..mpr.resampling import available_interpolations
 from ..localization import LocalizationStore
 
 
-def _normalize_to_u8(arr: np.ndarray, wc: float, ww: float) -> np.ndarray:
-    ww = max(1.0, float(ww))
-    wc = float(wc)
-    lo = wc - ww / 2.0
-    hi = wc + ww / 2.0
-    out = np.clip(arr, lo, hi)
-    out = (out - lo) / max(hi - lo, 1e-6) * 255.0
-    return np.ascontiguousarray(out.astype(np.uint8))
+def _normalize_to_u8(
+    arr: np.ndarray,
+    wc: float,
+    ww: float,
+    *,
+    photometric: str = "MONOCHROME2",
+    invert: bool = False,
+    voi_lut_function: str = "LINEAR",
+    dataset=None,
+    use_voi_lut: bool = False,
+) -> np.ndarray:
+    """DICOM-consistent grayscale normalization shared with the native view."""
+    return apply_window_level_array(
+        arr,
+        wc,
+        ww,
+        photometric=photometric,
+        invert=invert,
+        voi_lut_function=voi_lut_function,
+        dataset=dataset,
+        use_voi_lut=use_voi_lut,
+    )
 
 
 def _np_to_qimage(arr_u8: np.ndarray) -> QImage:
@@ -62,6 +78,36 @@ class MPRMeasurement:
     label: str = ""
 
 
+class _MPRImageLabel(QLabel):
+    """QLabel that paints a linked crosshair without rebuilding the image pixmap."""
+
+    def __init__(self, viewport, parent=None):
+        super().__init__(parent or viewport)
+        self._viewport = viewport
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        view = self._viewport
+        rect = getattr(view, "_display_rect", None)
+        uv = getattr(view, "_crosshair_uv", None)
+        shape = getattr(view, "_image_shape", (0, 0))
+        if (not getattr(view, "_show_crosshair", True) or rect is None or uv is None
+                or shape[0] <= 0 or shape[1] <= 0):
+            return
+        xoff, yoff, width, height = rect
+        x = int(round(xoff + float(uv[0]) * width / shape[1]))
+        y = int(round(yoff + float(uv[1]) * height / shape[0]))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setClipRect(xoff, yoff, width, height)
+        painter.setPen(QPen(view._color, 1))
+        painter.setBrush(view._color)
+        painter.drawLine(xoff, y, xoff + width, y)
+        painter.drawLine(x, yoff, x, yoff + height)
+        painter.drawEllipse(QPoint(x, y), 2, 2)
+        painter.end()
+
+
 class MPRViewport(QWidget):
     """Interactive MPR viewport with crosshair, mouse picking and simple measurements."""
 
@@ -75,6 +121,7 @@ class MPRViewport(QWidget):
         self._color = color
         self._plane: Optional[PlaneState] = None
         self._pixmap: Optional[QPixmap] = None
+        self._mpr_plane_cache_key = None
         self._image_shape = (0, 0)  # (h,w)
         self._display_rect = None
         self._crosshair_uv: Optional[tuple[float, float]] = None
@@ -103,7 +150,7 @@ class MPRViewport(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.image_label = QLabel()
+        self.image_label = _MPRImageLabel(self)
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setMinimumSize(220, 220)
         self.image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -121,6 +168,16 @@ class MPRViewport(QWidget):
 
     def set_plane(self, plane: PlaneState) -> None:
         self._plane = plane
+
+    def set_crosshair_patient(self, patient_point: np.ndarray | None) -> None:
+        """Move only the crosshair overlay; keep the current image pixmap intact."""
+        if patient_point is None or self._plane is None:
+            self._crosshair_uv = None
+        else:
+            self._crosshair_uv = self._plane.project_patient_to_uv(
+                np.asarray(patient_point, dtype=np.float64)
+            )
+        self.image_label.update()
 
     def set_image(self, qimg: QImage, crosshair_uv: Optional[tuple[float, float]], info: str = "", pos_text: str = "") -> None:
         self._image_shape = (qimg.height(), qimg.width())
@@ -211,17 +268,8 @@ class MPRViewport(QWidget):
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        # crosshair
-        if self._show_crosshair and self._crosshair_uv is not None:
-            cx = int(self._crosshair_uv[0] * scaled.width() / max(1, self._image_shape[1]))
-            cy = int(self._crosshair_uv[1] * scaled.height() / max(1, self._image_shape[0]))
-            pen = QPen(self._color)
-            pen.setWidth(1)
-            p.setPen(pen)
-            p.drawLine(0, cy, pm.width(), cy)
-            p.drawLine(cx, 0, cx, pm.height())
-            p.setBrush(self._color)
-            p.drawEllipse(QPoint(cx, cy), 2, 2)
+        # Crosshairs are painted by _MPRImageLabel over the cached pixmap. This
+        # lets linked crosshairs move immediately without scaling/copying images.
 
         # measurements / CPR points
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -553,10 +601,158 @@ class MPRViewport(QWidget):
         self.pointPicked.emit(self.plane_name, pt)
 
 
+def _build_cpr_render_data(
+    engine: MPREngine,
+    points,
+    wc: float,
+    ww: float,
+    progress=None,
+    *,
+    photometric: str = "MONOCHROME2",
+    voi_lut_function: str = "LINEAR",
+    dataset=None,
+    use_voi_lut: bool = False,
+):
+    """Build the straightened CPR image without touching any Qt widgets."""
+    from ..mpr.resampling import _nearest_sample, _trilinear_sample
+
+    pts = [np.asarray(point, dtype=np.float64) for point in points]
+    if len(pts) < 2:
+        return None
+    spacing = min(
+        engine.geometry.spacing_row,
+        engine.geometry.spacing_col,
+        engine.geometry.spacing_slice,
+    )
+    spacing = max(0.01, float(spacing))
+    points_array = np.asarray(pts, dtype=np.float64)
+    segment_lengths = np.linalg.norm(np.diff(points_array, axis=0), axis=1)
+    cumulative = np.concatenate(([0.0], np.cumsum(segment_lengths)))
+    total = float(cumulative[-1])
+    if total < 1e-6:
+        return None
+
+    n_samples = max(10, int(np.ceil(total / spacing)) + 1)
+    sample_distances = np.linspace(0.0, total, n_samples)
+    segment_indices = np.clip(
+        np.searchsorted(cumulative, sample_distances, side="right") - 1,
+        0,
+        len(points_array) - 2,
+    )
+    s0 = cumulative[segment_indices]
+    s1 = cumulative[segment_indices + 1]
+    denom = s1 - s0
+    fractions = np.divide(
+        sample_distances - s0,
+        denom,
+        out=np.zeros_like(sample_distances),
+        where=np.abs(denom) > 1e-8,
+    )
+    sampled = (
+        points_array[segment_indices] * (1.0 - fractions[:, None])
+        + points_array[segment_indices + 1] * fractions[:, None]
+    )
+
+    tangents = np.empty_like(sampled)
+    tangents[0] = sampled[1] - sampled[0]
+    tangents[-1] = sampled[-1] - sampled[-2]
+    if len(sampled) > 2:
+        tangents[1:-1] = sampled[2:] - sampled[:-2]
+    tangent_norms = np.linalg.norm(tangents, axis=1)
+    valid_tangents = tangent_norms > 1e-8
+    tangents[valid_tangents] /= tangent_norms[valid_tangents, None]
+    tangents[~valid_tangents] = (1.0, 0.0, 0.0)
+
+    geometry = engine.geometry
+    ref_up = geometry.slice_dir.copy()
+    width_mm = max(
+        40.0,
+        min(
+            geometry.rows * geometry.spacing_row,
+            geometry.cols * geometry.spacing_col,
+        ) * 0.6,
+    )
+    n_width = max(32, int(np.ceil(width_mm / spacing)))
+    width_offsets = np.linspace(-width_mm / 2.0, width_mm / 2.0, n_width)
+    output = np.zeros((n_samples, n_width), dtype=np.float32)
+    matrix = np.column_stack([
+        geometry.row_dir * geometry.spacing_col,
+        geometry.col_dir * geometry.spacing_row,
+        geometry.slice_dir * geometry.spacing_slice,
+    ])
+    try:
+        matrix_inverse = np.linalg.inv(matrix)
+        fallback = False
+    except Exception:
+        matrix_inverse = None
+        fallback = True
+
+    sampler = _nearest_sample if engine.interpolation == "nearest" else _trilinear_sample
+    for index, (center, tangent) in enumerate(zip(sampled, tangents)):
+        lateral = np.cross(tangent, ref_up)
+        lateral_norm = float(np.linalg.norm(lateral))
+        if lateral_norm < 1e-6:
+            lateral = np.cross(tangent, geometry.row_dir)
+            lateral_norm = float(np.linalg.norm(lateral))
+        if lateral_norm < 1e-6:
+            lateral = np.array([1.0, 0.0, 0.0])
+            lateral_norm = 1.0
+        lateral /= lateral_norm
+        coords = center[None, :] + lateral[None, :] * width_offsets[:, None]
+        relative = coords.T - geometry.origin.reshape(3, 1)
+        if not fallback:
+            solution = matrix_inverse @ relative
+        else:
+            solution = np.vstack([
+                (relative * geometry.row_dir.reshape(3, 1)).sum(axis=0) / max(geometry.spacing_col, 1e-8),
+                (relative * geometry.col_dir.reshape(3, 1)).sum(axis=0) / max(geometry.spacing_row, 1e-8),
+                (relative * geometry.slice_dir.reshape(3, 1)).sum(axis=0) / max(geometry.spacing_slice, 1e-8),
+            ])
+        voxels = np.vstack([solution[2], solution[1], solution[0]])
+        output[index, :] = sampler(engine.volume, voxels, cval=0.0)
+        if progress and (index % 16 == 0 or index == n_samples - 1):
+            progress(index, max(1, n_samples), f"Sampling CPR row {index + 1}/{n_samples}...")
+
+    dummy_plane = PlaneState(
+        "CPR",
+        origin_patient=sampled[0],
+        axis_u=np.array([1.0, 0.0, 0.0]),
+        axis_v=np.array([0.0, 1.0, 0.0]),
+        spacing_u=spacing,
+        spacing_v=spacing,
+        width=output.shape[1],
+        height=output.shape[0],
+    )
+    image = _normalize_to_u8(
+        output,
+        wc,
+        ww,
+        photometric=photometric,
+        voi_lut_function=voi_lut_function,
+        dataset=dataset,
+        use_voi_lut=use_voi_lut,
+    )
+    info = (
+        f"Straightened CPR | length {total:.1f} mm | width {width_mm:.1f} mm | "
+        f"samples {n_samples}x{n_width}"
+    )
+    return image, dummy_plane, info, f"{total:.1f}mm", total, width_mm, n_samples, n_width
+
+
 class MPRWorkstation(QWidget):
     """Dedicated Advanced MPR workspace."""
 
-    def __init__(self, images: list[DicomImage], parent=None, standalone: bool = False):
+    volumeReady = Signal(object)  # emits the shared prepared volume after installation
+
+    def __init__(
+        self,
+        images: list[DicomImage],
+        parent=None,
+        standalone: bool = False,
+        *,
+        defer_volume_build: bool = False,
+        prepared_volume: PreparedVolume | None = None,
+    ):
         if standalone:
             super().__init__(parent, Qt.WindowType.Window)
         else:
@@ -575,6 +771,28 @@ class MPRWorkstation(QWidget):
         self._cpr_active_index: int = 0
         self._cpr_mode: bool = False
         self.localization = LocalizationStore()
+        self._volume_prepare_task = None
+        self._volume_prepare_generation = 0
+        self._closing = False
+        self._defer_volume_build = bool(defer_volume_build)
+        self._mpr_task = None
+        self._mpr_pending_request = None
+        self._mpr_generation = 0
+        # Last accepted normalized orthogonal planes. Pointer movement often
+        # changes only the in-plane crosshair, so unchanged slices are reused.
+        self._mpr_plane_cache = {}
+        self._photometric = "MONOCHROME2"
+        self._voi_lut_function = "LINEAR"
+        self._display_dataset = None
+        self._default_wc = 40.0
+        self._default_ww = 400.0
+        self._use_voi_lut = False
+        self._screenshot_task = None
+        self._screenshot_generation = 0
+        self._mpr_debounce_timer = QTimer(self)
+        self._mpr_debounce_timer.setSingleShot(True)
+        self._mpr_debounce_timer.setInterval(16)
+        self._mpr_debounce_timer.timeout.connect(self._start_pending_mpr_refresh)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -582,7 +800,14 @@ class MPRWorkstation(QWidget):
         self._refresh_timer.timeout.connect(self._refresh_all)
 
         self._build_ui()
-        self._build_volume()
+        if prepared_volume is not None:
+            self._install_prepared_volume(prepared_volume)
+        elif not self._defer_volume_build and self.images:
+            self.prepare_volume_async()
+        elif self._defer_volume_build:
+            self.info_text.setPlainText("Preparing MPR volume in the background...")
+        else:
+            self.info_text.setPlainText("No input series is available for MPR.")
         self._wire()
         self._refresh_all()
 
@@ -982,66 +1207,147 @@ class MPRWorkstation(QWidget):
 
     # ------------------------------------------------------------------ volume/engine
     def _build_volume(self) -> None:
-        imgs = [im for im in self.images if getattr(im, "modality_pixels", None) is not None and im.modality_pixels.ndim == 2]
-        if not imgs:
-            self.info_text.setPlainText("No suitable images to build a volume.")
+        """Build from already-decoded slices (synchronous compatibility path)."""
+        try:
+            prepared = prepare_series_volume(self.images, decode_missing=False, min_slices=2)
+        except Exception as exc:
+            self.info_text.setPlainText(f"MPR volume unavailable: {exc}")
             return
+        self._install_prepared_volume(prepared)
 
-        rows, cols = imgs[0].rows, imgs[0].cols
-        filtered = [im for im in imgs if im.rows == rows and im.cols == cols]
-        if len(filtered) < 2:
-            self.info_text.setPlainText("Need at least 2 slices with same dimensions for MPR.")
-            return
+    def prepare_volume_async(self):
+        """Decode and stack a series on a worker thread."""
+        if self.engine is not None or self._volume_prepare_task is not None:
+            return self._volume_prepare_task
+        if self._closing:
+            return None
+        from ..qt_tasks import run_background_task
 
-        def key(im: DicomImage):
-            loc = im.slice_location if im.slice_location is not None else float("inf")
-            inst = im.instance_number if im.instance_number is not None else 10**9
-            # Multi-frame files share InstanceNumber across frames; the frame
-            # index keeps the native frame order as the tiebreaker.
-            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
+        self._volume_prepare_generation += 1
+        generation = self._volume_prepare_generation
+        images = list(self.images)
 
-        filtered.sort(key=key)
-        volume = np.stack([im.modality_pixels for im in filtered], axis=0).astype(np.float32)
-        geometry = geometry_from_images(filtered)
+        def work(progress=None):
+            return prepare_series_volume(
+                images,
+                progress=progress,
+                decode_missing=True,
+                min_slices=2,
+            )
+
+        def is_current() -> bool:
+            return not self._closing and generation == self._volume_prepare_generation
+
+        def ready(prepared):
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self._install_prepared_volume(prepared)
+            self.volumeReady.emit(prepared)
+            if prepared.decode_errors:
+                self.info_text.appendPlainText(
+                    f"\n{len(prepared.decode_errors)} image(s) could not be decoded."
+                )
+            self._refresh_all()
+
+        def failed(message):
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self.info_text.setPlainText(f"MPR volume preparation failed: {message}")
+
+        def cancelled():
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self.info_text.setPlainText("MPR volume preparation cancelled.")
+
+        self._volume_prepare_task = run_background_task(
+            self,
+            title="Prepare MPR Volume",
+            label="Decoding slices and preparing multiplanar views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=len(self.images),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        return self._volume_prepare_task
+
+    def use_prepared_volume(self, prepared: PreparedVolume) -> bool:
+        """Adopt a cached/shared volume and discard redundant preparation work."""
+        if self._closing or self.engine is not None or not isinstance(prepared, PreparedVolume):
+            return False
+        self._volume_prepare_generation += 1
+        handle = self._volume_prepare_task
+        self._volume_prepare_task = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        self._install_prepared_volume(prepared)
+        self.volumeReady.emit(prepared)
+        self._refresh_all()
+        return True
+
+    def _install_prepared_volume(self, prepared: PreparedVolume) -> None:
+        volume = np.asarray(prepared.volume, dtype=np.float32)
+        geometry = prepared.geometry
         self._volume = volume
         self._geometry = geometry
         self.engine = MPREngine(volume, geometry)
+        self._mpr_plane_cache = {}
+        for view in (self.axial, self.coronal, self.sagittal):
+            view._mpr_plane_cache_key = None
         self._update_view_orientation_labels()
 
-        # Initial W/L from middle slice
-        mid = filtered[len(filtered) // 2]
-        wc = float(getattr(mid, "window_center", 40.0))
-        ww = float(getattr(mid, "window_width", 400.0))
-        self.wc_slider.blockSignals(True); self.ww_slider.blockSignals(True)
-        self.wc_slider.setValue(int(round(wc))); self.ww_slider.setValue(int(round(max(1, ww))))
-        self.wc_slider.blockSignals(False); self.ww_slider.blockSignals(False)
+        middle = prepared.images[len(prepared.images) // 2]
+        wc = float(getattr(middle, "window_center", 40.0))
+        ww = float(getattr(middle, "window_width", 400.0))
         self._wc = wc
         self._ww = ww
+        self._photometric = str(getattr(middle, "photometric", "MONOCHROME2"))
+        self._voi_lut_function = str(getattr(middle, "voi_lut_function", "LINEAR"))
+        self._display_dataset = getattr(middle, "dataset", None)
+        self._default_wc = wc
+        self._default_ww = ww
+        self._use_voi_lut = bool(getattr(self._display_dataset, "VOILUTSequence", None))
+        self.wc_slider.blockSignals(True)
+        self.ww_slider.blockSignals(True)
+        self.wc_slider.setValue(int(round(wc)))
+        self.ww_slider.setValue(int(round(max(1, ww))))
+        self.wc_slider.blockSignals(False)
+        self.ww_slider.blockSignals(False)
         self.wc_label.setText(str(int(round(wc))))
         self.ww_label.setText(str(int(round(ww))))
 
         z, y, x = volume.shape
-        self.slice_axial.setRange(0, z - 1)
-        self.slice_coronal.setRange(0, y - 1)
-        self.slice_sagittal.setRange(0, x - 1)
+        for slider, count in ((self.slice_axial, z), (self.slice_coronal, y), (self.slice_sagittal, x)):
+            slider.blockSignals(True)
+            slider.setRange(0, max(0, count - 1))
+            slider.setValue(count // 2)
+            slider.blockSignals(False)
         self.engine.set_crosshair_voxel(z // 2, y // 2, x // 2)
         self._sync_slice_sliders()
 
-        # geometry info
         info_lines = [
             "MPR Volume Geometry",
             "====================",
             geometry.describe(),
             f"Volume shape (z,y,x): {volume.shape}",
-            f"Value range: {float(np.min(volume)):.1f} .. {float(np.max(volume)):.1f}",
-            f"Modality: {getattr(filtered[0], 'modality', '')}",
-            f"Series: {getattr(filtered[0], 'series_description', '')}",
+            f"Value range: {prepared.min_value:.1f} .. {prepared.max_value:.1f}",
+            f"Modality: {getattr(prepared.images[0], 'modality', '')}",
+            f"Series: {getattr(prepared.images[0], 'series_description', '')}",
             f"Orientation: {geometry.orientation_label}",
             "",
             "Warnings:",
         ]
         if geometry.warnings:
-            info_lines.extend([f"- {w}" for w in geometry.warnings])
+            info_lines.extend([f"- {warning}" for warning in geometry.warnings])
         else:
             info_lines.append("- none")
         info_lines += [
@@ -1051,10 +1357,60 @@ class MPRWorkstation(QWidget):
             "Note: Advanced modes (CPR, double-oblique controls) are provided as practical tools; validate before clinical use.",
         ]
         self.info_text.setPlainText("\n".join(info_lines))
-        self.spacing_info.setText(f"{geometry.spacing_row:.3f}/{geometry.spacing_col:.3f}/{geometry.spacing_slice:.3f} mm")
+        self.spacing_info.setText(
+            f"row/col/k-step: {geometry.spacing_row:.3f}/{geometry.spacing_col:.3f}/"
+            f"{geometry.spacing_slice:.3f} mm; plane gap: {geometry.slice_plane_spacing:.3f} mm"
+        )
         self.orientation_info.setText(geometry.orientation_label)
         self.bottom_orient.setText(f"Orient: {geometry.orientation_label}")
-        self.bottom_interval.setText(f"Interval: {geometry.spacing_slice:.2f} mm")
+        self.bottom_interval.setText(f"Plane gap: {geometry.slice_plane_spacing:.2f} mm")
+
+    def shutdown_background(self) -> None:
+        """Cancel volume and plane-generation work without waiting on the GUI."""
+        if self._closing:
+            return
+        self._closing = True
+        self._volume_prepare_generation += 1
+        self._mpr_generation += 1
+        self._screenshot_generation += 1
+        self._mpr_pending_request = None
+        for timer in (self._refresh_timer, self._mpr_debounce_timer):
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        handles = (self._volume_prepare_task, self._mpr_task, self._screenshot_task)
+        self._volume_prepare_task = None
+        self._mpr_task = None
+        self._screenshot_task = None
+        for handle in handles:
+            if handle is None:
+                continue
+            try:
+                handle.cancel()
+                from ..background import stop_thread
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        # Include any future/auxiliary task that was started through the common
+        # helper but is not represented by one of the named fields above.
+        for handle in tuple(getattr(self, "_background_tasks", ()) or ()):
+            try:
+                handle.cancel()
+                from ..background import stop_thread
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        view = getattr(self, "volume_view", None)
+        if view is not None:
+            try:
+                view.shutdown_background()
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        self.shutdown_background()
+        super().closeEvent(event)
 
     def _wire(self) -> None:
         self.wc_slider.valueChanged.connect(self._on_wl_changed)
@@ -1098,6 +1454,11 @@ class MPRWorkstation(QWidget):
         self.wc_label.setText(str(int(self._wc)))
         self.ww_label.setText(str(int(self._ww)))
         self.bottom_wl.setText(f"WL/WW: {int(self._wc)}/{int(self._ww)}")
+        self._use_voi_lut = bool(
+            getattr(self._display_dataset, "VOILUTSequence", None)
+            and abs(self._wc - self._default_wc) <= 0.5
+            and abs(self._ww - self._default_ww) <= 0.5
+        )
         self._refresh_all()
 
     def _on_mode_changed(self, _=None):
@@ -1125,6 +1486,7 @@ class MPRWorkstation(QWidget):
     def _on_crosshair_toggled(self, checked: bool):
         for vp in (self.axial, self.coronal, self.sagittal, self.oblique):
             vp._show_crosshair = checked
+            vp.image_label.update()
         self.bottom_crosshair.setText(f"Crosshair: {'on' if checked else 'off'}")
         self._refresh_all()
 
@@ -1216,7 +1578,8 @@ class MPRWorkstation(QWidget):
             return
         self.engine.set_slice_index(plane_name, value)
         self._sync_slice_sliders(exclude=plane_name)
-        self._schedule_refresh(immediate=False)
+        self._update_crosshair_overlays(self.engine.crosshair_patient)
+        self._refresh_all(interactive_navigation=True)
 
     def _on_rotation_changed(self, _=None):
         if not self.engine:
@@ -1231,7 +1594,10 @@ class MPRWorkstation(QWidget):
         self.slice_axial.setSingleStep(step)
         self.slice_coronal.setSingleStep(step)
         self.slice_sagittal.setSingleStep(step)
-        self.bottom_interval.setText(f"Interval: {step} slice(s) / {self.engine.geometry.spacing_slice*step:.2f} mm" if self.engine else f"Interval: {step}")
+        self.bottom_interval.setText(
+            f"Step: {step} slice(s) / {self.engine.geometry.spacing_slice * step:.2f} mm k-step"
+            if self.engine else f"Step: {step} slice(s)"
+        )
 
     def _schedule_refresh(self, immediate: bool = False):
         if immediate:
@@ -1249,10 +1615,41 @@ class MPRWorkstation(QWidget):
         # Ignore picks from CPR straightened display (dummy plane)
         if plane_name == "oblique" and self.fourth_combo.currentText() == "CPR Straightened":
             return
-        # set crosshair to picked point (keep it in 3D)
+        # Move the linked crosshair immediately. If the pointer remains within
+        # the same rounded voxel, only the overlay/coordinate readout changes;
+        # do not create a worker just to reinstall identical plane images.
+        geometry = self.engine.geometry
+        old_voxel = self.engine.crosshair_voxel()
+        old_indices = (
+            int(round(np.clip(old_voxel[0], 0, geometry.slices - 1))),
+            int(round(np.clip(old_voxel[1], 0, geometry.rows - 1))),
+            int(round(np.clip(old_voxel[2], 0, geometry.cols - 1))),
+        )
         self.engine.crosshair_patient = np.asarray(patient_point, dtype=np.float64)
+        new_voxel = self.engine.crosshair_voxel()
+        new_indices = (
+            int(round(np.clip(new_voxel[0], 0, geometry.slices - 1))),
+            int(round(np.clip(new_voxel[1], 0, geometry.rows - 1))),
+            int(round(np.clip(new_voxel[2], 0, geometry.cols - 1))),
+        )
+        self._update_crosshair_overlays(self.engine.crosshair_patient)
         self._sync_slice_sliders()
-        self._schedule_refresh(immediate=False)
+        self.bottom_coord.setText(f"Patient: {self.engine.patient_coord_label()}")
+        if new_indices == old_indices:
+            return
+        self._refresh_all(interactive_navigation=True)
+
+    def _update_crosshair_overlays(self, patient_point: np.ndarray | None = None) -> None:
+        if patient_point is None:
+            if not self.engine:
+                return
+            patient_point = self.engine.crosshair_patient
+        for view in (self.axial, self.coronal, self.sagittal):
+            view.set_crosshair_patient(patient_point)
+        if self.fourth_combo.currentText() == "CPR Straightened":
+            self.oblique.set_crosshair_patient(None)
+        else:
+            self.oblique.set_crosshair_patient(patient_point)
 
     def set_external_tool(self, tool: str) -> None:
         self._external_tool = str(tool or 'select')
@@ -1300,12 +1697,87 @@ class MPRWorkstation(QWidget):
         self._refresh_all()
 
     def _export_view(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export MPR Screenshot", "mpr_screenshot.png", "PNG Image (*.png)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export MPR Screenshot", "mpr_screenshot.png", "PNG Image (*.png)"
+        )
         if not path:
             return
-        pix = self.grab()
-        if not pix.save(path):
-            notifications.warning(self, "Export failed", "Could not save screenshot.")
+        if self._closing:
+            return
+        if self._screenshot_task is not None:
+            self.bottom_coord.setText("A screenshot export is already running.")
+            return
+        try:
+            # QWidget capture must happen on the GUI thread. QImage is
+            # re-entrant, so encoding/writing can safely run in the worker.
+            image = self.grab().toImage().copy()
+        except Exception as exc:
+            notifications.warning(self, "Export failed", f"Could not capture the MPR view: {exc}")
+            return
+
+        from ..qt_tasks import run_background_task
+        self._screenshot_generation += 1
+        generation = self._screenshot_generation
+        handle_ref = {}
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._screenshot_task is handle:
+                self._screenshot_task = None
+
+        def current() -> bool:
+            return not self._closing and generation == self._screenshot_generation
+
+        def work(progress=None):
+            import os
+            destination = Path(path)
+            temporary = destination.with_name(destination.name + ".tmp")
+            try:
+                if progress:
+                    progress(0, 2, "Encoding MPR screenshot...")
+                if not image.save(str(temporary), "PNG"):
+                    raise OSError(f"Could not write screenshot: {path}")
+                if progress:
+                    progress(1, 2, "Finalizing screenshot...")
+                os.replace(temporary, destination)
+                return path
+            except BaseException:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+        def ready(saved_path):
+            clear_handle()
+            if current():
+                self.bottom_coord.setText(f"MPR screenshot saved: {saved_path}")
+
+        def failed(message):
+            clear_handle()
+            if current():
+                notifications.warning(self, "Export failed", str(message))
+
+        def cancelled():
+            clear_handle()
+            if current():
+                self.bottom_coord.setText("MPR screenshot export cancelled.")
+
+        handle = run_background_task(
+            self,
+            title="Export MPR Screenshot",
+            label="Saving MPR screenshot...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=1,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        handle_ref["handle"] = handle
+        self._screenshot_task = handle
 
     def _add_landmark(self):
         if not self.engine:
@@ -1360,68 +1832,440 @@ class MPRWorkstation(QWidget):
         mode = self.mode_combo.currentText()
         return f"Slice {index+1}/{total}  ·  {mode}  ·  {plane.spacing_u:.2f}×{plane.spacing_v:.2f} mm/px"
 
-    def _refresh_all(self):
-        if not self.engine:
+    def _refresh_all(self, *, interactive_navigation: bool = False):
+        """Coalesce view updates; navigation uses the fast orthogonal renderer when safe."""
+        if not self.engine or self._closing:
             return
-        # Build planes
-        axial_p = self.engine.make_axial_plane()
-        coronal_p = self.engine.make_coronal_plane()
-        sagittal_p = self.engine.make_sagittal_plane()
+        self._mpr_generation += 1
+        engine = MPREngine(self.engine.volume, self.engine.geometry)
+        engine.interpolation = str(self.engine.interpolation)
+        engine.slab_mode = str(self.engine.slab_mode)
+        engine.slab_thickness_mm = float(self.engine.slab_thickness_mm)
+        engine.z_flip = bool(self.engine.z_flip)
+        engine.crosshair_patient = np.array(self.engine.crosshair_patient, copy=True)
+        engine.oblique_axial_deg = float(self.engine.oblique_axial_deg)
+        engine.oblique_coronal_deg = float(self.engine.oblique_coronal_deg)
+        engine.oblique_sagittal_deg = float(self.engine.oblique_sagittal_deg)
+        request = {
+            "generation": self._mpr_generation,
+            "engine": engine,
+            "wc": float(self._wc),
+            "ww": float(self._ww),
+            "photometric": self._photometric,
+            "voi_lut_function": self._voi_lut_function,
+            "dataset": self._display_dataset,
+            "use_voi_lut": bool(self._use_voi_lut),
+            "mode4": self.fourth_combo.currentText(),
+            "cpr_points": [np.array(point, dtype=np.float64, copy=True) for point in self._cpr_points],
+            "mode_text": self.mode_combo.currentText(),
+            "interactive_navigation": bool(interactive_navigation),
+        }
+        self._mpr_pending_request = request
 
-        # Extract slices
-        axial_arr = self.engine.extract_plane(axial_p)
-        coronal_arr = self.engine.extract_plane(coronal_p)
-        sagittal_arr = self.engine.extract_plane(sagittal_p)
+        try:
+            self._sync_slice_sliders()
+            self.bottom_coord.setText(f"Patient: {engine.patient_coord_label()}")
+            self.bottom_thickness.setText(
+                f"Thickness: {engine.slab_thickness_mm:.1f} mm ({request['mode_text']})"
+            )
+            self.slice_thickness_label.setText(
+                f"{max(engine.geometry.spacing_slice, engine.slab_thickness_mm):.2f} mm"
+            )
+            if request["mode4"] == "CPR Straightened" and len(request["cpr_points"]) < 2:
+                self.oblique.title_label.setText("CPR Straightened")
+                self.oblique.info_label.setText(
+                    "Define a centreline (CPR Centreline Points mode) then click Finish/Build CPR."
+                )
+            elif request["mode4"] == "3D Volume" and self.volume_view is None:
+                self.oblique.title_label.setText("3D Volume")
+                self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
+        except Exception:
+            pass
 
-        # Crosshair uv for each plane
-        ch = self.engine.crosshair_patient
-        axial_uv = axial_p.project_patient_to_uv(ch)
-        coronal_uv = coronal_p.project_patient_to_uv(ch)
-        sagittal_uv = sagittal_p.project_patient_to_uv(ch)
+        # Frame-coalesce interactive requests: start the timer once for the
+        # current frame rather than resetting it on every pointer event. A
+        # trailing-edge debounce leaves the other planes stale throughout a drag.
+        if not self._mpr_debounce_timer.isActive():
+            self._mpr_debounce_timer.start()
 
-        z, y, x = self.engine.crosshair_voxel()
-        zi = int(round(np.clip(z, 0, self.engine.geometry.slices - 1)))
-        yi = int(round(np.clip(y, 0, self.engine.geometry.rows - 1)))
-        xi = int(round(np.clip(x, 0, self.engine.geometry.cols - 1)))
+    def _continue_pending_mpr_refresh(self) -> None:
+        """Continue the newest request without racing an already-armed frame timer."""
+        if self._mpr_pending_request is None or self._closing:
+            return
+        if self._mpr_debounce_timer.isActive():
+            return
+        self._start_pending_mpr_refresh()
 
-        self.axial.set_plane(axial_p)
-        self.coronal.set_plane(coronal_p)
-        self.sagittal.set_plane(sagittal_p)
+    @staticmethod
+    def _plane_render_cache_key(engine, name, slice_index, display_cache_key):
+        return (
+            id(engine.volume), id(engine.geometry), name, int(slice_index),
+            str(engine.interpolation), str(engine.slab_mode),
+            float(engine.slab_thickness_mm), bool(engine.z_flip),
+            float(engine.oblique_axial_deg), float(engine.oblique_coronal_deg),
+            float(engine.oblique_sagittal_deg), display_cache_key,
+        )
 
-        self.axial.set_image(_np_to_qimage(_normalize_to_u8(axial_arr, self._wc, self._ww)), axial_uv,
-                             self._plane_info(axial_p, zi, self.engine.geometry.slices), f"Z={zi+1}")
-        self.coronal.set_image(_np_to_qimage(_normalize_to_u8(coronal_arr, self._wc, self._ww)), coronal_uv,
-                               self._plane_info(coronal_p, yi, self.engine.geometry.rows), f"Y={yi+1}")
-        self.sagittal.set_image(_np_to_qimage(_normalize_to_u8(sagittal_arr, self._wc, self._ww)), sagittal_uv,
-                                self._plane_info(sagittal_p, xi, self.engine.geometry.cols), f"X={xi+1}")
+    def _can_render_navigation_immediately(self, request: dict) -> bool:
+        """Use the low-cost direct-slice path only for standard-size MPR navigation."""
+        engine = request.get("engine")
+        if engine is None or engine.slab_mode != "mpr":
+            return False
+        if any(
+            abs(float(angle)) > 1e-6
+            for angle in (
+                engine.oblique_axial_deg,
+                engine.oblique_coronal_deg,
+                engine.oblique_sagittal_deg,
+            )
+        ):
+            return False
+        geometry = engine.geometry
+        largest_plane_pixels = max(
+            geometry.rows * geometry.cols,
+            geometry.slices * geometry.cols,
+            geometry.slices * geometry.rows,
+        )
+        return largest_plane_pixels <= 1_500_000
 
-        # 4th view
-        mode4 = self.fourth_combo.currentText()
-        if mode4 == "3D Volume" and self.volume_view is not None and self.volume_view.isVisible():
-            # keep 3D in sync (lightweight)
+    def _render_navigation_planes_immediately(self, request: dict) -> bool:
+        """Refresh orthogonal direct-slice views in the current frame when safe."""
+        if not self._can_render_navigation_immediately(request):
+            return False
+        engine = request["engine"]
+        crosshair = np.asarray(engine.crosshair_patient, dtype=np.float64)
+        wc, ww = float(request["wc"]), float(request["ww"])
+        display = {
+            "photometric": request["photometric"],
+            "voi_lut_function": request["voi_lut_function"],
+            "dataset": request["dataset"],
+            "use_voi_lut": request["use_voi_lut"],
+        }
+        display_cache_key = (
+            wc, ww, display["photometric"], display["voi_lut_function"],
+            id(display["dataset"]), bool(display["use_voi_lut"]),
+        )
+        z, y, x = engine.crosshair_voxel()
+        indices = (
+            int(round(np.clip(z, 0, engine.geometry.slices - 1))),
+            int(round(np.clip(y, 0, engine.geometry.rows - 1))),
+            int(round(np.clip(x, 0, engine.geometry.cols - 1))),
+        )
+        plane_builders = (
+            ("axial", self.axial, engine.make_axial_plane, indices[0], engine.geometry.slices, f"Z={indices[0] + 1}"),
+            ("coronal", self.coronal, engine.make_coronal_plane, indices[1], engine.geometry.rows, f"Y={indices[1] + 1}"),
+            ("sagittal", self.sagittal, engine.make_sagittal_plane, indices[2], engine.geometry.cols, f"X={indices[2] + 1}"),
+        )
+        previous_cache = self._mpr_plane_cache
+        updated_cache = {}
+        try:
+            for name, view, builder, slice_index, total, position_text in plane_builders:
+                cache_key = self._plane_render_cache_key(
+                    engine, name, slice_index, display_cache_key
+                )
+                cached = previous_cache.get(name)
+                if cached is not None and cached[0] == cache_key:
+                    plane, image = cached[1], cached[2]
+                else:
+                    plane = builder()
+                    image = _normalize_to_u8(
+                        engine.extract_plane(plane), wc, ww, **display
+                    )
+                updated_cache[name] = (cache_key, plane, image)
+                if getattr(view, "_mpr_plane_cache_key", None) == cache_key:
+                    continue
+                view.set_plane(plane)
+                view.set_image(
+                    _np_to_qimage(image),
+                    plane.project_patient_to_uv(crosshair),
+                    self._plane_info(plane, slice_index, total),
+                    position_text,
+                )
+                view._mpr_plane_cache_key = cache_key
+            self._mpr_plane_cache = updated_cache
+            self._update_crosshair_overlays(crosshair)
+            return True
+        except Exception as exc:
+            self.bottom_coord.setText(f"Fast MPR update failed; refreshing asynchronously: {exc}")
+            return False
+
+    def _start_pending_mpr_refresh(self):
+        request = self._mpr_pending_request
+        if request is None or self._closing:
+            return
+        if (
+            request.get("interactive_navigation")
+            and self._can_render_navigation_immediately(request)
+        ):
+            if self._mpr_task is not None:
+                try:
+                    self._mpr_task.cancel()
+                except Exception:
+                    pass
+            if self._render_navigation_planes_immediately(request):
+                self._mpr_pending_request = None
+                return
+        if self._mpr_task is not None:
             try:
-                self.volume_view.set_window_level(self._wc, self._ww)
+                self._mpr_task.cancel()
             except Exception:
                 pass
-        elif mode4 == "3D Volume" and self.volume_view is None:
-            self.oblique.title_label.setText("3D Volume")
-            self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
-        elif mode4 == "CPR Straightened":
-            self._render_cpr_view()
-        else:
-            # Oblique
-            ob_p = self.engine.make_oblique_plane()
-            ob_arr = self.engine.extract_plane(ob_p)
-            ob_uv = ob_p.project_patient_to_uv(ch)
-            self.oblique.set_plane(ob_p)
-            self.oblique.title_label.setText("Oblique")
-            self.oblique.set_image(_np_to_qimage(_normalize_to_u8(ob_arr, self._wc, self._ww)), ob_uv,
-                                   f"Oblique | yaw {self.engine.oblique_axial_deg:.1f}° pitch {self.engine.oblique_coronal_deg:.1f}° roll {self.engine.oblique_sagittal_deg:.1f}°",
-                                   "oblique")
+            return
 
-        self.bottom_coord.setText(f"Patient: {self.engine.patient_coord_label()}")
-        self.bottom_thickness.setText(f"Thickness: {self.engine.slab_thickness_mm:.1f} mm ({self.mode_combo.currentText()})")
-        self.slice_thickness_label.setText(f"{max(self.engine.geometry.spacing_slice, self.engine.slab_thickness_mm):.2f} mm")
+        from ..qt_tasks import run_background_task
+        self._mpr_pending_request = None
+        generation = request["generation"]
+        engine = request["engine"]
+        wc = request["wc"]
+        ww = request["ww"]
+        display = {
+            "photometric": request["photometric"],
+            "voi_lut_function": request["voi_lut_function"],
+            "dataset": request["dataset"],
+            "use_voi_lut": request["use_voi_lut"],
+        }
+        mode4 = request["mode4"]
+        cpr_points = request["cpr_points"]
+        plane_cache_snapshot = dict(self._mpr_plane_cache)
+        display_cache_key = (
+            float(wc), float(ww), display["photometric"],
+            display["voi_lut_function"], id(display["dataset"]),
+            bool(display["use_voi_lut"]),
+        )
+        handle_ref = {}
+
+        def plane_cache_key(name: str, slice_index: int):
+            return self._plane_render_cache_key(
+                engine, name, slice_index, display_cache_key
+            )
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._mpr_task is handle:
+                self._mpr_task = None
+
+        def current() -> bool:
+            return not self._closing and generation == self._mpr_generation
+
+        def work(progress=None):
+            planes = {}
+            images = {}
+            crosshair = engine.crosshair_patient.copy()
+            z, y, x = engine.crosshair_voxel()
+            indices = (
+                int(round(np.clip(z, 0, engine.geometry.slices - 1))),
+                int(round(np.clip(y, 0, engine.geometry.rows - 1))),
+                int(round(np.clip(x, 0, engine.geometry.cols - 1))),
+            )
+            plane_builders = (
+                ("axial", engine.make_axial_plane, indices[0]),
+                ("coronal", engine.make_coronal_plane, indices[1]),
+                ("sagittal", engine.make_sagittal_plane, indices[2]),
+            )
+            plane_cache = {}
+            for index, (name, builder, slice_index) in enumerate(plane_builders):
+                if progress:
+                    progress(index, 5, f"Preparing {name} MPR plane...")
+                cache_key = plane_cache_key(name, slice_index)
+                cached = plane_cache_snapshot.get(name)
+                if cached is not None and cached[0] == cache_key:
+                    plane, image = cached[1], cached[2]
+                else:
+                    plane = builder()
+                    array = engine.extract_plane(plane)
+                    image = _normalize_to_u8(array, wc, ww, **display)
+                planes[name] = plane
+                images[name] = image
+                plane_cache[name] = (cache_key, plane, image)
+                if progress:
+                    progress(index + 1, 5, f"Prepared {name} plane")
+
+            fourth = None
+            if mode4 == "Oblique":
+                if progress:
+                    progress(3, 5, "Sampling oblique plane...")
+                plane = engine.make_oblique_plane()
+                array = engine.extract_plane(plane)
+                fourth = {
+                    "kind": "oblique",
+                    "plane": plane,
+                    "image": _normalize_to_u8(array, wc, ww, **display),
+                    "crosshair_uv": plane.project_patient_to_uv(crosshair),
+                    "angles": (
+                        engine.oblique_axial_deg,
+                        engine.oblique_coronal_deg,
+                        engine.oblique_sagittal_deg,
+                    ),
+                }
+            elif mode4 == "CPR Straightened" and len(cpr_points) >= 2:
+                if progress:
+                    progress(3, 5, "Building straightened CPR...")
+                cpr = _build_cpr_render_data(
+                    engine,
+                    cpr_points,
+                    wc,
+                    ww,
+                    photometric=display["photometric"],
+                    voi_lut_function=display["voi_lut_function"],
+                    dataset=display["dataset"],
+                    use_voi_lut=display["use_voi_lut"],
+                    progress=(
+                        (lambda _value, _maximum, text: progress(3, 5, text))
+                        if progress else None
+                    ),
+                )
+                if cpr is not None:
+                    image, plane, info, pos_text, total, width_mm, n_samples, n_width = cpr
+                    fourth = {
+                        "kind": "cpr",
+                        "plane": plane,
+                        "image": image,
+                        "info": info,
+                        "pos_text": pos_text,
+                        "total": total,
+                        "width_mm": width_mm,
+                        "n_samples": n_samples,
+                        "n_width": n_width,
+                        "point_count": len(cpr_points),
+                    }
+            if progress:
+                progress(5, 5, "Updating MPR viewports...")
+            return {
+                "planes": planes,
+                "images": images,
+                "plane_cache": plane_cache,
+                "crosshair": crosshair,
+                "indices": indices,
+                "fourth": fourth,
+                "mode4": mode4,
+                "angles": (
+                    engine.oblique_axial_deg,
+                    engine.oblique_coronal_deg,
+                    engine.oblique_sagittal_deg,
+                ),
+            }
+
+        def install_view(view, plane, image, uv, info, pos_text, cache_key=None):
+            if (
+                cache_key is not None
+                and getattr(view, "_mpr_plane_cache_key", None) == cache_key
+            ):
+                return False
+            view.set_plane(plane)
+            view.set_image(_np_to_qimage(image), uv, info, pos_text)
+            if cache_key is not None:
+                view._mpr_plane_cache_key = cache_key
+            return True
+
+        def ready(result):
+            clear_handle()
+            if current():
+                self._mpr_plane_cache = result.get("plane_cache", {})
+                try:
+                    planes = result["planes"]
+                    images = result["images"]
+                    plane_cache = result.get("plane_cache", {})
+                    cache_keys = {
+                        name: entry[0] for name, entry in plane_cache.items()
+                    }
+                    zi, yi, xi = result["indices"]
+                    crosshair = result["crosshair"]
+                    install_view(
+                        self.axial,
+                        planes["axial"],
+                        images["axial"],
+                        planes["axial"].project_patient_to_uv(crosshair),
+                        self._plane_info(planes["axial"], zi, engine.geometry.slices),
+                        f"Z={zi + 1}",
+                        cache_keys.get("axial"),
+                    )
+                    install_view(
+                        self.coronal,
+                        planes["coronal"],
+                        images["coronal"],
+                        planes["coronal"].project_patient_to_uv(crosshair),
+                        self._plane_info(planes["coronal"], yi, engine.geometry.rows),
+                        f"Y={yi + 1}",
+                        cache_keys.get("coronal"),
+                    )
+                    install_view(
+                        self.sagittal,
+                        planes["sagittal"],
+                        images["sagittal"],
+                        planes["sagittal"].project_patient_to_uv(crosshair),
+                        self._plane_info(planes["sagittal"], xi, engine.geometry.cols),
+                        f"X={xi + 1}",
+                        cache_keys.get("sagittal"),
+                    )
+                    fourth = result["fourth"]
+                    if result["mode4"] == "Oblique" and fourth is not None:
+                        yaw, pitch, roll = fourth["angles"]
+                        install_view(
+                            self.oblique,
+                            fourth["plane"],
+                            fourth["image"],
+                            fourth["crosshair_uv"],
+                            f"Oblique | yaw {yaw:.1f}° pitch {pitch:.1f}° roll {roll:.1f}°",
+                            "oblique",
+                        )
+                        self.oblique.title_label.setText("Oblique")
+                    elif result["mode4"] == "CPR Straightened":
+                        if fourth is not None:
+                            self.oblique.set_plane(fourth["plane"])
+                            self.oblique.title_label.setText("CPR (Straightened)")
+                            self.oblique.set_image(
+                                _np_to_qimage(fourth["image"]),
+                                None,
+                                fourth["info"],
+                                fourth["pos_text"],
+                            )
+                            self.cpr_info.setText(
+                                f"Centreline length: {fourth['total']:.2f} mm\n"
+                                f"Points: {fourth['point_count']}\n"
+                                f"CPR size: {fourth['n_samples']} (along) x {fourth['n_width']} (width) px\n"
+                                f"Sampling spacing: {min(engine.geometry.spacing_row, engine.geometry.spacing_col, engine.geometry.spacing_slice):.2f} mm\n"
+                                "Cross-section: perpendicular to local tangent (simplified straightened CPR)."
+                            )
+                    elif result["mode4"] == "3D Volume" and self.volume_view is None:
+                        self.oblique.title_label.setText("3D Volume")
+                        self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
+                    self.bottom_coord.setText(f"Patient: {engine.patient_coord_label()}")
+                    self.bottom_thickness.setText(
+                        f"Thickness: {engine.slab_thickness_mm:.1f} mm ({request['mode_text']})"
+                    )
+                    self.slice_thickness_label.setText(
+                        f"{max(engine.geometry.spacing_slice, engine.slab_thickness_mm):.2f} mm"
+                    )
+                except Exception as exc:
+                    self.bottom_coord.setText(f"MPR display update failed: {exc}")
+            self._continue_pending_mpr_refresh()
+
+        def failed(message):
+            clear_handle()
+            if current():
+                self.bottom_coord.setText(f"MPR refresh failed: {message}")
+            self._continue_pending_mpr_refresh()
+
+        def cancelled():
+            clear_handle()
+            if current() and self._mpr_pending_request is None:
+                self.bottom_coord.setText("MPR refresh cancelled; showing the previous view.")
+            self._continue_pending_mpr_refresh()
+
+        self._mpr_task = run_background_task(
+            self,
+            title="Refresh MPR Views",
+            label="Sampling multiplanar views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=5,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=700,
+        )
+        handle_ref["handle"] = self._mpr_task
 
     # ------------------------------------------------------------------ CPR
     def _clear_cpr(self):
@@ -1450,129 +2294,35 @@ class MPRWorkstation(QWidget):
         self._refresh_all()
 
     def _render_cpr_view(self):
-        """Render a simple straightened CPR into the 4th viewport."""
+        """Synchronous compatibility entry point; main refreshes are asynchronous."""
         if not self.engine or len(self._cpr_points) < 2:
-            # show placeholder
             self.oblique.title_label.setText("CPR Straightened")
-            self.oblique.info_label.setText("Define a centreline (CPR Centreline Points mode) then click Finish/Build CPR.")
+            self.oblique.info_label.setText(
+                "Define a centreline (CPR Centreline Points mode) then click Finish/Build CPR."
+            )
             return
-
-        pts = [np.asarray(p, dtype=np.float64) for p in self._cpr_points]
-        # Resample centreline to uniform spacing
-        spacing = min(self.engine.geometry.spacing_row, self.engine.geometry.spacing_col, self.engine.geometry.spacing_slice)
-        spacing = max(0.5, float(spacing))
-
-        # cumulative lengths
-        cum = [0.0]
-        for i in range(1, len(pts)):
-            cum.append(cum[-1] + float(np.linalg.norm(pts[i] - pts[i-1])))
-        total = cum[-1]
-        if total < 1e-6:
+        result = _build_cpr_render_data(
+            self.engine,
+            self._cpr_points,
+            self._wc,
+            self._ww,
+            photometric=self._photometric,
+            voi_lut_function=self._voi_lut_function,
+            dataset=self._display_dataset,
+            use_voi_lut=self._use_voi_lut,
+        )
+        if result is None:
             return
-        n_samples = max(10, int(np.ceil(total / spacing)) + 1)
-        s_vals = np.linspace(0.0, total, n_samples)
-
-        # interpolate points
-        sampled = []
-        for s in s_vals:
-            # find segment
-            seg = 0
-            for i in range(1, len(cum)):
-                if cum[i] >= s:
-                    seg = i - 1
-                    break
-                seg = i - 1
-            s0, s1 = cum[seg], cum[seg + 1]
-            t = 0.0 if abs(s1 - s0) < 1e-8 else (s - s0) / (s1 - s0)
-            p = pts[seg] * (1 - t) + pts[seg + 1] * t
-            sampled.append(p)
-        sampled = np.array(sampled, dtype=np.float64)
-
-        # Build straightened CPR: for each centreline point, sample a line perpendicular to tangent.
-        # Use a stable in-plane normal. Default perpendicular in axial-ish plane using volume row/col dirs.
-        # tangent
-        tangents = np.zeros_like(sampled)
-        for i in range(len(sampled)):
-            if i == 0:
-                t = sampled[1] - sampled[0]
-            elif i == len(sampled) - 1:
-                t = sampled[-1] - sampled[-2]
-            else:
-                t = sampled[i + 1] - sampled[i - 1]
-            n = float(np.linalg.norm(t))
-            tangents[i] = t / n if n > 1e-8 else np.array([1.0, 0.0, 0.0])
-
-        # choose reference "up" as slice_dir (or Z)
-        ref_up = self.engine.geometry.slice_dir.copy()
-        width_mm = max(40.0, min(self.engine.geometry.rows * self.engine.geometry.spacing_row,
-                                 self.engine.geometry.cols * self.engine.geometry.spacing_col) * 0.6)
-        half_w = width_mm / 2.0
-        n_w = max(32, int(np.ceil(width_mm / spacing)))
-        w_offsets = np.linspace(-half_w, half_w, n_w)
-
-        # sample CPR image: rows = along centreline, cols = perpendicular width
-        out = np.zeros((n_samples, n_w), dtype=np.float32)
-        for i in range(n_samples):
-            tan = tangents[i]
-            # perpendicular direction: cross(tangent, ref_up) gives lateral
-            lateral = np.cross(tan, ref_up)
-            ln = float(np.linalg.norm(lateral))
-            if ln < 1e-6:
-                lateral = np.cross(tan, self.engine.geometry.row_dir)
-                ln = float(np.linalg.norm(lateral))
-            if ln < 1e-6:
-                lateral = np.array([1.0, 0.0, 0.0])
-                ln = 1.0
-            lateral = lateral / ln
-            # sample points
-            coords = sampled[i][None, :] + lateral[None, :] * w_offsets[:, None]  # (n_w,3)
-            # convert to voxel coords
-            A = np.column_stack([
-                self.engine.geometry.row_dir * self.engine.geometry.spacing_col,
-                self.engine.geometry.col_dir * self.engine.geometry.spacing_row,
-                self.engine.geometry.slice_dir * self.engine.geometry.spacing_slice,
-            ])
-            rel = (coords.T - self.engine.geometry.origin.reshape(3, 1))
-            try:
-                sol = np.linalg.solve(A, rel)  # x,y,z
-            except Exception:
-                sol = np.vstack([
-                    (rel * self.engine.geometry.row_dir.reshape(3, 1)).sum(axis=0) / max(self.engine.geometry.spacing_col, 1e-8),
-                    (rel * self.engine.geometry.col_dir.reshape(3, 1)).sum(axis=0) / max(self.engine.geometry.spacing_row, 1e-8),
-                    (rel * self.engine.geometry.slice_dir.reshape(3, 1)).sum(axis=0) / max(self.engine.geometry.spacing_slice, 1e-8),
-                ])
-            x = sol[0]; y = sol[1]; z = sol[2]
-            # trilinear sample (reuse engine's interpolation via direct call)
-            from ..mpr.resampling import _trilinear_sample, _nearest_sample
-            vox = np.vstack([z, y, x])
-            if self.engine.interpolation == "nearest":
-                vals = _nearest_sample(self.engine.volume, vox, cval=0.0)
-            else:
-                vals = _trilinear_sample(self.engine.volume, vox, cval=0.0)
-            out[i, :] = vals
-
-        # Display CPR as image (rows=distance along centreline, cols=width)
-        img = _np_to_qimage(_normalize_to_u8(out, self._wc, self._ww))
-        # build a fake plane for overlay mapping (not meaningful for picking, but avoids crashes)
-        # Use a simple plane state
-        origin = sampled[0]
-        axis_u = np.array([1.0, 0.0, 0.0])  # dummy
-        axis_v = np.array([0.0, 1.0, 0.0])
-        plane = PlaneState("CPR", origin_patient=origin, axis_u=axis_u, axis_v=axis_v,
-                           spacing_u=spacing, spacing_v=spacing, width=out.shape[1], height=out.shape[0])
+        image, plane, info, pos_text, total, _width_mm, n_samples, n_width = result
         self.oblique.set_plane(plane)
         self.oblique.title_label.setText("CPR (Straightened)")
-        # no crosshair meaning here
-        self.oblique.set_image(img, None,
-                               f"Straightened CPR | length {total:.1f} mm | width {width_mm:.1f} mm | samples {n_samples}x{n_w}",
-                               f"{total:.1f}mm")
-        # store cross section info
+        self.oblique.set_image(_np_to_qimage(image), None, info, pos_text)
         self.cpr_info.setText(
             f"Centreline length: {total:.2f} mm\n"
             f"Points: {len(self._cpr_points)}\n"
-            f"CPR size: {n_samples} (along) x {n_w} (width) px\n"
-            f"Sampling spacing: {spacing:.2f} mm\n"
-            f"Cross-section: perpendicular to local tangent (simplified straightened CPR)."
+            f"CPR size: {n_samples} (along) x {n_width} (width) px\n"
+            f"Sampling spacing: {min(self.engine.geometry.spacing_row, self.engine.geometry.spacing_col, self.engine.geometry.spacing_slice):.2f} mm\n"
+            "Cross-section: perpendicular to local tangent (simplified straightened CPR)."
         )
 
     # ------------------------------------------------------------------ presets

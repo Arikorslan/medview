@@ -16,14 +16,11 @@ import sys
 
 import numpy as np
 import pydicom
-import pytest
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import (
     ExplicitVRLittleEndian,
-    ImplicitVRLittleEndian,
     NuclearMedicineImageStorage,
     PositronEmissionTomographyImageStorage,
-    UltrasoundImageStorage,
     generate_uid,
 )
 
@@ -270,18 +267,32 @@ from medview.main_window import MainWindow
 app = QApplication([])
 w = MainWindow(); w.resize(1000, 700); w.show(); app.processEvents()
 w.load_paths([Path(r"{nm_path}")])
-app.processEvents()
 
+def wait_for(predicate, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    app.processEvents()
+    return bool(predicate())
+
+assert wait_for(lambda: w._current_series is not None
+                and len(w._current_series.images) == 8
+                and w.slice_slider.maximum() == 7
+                and w._load_task is None), "async NM metadata load did not finish"
 series = w._current_series
-assert series is not None
+assert wait_for(lambda: w.viewport.image is series.images[w._current_index]
+                and w.viewport.image.pixels_loaded), "initial NM frame was not decoded"
 assert len(series.images) == 8, len(series.images)
 assert w.slice_slider.maximum() == 7, w.slice_slider.maximum()
 assert w.slice_slider.isEnabled()
 for idx in (0, 3, 7):
     w.slice_slider.setValue(idx)
-    app.processEvents()
-    assert w._current_index == idx
-    assert w.viewport.image is not None and w.viewport.image.pixels_loaded
+    assert wait_for(lambda: w._current_index == idx
+                    and w.viewport.image is series.images[idx]
+                    and w.viewport.image.pixels_loaded), "NM frame was not rendered: " + str(idx)
     assert w.viewport._pixmap_item.pixmap().width() > 0
 rows = dict(getattr(w.metadata_panel, "_rows", []))
 assert rows.get("Frame") == "8 / 8", rows.get("Frame")
@@ -294,12 +305,29 @@ w.toggle_cine(); app.processEvents()
 
 # A single-frame PT file next: still one image, still displays.
 w.load_paths([Path(r"{pt_path}")])
-app.processEvents()
+assert wait_for(lambda: w._current_series is not None
+                and len(w._current_series.images) == 1
+                and w._current_series.images[0].path == Path(r"{pt_path}")
+                and w._load_task is None), "async PT metadata load did not finish"
 s2 = w._current_series
 assert s2 is not None and len(s2.images) == 1
+assert wait_for(lambda: w.viewport.image is s2.images[0]
+                and w.viewport.image.pixels_loaded), "PT frame was not decoded"
 assert w.viewport.image.modality == "PT"
-assert w.viewport.image.pixels_loaded
-print("OK")
+w.close()
+deadline = time.time() + 10
+while time.time() < deadline:
+    app.processEvents()
+    handles = tuple(getattr(w, "_background_tasks", ()) or ())
+    prefetch = getattr(w._cine_prefetch, "_thread", None)
+    if (not any(handle.is_running() for handle in handles)
+            and (prefetch is None or not prefetch.is_alive())):
+        break
+    time.sleep(0.005)
+assert not any(handle.is_running() for handle in tuple(getattr(w, "_background_tasks", ()) or ()))
+prefetch = getattr(w._cine_prefetch, "_thread", None)
+assert prefetch is None or not prefetch.is_alive()
+print("OK", flush=True)
 '''
     res = _run_offscreen(tmp_path, code)
     assert res.returncode == 0, (res.stdout, res.stderr)

@@ -94,6 +94,21 @@ def load_volume(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
     suffix = path.suffix.lower()
     if suffix == ".npz":
         return load_volume_npz(path)
+    if suffix == ".npy":
+        # The jobs API explicitly allows NPY inputs. Load them without pickle
+        # support and reject mislabeled NPZ/object files rather than attempting
+        # to interpret arbitrary Python objects as image data.
+        try:
+            loaded = np.load(str(path), allow_pickle=False)
+        except Exception as e:
+            raise ValueError(f"Unable to load NPY volume safely: {e}") from e
+        if not isinstance(loaded, np.ndarray):
+            try:
+                loaded.close()
+            except Exception:
+                pass
+            raise ValueError("Expected a single NPY array, not an NPZ archive")
+        return loaded, {"format": "npy", "shape_zyx": list(loaded.shape)}
 
     # Try SimpleITK
     try:

@@ -7,7 +7,7 @@ Helper scripts for building the viewer and running the local AI service.
 ```text
 scripts/
   build/   Build/packaging scripts (Nuitka + Windows installer)
-  ai/      AI environment setup, model bundle install, and AI service helpers
+  ai/      AI environment setup, MONAI bundle install, and AI service helpers
 ```
 
 ## Build / packaging (`scripts/build/`)
@@ -32,13 +32,13 @@ bash scripts/build/build_linux_nuitka.sh
 - `setup_ai_env.py` / `setup_ai_env.sh` — cross-platform AI env setup
 - `start_ai_service.py` — start local FastAPI AI service
 - `stop_ai_service.py` — stop hint (service is managed by the viewer)
-- `check_gpu.py` — print torch/CUDA/MONAI availability
-- `install_ai_model_bundle.py` — download/install a MONAI bundle into `data/models`
+- `check_gpu.py` — print torch/CUDA/MONAI availability; `/system` also reports TotalSegmentator version when installed
+- `install_ai_model_bundle.py` — download/install a MONAI bundle into the configured models directory (default `~/.medview_ai/models`)
 
 ## Typical AI setup (Windows)
 
 ```bat
-scripts\ai\setup_ai_env_windows.cmd --torch cuda121
+scripts\ai\setup_ai_env_windows.cmd --torch cuda121 --with-totalsegmentator
 .venv-ai\Scripts\python.exe scripts\ai\install_ai_model_bundle.py spleen_ct_segmentation
 .venv-ai\Scripts\python.exe scripts\ai\check_gpu.py
 .venv-ai\Scripts\python.exe scripts\ai\start_ai_service.py
@@ -47,7 +47,7 @@ scripts\ai\setup_ai_env_windows.cmd --torch cuda121
 ## Typical AI setup (Linux/macOS)
 
 ```bash
-python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
 .venv-ai/bin/python scripts/ai/install_ai_model_bundle.py spleen_ct_segmentation
 .venv-ai/bin/python scripts/ai/check_gpu.py
 .venv-ai/bin/python scripts/ai/start_ai_service.py

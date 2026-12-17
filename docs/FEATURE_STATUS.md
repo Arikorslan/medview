@@ -76,7 +76,7 @@ Legend:
 - ✅ 3D surface generation (STL / OBJ / PLY / VTK export via marching cubes when scipy/skimage available)
 - ✅ Segmentation volume calculations (mm³ / cm³, voxel counts, bounding box, centroid in patient space — uses the volume geometry)
 - 🟡 DICOM SEG import and export (export/import implemented with highdicom; per-segment algorithm provenance MANUAL/SEMIAUTOMATIC/AUTOMATIC recorded in export and preserved on import; frame mapping by SOP UID or ImagePositionPatient)
-- 🟡 AI-assisted organ, bone, lesion and tumour segmentation (local AI service + MONAI bundles; spleen bundle adapter + threshold dev pipeline; more models installable)
+- 🟡 AI-assisted segmentation (local service; MONAI spleen-bundle target plus optional TotalSegmentator CT `total` / MR `total_mr`; fake-CLI tests cover routing/cancellation/labels; real model weights and clinical performance not validated)
 
 ## 6. DICOM Networking and PACS Integration
 - 🟡 DICOM C-STORE ✅ (send current DICOM), C-FIND ✅, C-MOVE ✅ (function/UI basic; final DIMSE status now checked — failures no longer report success), C-GET ✅

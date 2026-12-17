@@ -119,7 +119,7 @@ python -m medview path\to\folder
 
 ---
 
-## 6) Optional: Local AI segmentation service setup (MONAI)
+## 6) Optional: Local AI segmentation service setup (MONAI + TotalSegmentator)
 
 The AI service runs as a **separate local process** (FastAPI) and the GUI communicates with it over localhost. The viewer remains usable without AI.
 
@@ -131,13 +131,13 @@ From the project root:
 scripts\ai\setup_ai_env_windows.cmd
 ```
 
-This creates `.venv-ai` and installs AI dependencies. For NVIDIA CUDA (RTX series), use:
+This creates `.venv-ai` and installs AI dependencies (MONAI/PyTorch, SimpleITK by default). TotalSegmentator is an optional backend. For NVIDIA CUDA (RTX series), use:
 
 ```bat
 scripts\ai\setup_ai_env_windows.cmd --torch cuda121
 ```
 
-Options: `cuda121`, `cuda118`, `cuda124`, `cpu`, `skip`.
+Options: `cuda121`, `cuda118`, `cuda124`, `cpu`, `skip`. To install the optional TotalSegmentator runtime as well, add `--with-totalsegmentator`; this preserves the selected PyTorch wheel. The upstream task weights can download on first inference.
 
 ### 6.2 Create AI environment (cross-platform)
 
@@ -145,7 +145,13 @@ Options: `cuda121`, `cuda118`, `cuda124`, `cpu`, `skip`.
 python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
 ```
 
-Use `--torch cpu` for CPU-only, or `--torch skip` if you want to install PyTorch manually.
+Use `--torch cpu` for CPU-only, or `--torch skip` if you want to install PyTorch manually. Add `--with-totalsegmentator` to include the optional nnU-Net runtime. For example:
+
+```bash
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
+```
+
+The TotalSegmentator package is installed in the AI-service environment, not through the MONAI bundle installer. Its upstream model weights may be downloaded on first inference. MedView disables upstream anonymous usage statistics by default; set `MEDVIEW_AI_TOTALSEG_USAGE_STATS=1` in the service environment only if you explicitly want to opt in.
 
 ### 6.3 Install a MONAI bundle (example: spleen CT)
 
@@ -164,7 +170,7 @@ Linux/macOS:
 .venv-ai\Scripts\python.exe scripts\ai\start_ai_service.py
 ```
 
-The service defaults to `http://127.0.0.1:8009`.
+The service defaults to `http://127.0.0.1:8765`.
 
 You can also start/stop it from the MedView GUI: **AI Service** menu / **Segmentation > AI** tab.
 

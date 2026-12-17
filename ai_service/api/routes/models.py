@@ -33,6 +33,15 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
     # For now, "load" marks as ready. Real bundle preloading can be added.
     if m.bundle_id and not m.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{m.bundle_id}' is not installed.")
+    if m.backend == "totalsegmentator" and not m.installed:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "TotalSegmentator is not installed in the AI-service Python environment. "
+                "Install it there (for example, with scripts/ai/setup_ai_env.py --with-totalsegmentator), "
+                "then restart the service."
+            ),
+        )
     reg.set_loaded(model_id, True)
     return ModelInfo(**m.to_dict())
 
@@ -58,6 +67,15 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
     m = reg.get(model_id)
     if not m:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if m.backend == "totalsegmentator":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "TotalSegmentator is a Python runtime, not a MONAI bundle. Install the optional package "
+                "in the AI-service environment (see docs/AI_SERVICE.md); its task weights are downloaded "
+                "by upstream on first inference."
+            ),
+        )
     if not m.bundle_id:
         # Built-in non-bundle models are already available.
         m.installed = True

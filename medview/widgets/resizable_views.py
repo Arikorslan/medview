@@ -35,6 +35,8 @@ class ResizableViews(QWidget):
         self._views = [v for row in rows for v in row]
         self._saved_sizes = None
         self._maximized = None
+        self._divider_tooltips_enabled = True
+        self._divider_tooltip_text = "Drag the divider to resize the views"
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -59,6 +61,17 @@ class ResizableViews(QWidget):
         splitter.setStyleSheet('QSplitter { background: #000; } QSplitter::handle { background: transparent; }')
         splitter.setToolTip('Drag the divider to resize the views')
         return splitter
+
+    def set_divider_tooltips_enabled(self, enabled: bool) -> None:
+        """Toggle instructional divider tips to avoid competing with hover labels."""
+        self._divider_tooltips_enabled = bool(enabled)
+        text = self._divider_tooltip_text if self._divider_tooltips_enabled else ""
+        for splitter in (self.vertical, *self.rows):
+            splitter.setToolTip(text)
+            for index in range(1, splitter.count()):
+                handle = splitter.handle(index)
+                if handle is not None:
+                    handle.setToolTip(text)
 
     def toggle_maximize(self, view: QWidget) -> bool:
         """Show only view, or restore the exact previous divider proportions."""

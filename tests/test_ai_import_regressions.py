@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from test_medical_grade_fixes import _FAKE_SERIES_CODE, _run_offscreen
+
+
+def test_ai_import_undo_restores_all_labels_and_keeps_unaffected_provenance_manual(tmp_path: Path):
+    code = _FAKE_SERIES_CODE + r'''
+import numpy as np
+from PySide6.QtWidgets import QMessageBox
+from medview import notifications
+
+dlg = make_dialog(make_series(n=8))
+# Existing two-segment manual state, including metadata that must survive undo.
+dlg.seg_model.labels[:] = 0
+dlg.seg_model.labels[0, 1:3, 1:3] = 1
+seg2 = dlg.seg_model.add_segment(name="Manual segment two")
+assert seg2.label == 2
+seg2.algorithm_type = "MANUAL"
+seg2.provenance = {"source": "hand-drawn"}
+dlg.seg_model.labels[1, 10:12, 10:12] = 2
+dlg.seg_model.active_label = 1
+dlg.mask = dlg.seg_model.active_mask().astype(np.uint8)
+original_labels = dlg.seg_model.labels.copy()
+original_segments = {
+    label: (seg.name, seg.algorithm_type, dict(seg.provenance))
+    for label, seg in dlg.seg_model.segments.items()
+}
+
+notifications.question = lambda *args, **kwargs: QMessageBox.StandardButton.Yes
+notifications.warning = lambda *args, **kwargs: None
+notifications.information = lambda *args, **kwargs: None
+
+result_path = Path("%s") / "multi_mask.npz"
+ai_mask = np.zeros(dlg.volume.shape, dtype=np.uint8)
+ai_mask[2, 20:22, 20:22] = 1
+ai_mask[3, 30:32, 30:32] = 2
+np.savez_compressed(result_path, volume=ai_mask)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "AI one", "2": "AI two"}}
+dlg._ai_last_result_model_id = "audit-model"
+dlg._ai_last_result_job_id = "audit-job"
+dlg._ai_import_result()
+assert set(np.unique(dlg.seg_model.labels)) == {0, 1, 2}
+assert dlg.seg_model.segments[1].algorithm_type == "AUTOMATIC"
+assert dlg.seg_model.segments[2].algorithm_type == "AUTOMATIC"
+
+imported_labels = dlg.seg_model.labels.copy()
+imported_segments = {
+    label: (seg.name, seg.algorithm_type, dict(seg.provenance))
+    for label, seg in dlg.seg_model.segments.items()
+}
+dlg._undo_mask()
+assert np.array_equal(dlg.seg_model.labels, original_labels), "Undo must restore the entire pre-import label volume"
+for label, expected in original_segments.items():
+    seg = dlg.seg_model.segments[label]
+    assert (seg.name, seg.algorithm_type, dict(seg.provenance)) == expected
+
+dlg._redo_mask()
+assert np.array_equal(dlg.seg_model.labels, imported_labels), "Redo must restore all imported labels"
+for label, expected in imported_segments.items():
+    seg = dlg.seg_model.segments[label]
+    assert (seg.name, seg.algorithm_type, dict(seg.provenance)) == expected
+# Return to the original state before the next independent import scenario.
+dlg._undo_mask()
+assert np.array_equal(dlg.seg_model.labels, original_labels)
+
+# A binary class-1 result replaces only the active segment. An unrelated
+# existing segment and its manual provenance must not be relabeled as AI.
+dlg.seg_model.labels[:] = 0
+dlg.seg_model.labels[1, 10:12, 10:12] = 2
+dlg.seg_model.active_label = 1
+dlg.seg_model.segments[2].algorithm_type = "MANUAL"
+dlg.seg_model.segments[2].provenance = {"source": "hand-drawn"}
+dlg.mask = dlg.seg_model.active_mask().astype(np.uint8)
+binary_mask = np.zeros(dlg.volume.shape, dtype=np.uint8)
+binary_mask[4, 22:24, 22:24] = 1
+np.savez_compressed(result_path, volume=binary_mask)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "AI organ"}}
+dlg._ai_import_result()
+assert dlg.seg_model.segments[1].algorithm_type == "AUTOMATIC"
+assert dlg.seg_model.segments[2].algorithm_type == "MANUAL"
+assert dlg.seg_model.segments[2].provenance == {"source": "hand-drawn"}
+assert int(np.count_nonzero(dlg.seg_model.labels == 2)) == 4
+
+# Reject fractional masks rather than silently rounding labels into a new SEG.
+previous = dlg.seg_model.labels.copy()
+fractional = np.zeros(dlg.volume.shape, dtype=np.float32)
+fractional[3, 4:6, 4:6] = 0.7
+np.savez_compressed(result_path, volume=fractional)
+errors = []
+notifications.warning = lambda *args, **kwargs: errors.append(str(args[-1]))
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {}}
+dlg._ai_import_result()
+assert np.array_equal(dlg.seg_model.labels, previous)
+assert errors and "non-integer" in errors[-1].lower(), errors
+
+dlg.close()
+app.processEvents()
+print("OK")
+''' % str(tmp_path)
+    result = _run_offscreen(tmp_path, code)
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert "OK" in result.stdout

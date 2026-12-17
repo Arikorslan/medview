@@ -27,12 +27,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return v.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name, "").strip()
+    return Path(value).expanduser() if value else None
+
+
 @dataclass
 class ServiceConfig:
     host: str = field(default_factory=lambda: _env("MEDVIEW_AI_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: _env_int("MEDVIEW_AI_PORT", 8765))
     data_dir: Path = field(default_factory=lambda: Path(_env("MEDVIEW_AI_DATA_DIR", str(Path.home() / ".medview_ai"))))
-    models_dir: Path = field(default_factory=lambda: Path(_env("MEDVIEW_AI_MODELS_DIR", "")) or Path())
+    models_dir: Path | None = field(default_factory=lambda: _env_path("MEDVIEW_AI_MODELS_DIR"))
     jobs_dir: Path = field(default_factory=lambda: Path())
     results_dir: Path = field(default_factory=lambda: Path())
     logs_dir: Path = field(default_factory=lambda: Path())
@@ -44,10 +49,8 @@ class ServiceConfig:
 
     def finalize(self) -> "ServiceConfig":
         self.data_dir = self.data_dir.expanduser().resolve()
-        if not str(self.models_dir):
-            self.models_dir = self.data_dir / "models"
-        else:
-            self.models_dir = self.models_dir.expanduser().resolve()
+        configured_models_dir = self.models_dir or self.data_dir / "models"
+        self.models_dir = configured_models_dir.expanduser().resolve()
         self.jobs_dir = self.data_dir / "jobs"
         self.results_dir = self.data_dir / "results"
         self.logs_dir = self.data_dir / "logs"

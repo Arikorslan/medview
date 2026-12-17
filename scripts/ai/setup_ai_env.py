@@ -7,6 +7,7 @@ Examples:
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cpu
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch skip   # if torch already installed
+  python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
 
 Torch options:
   cpu      -> official CPU wheels
@@ -52,6 +53,11 @@ def main() -> int:
                     help="PyTorch wheel type to install (default: cuda121)")
     ap.add_argument("--skip-monai", action="store_true", help="Do not install MONAI")
     ap.add_argument("--skip-simpleitk", action="store_true", help="Do not install SimpleITK")
+    ap.add_argument(
+        "--with-totalsegmentator",
+        action="store_true",
+        help="Install optional TotalSegmentator runtime in addition to MONAI",
+    )
     ap.add_argument("--upgrade-pip", action="store_true", default=True, help="Upgrade pip/setuptools/wheel first")
     args = ap.parse_args()
 
@@ -102,6 +108,14 @@ def main() -> int:
             print(f"Warning: could not install pytorch-ignite (optional): {e}")
     else:
         print("Skipping MONAI install (--skip-monai)")
+
+    if args.with_totalsegmentator:
+        # Optional: keep this out of the default AI environment because the
+        # nnU-Net runtime adds substantial dependencies and model weights are
+        # fetched by TotalSegmentator on first inference.
+        # Avoid `-U` here: it could replace the specifically selected PyTorch
+        # CUDA/CPU wheel while resolving TotalSegmentator's dependencies.
+        run([str(vpy), "-m", "pip", "install", "TotalSegmentator"])
 
     print("\n=== Setup complete ===")
     print(f"AI env python: {vpy}")

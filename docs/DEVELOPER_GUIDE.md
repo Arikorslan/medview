@@ -1,8 +1,8 @@
 # MedView Developer Guide
 
-> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
+> **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [Responsiveness](RESPONSIVENESS.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
 
-This guide explains the MedView codebase structure, runtime architecture, and how to extend it safely (including adding new MONAI model bundles/packages to the local AI service).
+This guide explains the MedView codebase structure, runtime architecture, and how to extend it safely (including MONAI bundles and optional TotalSegmentator tasks in the local AI service).
 
 > **Project status:** prototype/research/learning code. **Not for clinical diagnosis.**  
 > **AI status:** experimental/local inference workflow. AI outputs are candidate masks and must be reviewed by a human.
@@ -16,7 +16,7 @@ MedView is a desktop DICOM viewer (PySide6) with:
 - MPR workstation (axial/coronal/sagittal, oblique support in engine)
 - Segmentation workspace (manual/semi-auto tools, mask import/export, 3D preview window)
 - PACS networking (pynetdicom; optional)
-- Optional **local AI segmentation service** (FastAPI + MONAI/PyTorch) that runs as a separate process
+- Optional **local AI segmentation service** (FastAPI + MONAI/PyTorch and optional TotalSegmentator) that runs as a separate process
 
 ### Key principle (AI)
 The AI service is **independent** from the GUI:
@@ -40,6 +40,7 @@ medview/                          # project root
   docs/                           # documentation
     SETUP_ENVIRONMENT.md          # setup guide
     BUILD_NUITKA.md               # compile/build guide
+    RESPONSIVENESS.md             # GUI worker-thread and stale-result conventions
     AI_SERVICE.md                 # AI service usage/setup
     DEVELOPER_GUIDE.md            # this file
     FEATURE_STATUS.md             # feature/limitation mapping
@@ -113,12 +114,14 @@ medview/                          # project root
     main.py                       # FastAPI app entrypoint
     config.py                     # env/config (models_dir, data_dir, host/port, limits)
     api/routes/                   # /health, /system, /models, /jobs, /ws
-    engine/                       # device detection + inference engine
+    engine/                       # inference engine + optional TotalSegmentator runner
+      totalsegmentator_runner.py  # isolated CLI child process, cancel/log/geometry handling
     imaging/                      # volume/mask IO for service
     jobs/                         # async job manager
-    models/                       # model registry + bundle adapters
+    models/                       # model registry + optional-runtime discovery
       model_registry.py
-      adapters/
+      totalsegmentator.py         # lazy package/version/task-label lookup
+      adapters/                   # MONAI bundle adapters
         base.py
         spleen.py
     tests/                        # API smoke/IO tests
@@ -167,9 +170,12 @@ MainWindow / SegmentationDialog (AI tab)
 AI inference job:
   GUI exports volume (NPZ/NIfTI) + geometry manifest JSON (medview/ai/volume_export.py)
   -> POST /jobs (model_id, input_path, geometry, device, params)
-  -> JobManager runs InferenceEngine in background
+  -> JobManager routes to threshold / MONAI bundle / TotalSegmentator backend
+  -> TotalSegmentator runs as a cancellable child process; task labels come from upstream metadata
   -> result mask (.npz) + meta.json
-  -> GUI polls job and imports mask back into segmentation model
+  -> GUI polls job, applies available segment names, and imports the candidate mask
+
+TotalSegmentator tasks currently exposed are CT `total` and MR `total_mr` (single 3D volume only). Its weights can download on first use; MedView opts out of its anonymous usage statistics by default. Real model inference must be validated in the target AI environment.
 ```
 
 ### 3.3 Geometry/provenance contract (critical)
@@ -225,7 +231,8 @@ Contains:
 ### `medview/widgets/segmentation_dialog.py`
 Segmentation workspace UI (largest file). Includes:
 - slice views (`_MaskSliceView`) for axial/coronal/sagittal
-- view transforms (rotate/flip), zoom/pan, wheel slice scroll
+- view transforms (rotate/flip), zoom/pan, wheel slice scroll, and per-view size/aspect adjustment
+- image and segmentation overlay are composed on the voxel grid, then transformed together as one pixmap so differing pane sizes do not shift the mask relative to the slice
 - drawing/brush/threshold/region grow tools
 - measurement tools in segmentation view
 - mask import/export (NPZ/NPY/NIfTI/NRRD/DICOM SEG)
@@ -252,9 +259,11 @@ Geometry and MPR computation layer.
 - Do not block GUI thread with network calls, file decoding loops, or model inference.
 - Keep DICOM geometry explicit (`zyx` volume order; LPS-aware patient coords where used).
 - Prefer small, testable functions in `medview/segmentation/*`, `medview/mpr/*`, `ai_service/*`.
-- When adding AI features, fail with clear errors (missing deps, missing bundle, shape mismatch).
+- When adding AI features, fail with clear errors (missing deps, missing bundle, shape/modality mismatch).
 - Never silently treat "no mask produced" as success.
-- Avoid hardcoded clinical assumptions. Use bundle metadata/config/adapter for labels/params.
+- Avoid hardcoded clinical labels. Read MONAI bundle metadata or TotalSegmentator task maps from the installed upstream package.
+- Invoke external inference with an argument list (never `shell=True`), keep it cancellable, and test with a fake executable.
+- Keep TotalSegmentator optional/lazy; its usage statistics are disabled by default and model weights may download on first run.
 
 ### Style
 - Python 3.10+ type hints where practical.
@@ -277,6 +286,7 @@ python -m medview
 ### Run AI service (separate env)
 ```bash
 python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121
+# Add --with-totalsegmentator to install the optional nnU-Net runtime as well.
 .venv-ai/Scripts/python scripts/ai/start_ai_service.py   # Windows
 # or .venv-ai/bin/python scripts/ai/start_ai_service.py
 ```
@@ -296,7 +306,9 @@ python -m pytest ai_service/tests/ -v
 ```
 The GUI tests spawn offscreen-Qt subprocesses (see `tests/test_medical_grade_fixes.py`
 and `tests/test_deep_scan_round2.py` for the fixture helpers). Some IO tests skip
-when optional deps (SimpleITK/nibabel) are missing.
+when optional deps (SimpleITK/nibabel) are missing. `ai_service/tests/test_totalsegmentator.py`
+uses a fake CLI for output, label-map, privacy-default and cancellation coverage; it does not
+replace a real-model acceptance test on the target GPU/CPU.
 
 Deep-scan findings and their regression tests are archived under
 `docs/scan_reports/`.
@@ -360,12 +372,14 @@ Use the AI env (`.venv-ai`) where MONAI is installed:
 # .venv-ai/bin/python scripts/ai/install_ai_model_bundle.py <bundle_name>     # Linux/macOS
 ```
 
-This downloads into the configured models dir (`data/models` by default).
+This downloads into the configured models directory (`$MEDVIEW_AI_DATA_DIR/models`, default `~/.medview_ai/models`), unless `MEDVIEW_AI_MODELS_DIR` overrides it.
 
 Manual equivalent:
 ```python
 from monai.bundle import download
-download(name="<bundle_name>", bundle_dir="data/models")
+from ai_service.config import load_config
+
+download(name="<bundle_name>", bundle_dir=str(load_config().models_dir))
 ```
 
 ### Step 3 — Register the model in the service
@@ -404,7 +418,7 @@ Notes:
 - `id` is what the GUI sends as `model_id`.
 - `bundle_id` is the bundle folder name under `models_dir`.
 - `installed` is computed by `ModelRegistry.refresh_install_status()` (bundle dir exists).
-- If you need per-user local overrides without code changes, `data/models/registry.json` can overlay entries.
+- If you need local overrides without code changes, `registry.json` in the configured models directory (default `~/.medview_ai/models/registry.json`) can overlay entries.
 
 ### Step 4 — Add an adapter (recommended)
 
@@ -529,7 +543,7 @@ Keep the same output contract:
 
 ## 10) AI service API (local)
 
-Base URL (default): `http://127.0.0.1:8009/api/v1`
+Base URL (default): `http://127.0.0.1:8765/api/v1`
 
 Endpoints:
 - `GET /health` — liveness

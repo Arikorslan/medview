@@ -199,10 +199,12 @@ def sample_slab(
         return sample_plane(volume, geometry, origin_patient, axis_u_patient, axis_v_patient,
                             out_width, out_height, spacing_u, spacing_v, interpolation)
 
-    # Choose sampling step: min spacing component along normal
+    # Use the perpendicular slice interval rather than the longer sheared k-step
+    # when a tilted stack has an in-plane component.
     if step_mm is None:
-        step_mm = min(geometry.spacing_row, geometry.spacing_col, geometry.spacing_slice)
-        step_mm = max(0.5, float(step_mm))
+        plane_spacing = geometry.slice_plane_spacing
+        step_mm = min(geometry.spacing_row, geometry.spacing_col, plane_spacing)
+        step_mm = max(0.01, float(step_mm))
     n = max(1, int(np.ceil(thickness / max(step_mm, 1e-6))))
     offsets = np.linspace(-thickness / 2.0, thickness / 2.0, n)
 

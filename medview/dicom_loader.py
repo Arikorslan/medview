@@ -78,6 +78,7 @@ class DicomImage:
     study_uid: str = ""
     sop_instance_uid: str = ""
     transfer_syntax: str = ""
+    voi_lut_function: str = "LINEAR"
 
     @property
     def display_name(self) -> str:
@@ -127,6 +128,53 @@ def _pixel_spacing(ds: FileDataset) -> tuple[float, float] | None:
     except Exception:
         pass
     return None
+
+
+def _shared_functional_group_item(ds, sequence_name: str, item_index: int = 0):
+    """Return the first item of a shared functional-group sequence if present."""
+    try:
+        shared = getattr(ds, "SharedFunctionalGroupsSequence", None)
+        if not shared:
+            return None
+        sequence = getattr(shared[0], sequence_name, None)
+        if sequence and len(sequence) > item_index:
+            return sequence[item_index]
+    except Exception:
+        pass
+    return None
+
+
+def _image_orientation(ds) -> tuple[float, ...] | None:
+    """Read IOP from Enhanced shared groups before the classic top-level tag."""
+    plane = _shared_functional_group_item(ds, "PlaneOrientationSequence")
+    iop = getattr(plane, "ImageOrientationPatient", None) if plane is not None else None
+    if iop is None:
+        iop = getattr(ds, "ImageOrientationPatient", None)
+    if iop is None or len(iop) < 6:
+        return None
+    try:
+        values = tuple(float(value) for value in iop[:6])
+        vector = np.asarray(values, dtype=np.float64)
+        if (not np.all(np.isfinite(vector))
+                or np.linalg.norm(vector[:3]) <= 1e-8
+                or np.linalg.norm(vector[3:6]) <= 1e-8
+                or np.linalg.norm(np.cross(vector[:3], vector[3:6])) <= 1e-8):
+            return None
+        return values
+    except Exception:
+        return None
+
+
+def _shared_pixel_value_transformation(ds) -> tuple[float, float] | None:
+    """Read the Enhanced shared PixelValueTransformationSequence, if any."""
+    item = _shared_functional_group_item(ds, "PixelValueTransformationSequence")
+    if item is None:
+        return None
+    slope = getattr(item, "RescaleSlope", None)
+    intercept = getattr(item, "RescaleIntercept", None)
+    if slope is None and intercept is None:
+        return None
+    return (_safe_float(slope, 1.0), _safe_float(intercept, 0.0))
 
 
 def _slice_location(ds: FileDataset) -> Optional[float]:
@@ -191,6 +239,7 @@ def _extract_metadata(ds: FileDataset, path: Path) -> dict:
         "intercept": intercept,
         "window_center": window_center,
         "window_width": window_width,
+        "voi_lut_function": str(getattr(ds, "VOILUTFunction", "LINEAR") or "LINEAR").strip().upper(),
         "pixel_spacing": _pixel_spacing(ds),
         "slice_location": _slice_location(ds),
         "instance_number": _safe_int(getattr(ds, "InstanceNumber", None)),
@@ -502,6 +551,20 @@ def _apply_palette_lut(arr: np.ndarray, ds) -> Optional[np.ndarray]:
         return None
 
 
+def _apply_modality_transform(arr: np.ndarray, ds, slope: float, intercept: float) -> np.ndarray:
+    """Apply a DICOM Modality LUT or Rescale Slope/Intercept (never both)."""
+    if getattr(ds, "ModalityLUTSequence", None):
+        try:
+            from pydicom.pixels import apply_modality_lut
+        except Exception as exc:
+            raise RuntimeError("pydicom Modality LUT support is unavailable") from exc
+        try:
+            return np.asarray(apply_modality_lut(arr, ds), dtype=np.float32)
+        except Exception as exc:
+            raise ValueError(f"Unable to apply DICOM Modality LUT: {exc}") from exc
+    return np.asarray(arr, dtype=np.float32) * float(slope) + float(intercept)
+
+
 def _decode_pixels(
     ds: FileDataset,
     meta: dict,
@@ -538,7 +601,7 @@ def _decode_pixels(
 
     # Convert to modality values (float32)
     if samples_per_pixel == 1 and arr.ndim == 2:
-        modality = arr.astype(np.float32) * float(slope) + float(intercept)
+        modality = _apply_modality_transform(arr, ds, slope, intercept)
         min_v = float(np.min(modality))
         max_v = float(np.max(modality))
         if window_center is None or window_width is None or window_width <= 0:
@@ -574,6 +637,78 @@ def _per_frame_metadata(ds, n_frames: int) -> list[dict]:
     for i in range(min(n_frames, len(groups))):
         g = groups[i]
         entry: dict = {}
+        try:
+            content = getattr(g, "FrameContentSequence", None)
+            if content:
+                frame_content = content[0]
+                for source_name, target_name in (
+                    ("TemporalPositionIndex", "temporal_position_index"),
+                    ("FrameAcquisitionNumber", "acquisition_number"),
+                    ("FrameReferenceDateTime", "frame_reference_datetime"),
+                ):
+                    value = getattr(frame_content, source_name, None)
+                    if value is not None:
+                        entry[target_name] = str(value) if source_name.endswith("DateTime") else value
+                dimension_values = getattr(frame_content, "DimensionIndexValues", None)
+                if dimension_values is not None:
+                    try:
+                        if hasattr(dimension_values, "__iter__") and not isinstance(
+                            dimension_values, (str, bytes)
+                        ):
+                            raw_dimension_values = dimension_values
+                        else:
+                            # pydicom returns a scalar for a single DimensionIndexValue
+                            # even though the DICOM attribute has VM 1-n.
+                            raw_dimension_values = (dimension_values,)
+                        entry["dimension_index_values"] = tuple(
+                            int(value) for value in raw_dimension_values
+                        )
+                        dimensions = getattr(ds, "DimensionIndexSequence", None)
+                        if dimensions:
+                            for dim_index, dimension in enumerate(dimensions):
+                                if dim_index >= len(entry["dimension_index_values"]):
+                                    break
+                                pointer = getattr(dimension, "DimensionIndexPointer", None)
+                                pointer_text = str(pointer)
+                                indexed_value = entry["dimension_index_values"][dim_index]
+                                if pointer_text == "(0020, 9128)":
+                                    entry.setdefault("temporal_position_index", indexed_value)
+                                elif pointer_text == "(0018, 0086)":
+                                    entry.setdefault("echo_number", indexed_value)
+                                elif pointer_text == "(0020, 9156)":
+                                    entry.setdefault("acquisition_number", indexed_value)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            echo_sequence = getattr(g, "MREchoSequence", None)
+            if echo_sequence:
+                echo = echo_sequence[0]
+                echo_number = getattr(echo, "EchoNumbers", None)
+                echo_time = getattr(echo, "EffectiveEchoTime", None)
+                if echo_number is not None:
+                    entry["echo_number"] = echo_number
+                if echo_time is not None:
+                    entry["echo_time"] = echo_time
+        except Exception:
+            pass
+        try:
+            cardiac = getattr(g, "CardiacSynchronizationSequence", None)
+            if cardiac:
+                trigger_time = getattr(cardiac[0], "TriggerTime", None)
+                if trigger_time is not None:
+                    entry["trigger_time"] = trigger_time
+        except Exception:
+            pass
+        try:
+            orientation = getattr(g, "PlaneOrientationSequence", None)
+            if orientation:
+                iop = getattr(orientation[0], "ImageOrientationPatient", None)
+                if iop is not None and len(iop) >= 6:
+                    entry["image_orientation_patient"] = tuple(float(v) for v in iop[:6])
+        except Exception:
+            pass
         try:
             plane = getattr(g, "PlanePositionSequence", None)
             if plane:
@@ -624,6 +759,21 @@ def _shared_pixel_spacing(ds) -> tuple[float, float] | None:
     return None
 
 
+def _shared_image_orientation(ds) -> tuple[float, ...] | None:
+    """Read shared Enhanced orientation when it is not overridden per frame."""
+    try:
+        shared = getattr(ds, "SharedFunctionalGroupsSequence", None)
+        if shared:
+            planes = getattr(shared[0], "PlaneOrientationSequence", None)
+            if planes:
+                iop = getattr(planes[0], "ImageOrientationPatient", None)
+                if iop is not None and len(iop) >= 6:
+                    return tuple(float(value) for value in iop[:6])
+    except Exception:
+        pass
+    return None
+
+
 def _build_image(
     path: Path,
     ds: FileDataset,
@@ -635,8 +785,17 @@ def _build_image(
 ) -> DicomImage:
     """Create a DicomImage for one frame of a dataset."""
     fm = frame_meta or {}
-    slope = fm.get("slope") if fm.get("slope") is not None else meta["slope"]
-    intercept = fm.get("intercept") if fm.get("intercept") is not None else meta["intercept"]
+    shared_transform = _shared_pixel_value_transformation(ds)
+    slope = (
+        fm.get("slope") if fm.get("slope") is not None
+        else shared_transform[0] if shared_transform is not None
+        else meta["slope"]
+    )
+    intercept = (
+        fm.get("intercept") if fm.get("intercept") is not None
+        else shared_transform[1] if shared_transform is not None
+        else meta["intercept"]
+    )
     pixel_spacing = fm.get("pixel_spacing") or meta["pixel_spacing"]
     slice_location = fm.get("slice_location")
     if slice_location is None:
@@ -646,6 +805,10 @@ def _build_image(
     frame_meta_for_decode["slope"] = slope
     frame_meta_for_decode["intercept"] = intercept
     frame_meta_for_decode["number_of_frames"] = number_of_frames
+    if frame_meta_for_decode.get("orientation") is None:
+        frame_meta_for_decode["orientation"] = _image_orientation(ds)
+    if frame_meta_for_decode.get("shared_slope_intercept") is None:
+        frame_meta_for_decode["shared_slope_intercept"] = _shared_pixel_value_transformation(ds)
 
     window_center = meta["window_center"]
     window_width = meta["window_width"]
@@ -708,6 +871,7 @@ def _build_image(
         sop_instance_uid=meta["sop_instance_uid"],
         transfer_syntax=meta["transfer_syntax"],
         units=meta.get("units", ""),
+        voi_lut_function=meta.get("voi_lut_function", "LINEAR"),
     )
 
 
@@ -734,6 +898,10 @@ def load_dicom_frames(path: str | Path, defer_pixels: bool = False) -> list[Dico
 
     number_of_frames = max(1, int(meta["number_of_frames"] or 1))
     per_frame = _per_frame_metadata(ds, number_of_frames)
+    shared_orientation = _shared_image_orientation(ds)
+    if shared_orientation is not None:
+        for frame in per_frame:
+            frame.setdefault("image_orientation_patient", shared_orientation)
     images = [
         _build_image(
             path,
@@ -800,10 +968,15 @@ def ensure_pixels_loaded(image: DicomImage) -> DicomImage:
 
         meta = _extract_metadata(ds, image.path)
         fm = getattr(image, "frame_meta", None) or {}
+        shared_transform = _shared_pixel_value_transformation(ds)
         if fm.get("slope") is not None:
             meta["slope"] = float(fm["slope"])
+        elif shared_transform is not None:
+            meta["slope"] = float(shared_transform[0])
         if fm.get("intercept") is not None:
             meta["intercept"] = float(fm["intercept"])
+        elif shared_transform is not None:
+            meta["intercept"] = float(shared_transform[1])
         if fm.get("pixel_spacing"):
             meta["pixel_spacing"] = fm["pixel_spacing"]
         if getattr(image, "frame_meta", None) is None:
@@ -833,6 +1006,117 @@ def ensure_pixels_loaded(image: DicomImage) -> DicomImage:
     return image
 
 
+def _apply_voi_lut_u8(arr: np.ndarray, dataset) -> np.ndarray | None:
+    """Apply the first DICOM VOI LUT and scale its declared output depth to u8."""
+    sequence = getattr(dataset, "VOILUTSequence", None) if dataset is not None else None
+    if not sequence:
+        return None
+    try:
+        from pydicom.pixels import apply_voi_lut
+        # VOI LUT input indexes are integer values; modality samples are kept
+        # float32 for downstream measurement, so truncate only for LUT lookup.
+        lut_input = np.trunc(np.asarray(arr)).astype(np.int64)
+        transformed = np.asarray(
+            apply_voi_lut(lut_input, dataset, index=0, prefer_lut=True), dtype=np.float64
+        )
+        descriptor = getattr(sequence[0], "LUTDescriptor", None)
+        if descriptor is None or len(descriptor) < 3:
+            return None
+        bits = int(descriptor[2])
+        if bits < 1 or bits > 16:
+            return None
+        max_value = float((1 << bits) - 1)
+        transformed = np.clip(transformed, 0.0, max_value)
+        return np.ascontiguousarray(np.rint(transformed * (255.0 / max_value)).astype(np.uint8))
+    except Exception:
+        return None
+
+
+def apply_window_level_array(
+    arr: np.ndarray,
+    window_center: float,
+    window_width: float,
+    *,
+    photometric: str = "MONOCHROME2",
+    invert: bool = False,
+    voi_lut_function: str = "LINEAR",
+    dataset=None,
+    use_voi_lut: bool = False,
+) -> np.ndarray:
+    """Map modality values to uint8 using DICOM VOI/window semantics.
+
+    ``use_voi_lut`` is explicit so callers can use the stored VOI LUT for the
+    default presentation while still allowing an interactive WC/WW override.
+    For ``LINEAR``, the DICOM half-unit and width-minus-one rule is applied;
+    ``LINEAR_EXACT`` and ``SIGMOID`` are also supported.
+    """
+    source = np.asarray(arr)
+    photo = str(photometric or "MONOCHROME2").strip().upper()
+    if source.ndim == 3 or photo == "PALETTE COLOR":
+        ww = max(1.0, float(window_width))
+        wc = float(window_center)
+        low, high = wc - ww / 2.0, wc + ww / 2.0
+        scaled = np.clip(source.astype(np.float64), low, high)
+        out = np.rint((scaled - low) * (255.0 / max(high - low, 1e-12))).astype(np.uint8)
+        if out.ndim == 2:
+            out = np.stack([out, out, out], axis=-1)
+        if out.shape[-1] == 4:
+            out = out[..., :3]
+        if invert:
+            out = 255 - out
+        return np.ascontiguousarray(out)
+
+    if use_voi_lut and dataset is not None:
+        lut = _apply_voi_lut_u8(source, dataset)
+        if lut is not None:
+            out = lut
+        else:
+            out = None
+    else:
+        out = None
+
+    if out is None:
+        wc = float(window_center)
+        ww = max(1.0, float(window_width))
+        values = source.astype(np.float64)
+        function = str(voi_lut_function or "LINEAR").strip().upper()
+        if function == "SIGMOID":
+            exponent = np.clip(-4.0 * (values - wc) / ww, -60.0, 60.0)
+            mapped = 255.0 / (1.0 + np.exp(exponent))
+        elif function == "LINEAR_EXACT":
+            low = wc - ww / 2.0
+            high = wc + ww / 2.0
+            mapped = np.clip((values - low) * (255.0 / ww), 0.0, 255.0)
+        else:
+            # DICOM default VOI LUT Function: LINEAR.
+            if ww <= 1.0:
+                mapped = np.where(values <= wc - 0.5, 0.0, 255.0)
+            else:
+                low = wc - 0.5 - (ww - 1.0) / 2.0
+                high = wc - 0.5 + (ww - 1.0) / 2.0
+                mapped = np.clip((values - low) * (255.0 / (ww - 1.0)), 0.0, 255.0)
+        out = np.ascontiguousarray(np.rint(mapped).astype(np.uint8))
+
+    # MONOCHROME1: low modality values are white. Apply the user inversion
+    # independently so toggling it reverses either photometric presentation.
+    if photo == "MONOCHROME1":
+        out = 255 - out
+    if invert:
+        out = 255 - out
+    return np.ascontiguousarray(out)
+
+
+def _uses_default_window(image: DicomImage, window_center: float, window_width: float) -> bool:
+    """Allow integer W/L sliders to retain a non-integer DICOM default LUT."""
+    try:
+        return (
+            abs(float(window_center) - float(image.window_center)) <= 0.5
+            and abs(float(window_width) - float(image.window_width)) <= 0.5
+        )
+    except Exception:
+        return False
+
+
 def apply_window_level(
     image: DicomImage,
     window_center: float,
@@ -841,18 +1125,13 @@ def apply_window_level(
 ) -> np.ndarray:
     """Return an 8-bit display array (H,W) for grayscale or (H,W,3) for color.
 
-    This applies VOI LUT (linear) and MONOCHROME1 inversion.
+    Applies an available VOI LUT for the default presentation, DICOM VOI
+    Window Center/Width function, then MONOCHROME1 and user inversion.
     """
     if image.modality_pixels is None:
         raise ValueError("Pixel data not loaded. Call ensure_pixels_loaded() first.")
 
-    ww = max(1.0, float(window_width))
-    wc = float(window_center)
-    low = wc - ww / 2.0
-    high = wc + ww / 2.0
-
     arr = image.modality_pixels
-
     if image.photometric.upper() == "PALETTE COLOR" and arr.ndim == 3:
         # Palette LUT colours are already final RGB in 0..255 - show as-is.
         out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
@@ -862,34 +1141,17 @@ def apply_window_level(
             out = out[..., :3]
         return np.ascontiguousarray(out)
 
-    if image.samples_per_pixel > 1 or arr.ndim == 3:
-        # Color/RGB: simple clip/scale
-        out = np.clip(arr, low, high)
-        out = (out - low) / (high - low) * 255.0
-        out = out.astype(np.uint8)
-        if invert:
-            out = 255 - out
-        # Ensure 3 channels
-        if out.ndim == 2:
-            out = np.stack([out, out, out], axis=-1)
-        if out.shape[-1] == 4:
-            out = out[..., :3]
-        return np.ascontiguousarray(out)
-
-    # Grayscale
-    # Linear VOI LUT
-    out = np.clip(arr, low, high)
-    out = (out - low) / (high - low) * 255.0
-    out = out.astype(np.uint8)
-
-    # MONOCHROME1: lowest values should be displayed as white
-    if image.photometric.upper() == "MONOCHROME1":
-        out = 255 - out
-
-    if invert:
-        out = 255 - out
-
-    return np.ascontiguousarray(out)
+    has_voi_lut = bool(getattr(image.dataset, "VOILUTSequence", None))
+    return apply_window_level_array(
+        arr,
+        window_center,
+        window_width,
+        photometric=image.photometric,
+        invert=invert,
+        voi_lut_function=getattr(image, "voi_lut_function", "LINEAR"),
+        dataset=image.dataset,
+        use_voi_lut=has_voi_lut and _uses_default_window(image, window_center, window_width),
+    )
 
 
 _UNITS_LABELS = {
@@ -967,7 +1229,7 @@ def orientation_labels(ds) -> dict[str, str] | None:
     Returns None if IOP is missing/invalid.
     """
     try:
-        iop = getattr(ds, "ImageOrientationPatient", None)
+        iop = _image_orientation(ds)
         if not iop or len(iop) < 6:
             return None
         row = [float(iop[0]), float(iop[1]), float(iop[2])]

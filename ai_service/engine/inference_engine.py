@@ -6,14 +6,259 @@ those packages are not installed (it will report a clear error on inference).
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 import numpy as np
 
 from ..imaging.volume_io import load_volume, save_mask
 from ..models.adapters import SpleenCTAdapter
+
+
+def _normalise_physical_geometry(meta: dict[str, Any] | None) -> dict[str, list[float]]:
+    """Extract comparable ITK-order geometry from a volume or AI manifest."""
+    if not isinstance(meta, dict):
+        return {}
+    if isinstance(meta.get("geometry"), dict):
+        nested = _normalise_physical_geometry(meta["geometry"])
+    else:
+        nested = {}
+    out = dict(nested)
+
+    spacing_xyz = meta.get("spacing_xyz_mm")
+    if spacing_xyz is None:
+        spacing_zyx = meta.get("spacing_zyx_mm")
+        if isinstance(spacing_zyx, (list, tuple)) and len(spacing_zyx) == 3:
+            spacing_xyz = list(reversed(spacing_zyx))
+    if isinstance(spacing_xyz, (list, tuple)) and len(spacing_xyz) == 3:
+        out["spacing_xyz_mm"] = [float(v) for v in spacing_xyz]
+
+    origin = meta.get("origin_xyz_mm")
+    if isinstance(origin, (list, tuple)) and len(origin) == 3:
+        out["origin_xyz_mm"] = [float(v) for v in origin]
+
+    direction = meta.get("direction")
+    if isinstance(direction, (list, tuple)) and len(direction) == 9:
+        out["direction"] = [float(v) for v in direction]
+    else:
+        row = meta.get("row_dir_xyz")
+        col = meta.get("col_dir_xyz")
+        slc = meta.get("slice_dir_xyz")
+        if all(isinstance(v, (list, tuple)) and len(v) == 3 for v in (row, col, slc)):
+            out["direction"] = [
+                float(row[0]), float(col[0]), float(slc[0]),
+                float(row[1]), float(col[1]), float(slc[1]),
+                float(row[2]), float(col[2]), float(slc[2]),
+            ]
+        else:
+            row_layout = meta.get("direction_cosines")
+            if isinstance(row_layout, (list, tuple)) and len(row_layout) == 9:
+                matrix = np.asarray(row_layout, dtype=float).reshape(3, 3)
+                out["direction"] = matrix.T.reshape(-1).tolist()
+    return out
+
+
+def _merged_physical_geometry(primary: dict[str, Any] | None, fallback: dict[str, Any] | None) -> dict[str, list[float]]:
+    """Use stored image metadata first, filling absent fields from the manifest."""
+    first = _normalise_physical_geometry(primary)
+    second = _normalise_physical_geometry(fallback)
+    return {key: first.get(key, second.get(key)) for key in ("spacing_xyz_mm", "origin_xyz_mm", "direction")
+            if first.get(key, second.get(key)) is not None}
+
+
+def _geometry_matches(
+    ref_shape: tuple[int, ...], ref_meta: dict[str, Any],
+    mask_shape: tuple[int, ...], mask_meta: dict[str, Any],
+) -> bool:
+    """Return whether two arrays are known to share the same physical grid."""
+    if tuple(ref_shape) != tuple(mask_shape):
+        return False
+    left = _normalise_physical_geometry(ref_meta)
+    right = _normalise_physical_geometry(mask_meta)
+    for key in ("spacing_xyz_mm", "origin_xyz_mm", "direction"):
+        a, b = left.get(key), right.get(key)
+        # Missing metadata means alignment is unknown, not evidence of mismatch.
+        if a is None or b is None:
+            continue
+        if len(a) != len(b) or not np.allclose(a, b, rtol=0.0, atol=1e-4):
+            return False
+    return True
+
+
+def _resample_mask_to_input_grid(
+    mask_path: str | Path,
+    input_path: str | Path,
+    volume_shape: tuple[int, ...],
+    geometry: dict[str, Any],
+    *,
+    mask: np.ndarray | None = None,
+    mask_meta: dict[str, Any] | None = None,
+    input_meta: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Nearest-neighbour resample a mask onto the input's actual physical grid."""
+    try:
+        import SimpleITK as sitk  # type: ignore
+    except Exception as e:
+        raise RuntimeError("SimpleITK is required to restore a MONAI mask to the input physical grid") from e
+
+    try:
+        source = sitk.ReadImage(str(mask_path))
+    except Exception:
+        if mask is None:
+            raise
+        source = sitk.GetImageFromArray(np.asarray(mask, dtype=np.uint8))
+        source_geometry = _normalise_physical_geometry(mask_meta)
+        if not source_geometry:
+            raise RuntimeError("MONAI mask has no physical geometry and cannot be resampled")
+        source.SetSpacing(source_geometry.get("spacing_xyz_mm", [1.0, 1.0, 1.0]))
+        source.SetOrigin(source_geometry.get("origin_xyz_mm", [0.0, 0.0, 0.0]))
+        source.SetDirection(source_geometry.get("direction", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+
+    try:
+        reference = sitk.ReadImage(str(input_path))
+    except Exception:
+        reference = None
+    if reference is not None:
+        if len(reference.GetSize()) != 3 or tuple(reversed(reference.GetSize())) != tuple(volume_shape):
+            raise ValueError("Input image geometry does not match the loaded 3D volume")
+    else:
+        ref_geometry = _merged_physical_geometry(input_meta, geometry)
+        shape = tuple(int(v) for v in volume_shape)
+        reference = sitk.Image([shape[2], shape[1], shape[0]], sitk.sitkUInt8)
+        reference.SetSpacing(ref_geometry.get("spacing_xyz_mm", [1.0, 1.0, 1.0]))
+        reference.SetOrigin(ref_geometry.get("origin_xyz_mm", [0.0, 0.0, 0.0]))
+        reference.SetDirection(ref_geometry.get("direction", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+
+    aligned = sitk.Resample(
+        source,
+        reference,
+        sitk.Transform(),
+        sitk.sitkNearestNeighbor,
+        0,
+        sitk.sitkUInt8,
+    )
+    return np.asarray(sitk.GetArrayFromImage(aligned))
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a CLI and its descendants when a MONAI job is cancelled."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _log_tail(path: Path, max_lines: int = 40, max_chars: int = 1200) -> list[str]:
+    tail: deque[str] = deque(maxlen=max_lines)
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                tail.append(line.rstrip())
+    except OSError:
+        return []
+    lines = [line for line in tail if line]
+    joined = " | ".join(lines)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+        return [joined]
+    return lines
+
+
+def _run_cancellable_subprocess(
+    command: list[str],
+    *,
+    log_path: Path,
+    timeout_s: float,
+    is_cancelled: Callable[[], bool] | None = None,
+    progress: Callable[[float, str], None] | None = None,
+) -> tuple[int, list[str]]:
+    """Run a long CLI without blocking cancellation checks or filling a pipe."""
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    last_progress = started
+    with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
+        log_file.write("Command: " + " ".join(str(part) for part in command) + "\n")
+        log_file.flush()
+        proc = subprocess.Popen(
+            command,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **kwargs,
+        )
+        try:
+            while proc.poll() is None:
+                if is_cancelled and is_cancelled():
+                    _terminate_process_tree(proc)
+                    raise RuntimeError("Job cancelled by user")
+                elapsed = time.monotonic() - started
+                if elapsed > timeout_s:
+                    _terminate_process_tree(proc)
+                    raise RuntimeError(f"MONAI bundle command timed out after {int(timeout_s)} seconds")
+                if progress and elapsed - (last_progress - started) >= 8:
+                    progress(0.45, f"MONAI bundle CLI is still running ({int(elapsed)}s elapsed)")
+                    last_progress = time.monotonic()
+                time.sleep(0.25)
+            return_code = int(proc.returncode or 0)
+        finally:
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+    return return_code, _log_tail(log_path)
+
 
 _ADAPTERS = {
     'spleen_ct_segmentation': SpleenCTAdapter(),
@@ -31,7 +276,7 @@ class InferenceOutput:
     stats: dict[str, Any]
 
 
-ENGINE_VERSION = "2026-12-14-mask-select-fix-v2"
+ENGINE_VERSION = "2026-12-14-totalsegmentator-backend-v1"
 
 class InferenceEngine:
     def __init__(self, models_dir: Path):
@@ -73,12 +318,19 @@ class InferenceEngine:
 
         report(0.3, "Applying threshold (test pipeline)")
         # Accept either lower/upper window or a single threshold (>= threshold).
-        if "threshold" in parameters and "lower" not in parameters:
-            lo = float(parameters.get("threshold", 0.0))
-            hi = float(parameters.get("upper", float(np.max(volume))))
-        else:
-            lo = float(parameters.get("lower", 40))
-            hi = float(parameters.get("upper", 400))
+        try:
+            if "threshold" in parameters and "lower" not in parameters:
+                lo = float(parameters.get("threshold", 0.0))
+                hi = float(parameters.get("upper", float(np.max(volume))))
+            else:
+                lo = float(parameters.get("lower", 40))
+                hi = float(parameters.get("upper", 400))
+        except (TypeError, ValueError) as e:
+            raise ValueError("Threshold parameters must be finite numbers") from e
+        if not np.isfinite(lo) or not np.isfinite(hi):
+            raise ValueError("Threshold parameters must be finite numbers")
+        if lo > hi:
+            raise ValueError("Threshold lower bound must not exceed the upper bound")
         mask = ((volume >= lo) & (volume <= hi)).astype(np.uint8)
 
         # Keep largest connected component if scipy available
@@ -245,6 +497,8 @@ class InferenceEngine:
         except Exception:
             # parse may fail before overrides are meaningful; continue with get/run attempts
             pass
+        if cancelled():
+            raise RuntimeError("Job cancelled by user")
 
         # Try to set evaluator/inferer inputs.
         # Many bundles expose 'evaluator' or 'inferer'. We attempt common patterns.
@@ -283,14 +537,19 @@ class InferenceEngine:
             pass
 
         for key in ["evaluator", "inferer", "trainer"]:
+            if cancelled():
+                raise RuntimeError("Job cancelled by user")
             try:
                 if key not in parser:
                     continue
                 obj = parser.get_parsed_content(key, instantiate=True)
-                # evaluator/inferer may be runnable
+                # evaluator/inferer may be runnable. These in-process MONAI
+                # calls are cooperative only at their entry/return boundaries.
                 if hasattr(obj, "run"):
                     report(0.45, f"Running bundle {key}")
                     obj.run()
+                    if cancelled():
+                        raise RuntimeError("Job cancelled by user")
                     # Accept only if output mask exists.
                     if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
                         ran = True
@@ -301,19 +560,22 @@ class InferenceEngine:
                 if callable(obj):
                     report(0.45, f"Running bundle {key}")
                     obj()
+                    if cancelled():
+                        raise RuntimeError("Job cancelled by user")
                     if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
                         ran = True
                         break
                     errors.append(f"{key}: ran but no output mask found")
                     continue
             except Exception as e:
+                if cancelled() or "cancelled" in str(e).lower():
+                    raise RuntimeError("Job cancelled by user") from e
                 errors.append(f"{key}: {e}")
 
         # Fallback: official MONAI bundle CLI (more robust for standard bundles)
         if not ran:
             report(0.45, f"Trying MONAI bundle CLI fallback for '{bundle_id}'")
             try:
-                import subprocess, sys
                 meta_file = bundle_dir / "configs" / "metadata.json"
                 logging_file = bundle_dir / "configs" / "logging.conf"
 
@@ -335,13 +597,24 @@ class InferenceEngine:
                     ["--device", str(device), "--image", str(in_path), "--output_dir", str(out_dir)],
                 ]
 
+                attempt = 0
                 for wf in workflow_names:
                     for overrides in override_sets:
+                        if cancelled():
+                            raise RuntimeError("Job cancelled by user")
                         if ran:
                             break
+                        attempt += 1
                         cmd = base + ([wf] if wf else []) + common_args + overrides
-                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60*30, check=False)
-                        if proc.returncode == 0:
+                        log_path = out_dir / f"monai_bundle_attempt_{attempt:02d}.log"
+                        return_code, tail = _run_cancellable_subprocess(
+                            cmd,
+                            log_path=log_path,
+                            timeout_s=60 * 30,
+                            is_cancelled=is_cancelled,
+                            progress=progress,
+                        )
+                        if return_code == 0:
                             # Only accept as success if an output mask actually exists.
                             found = self._find_output_mask(out_dir, in_path)
                             if found is not None:
@@ -354,11 +627,13 @@ class InferenceEngine:
                                 break
                             errors.append(f"monai.bundle.run{' '+wf if wf else ''}: rc=0 but no output mask found in {out_dir}")
                         else:
-                            stderr = (proc.stderr or proc.stdout or "")[-800:]
-                            errors.append(f"monai.bundle.run{' '+wf if wf else ''}: rc={proc.returncode} {stderr}")
+                            detail = " | ".join(tail)[-800:]
+                            errors.append(f"monai.bundle.run{' '+wf if wf else ''}: rc={return_code} {detail}")
                     if ran:
                         break
             except Exception as e:
+                if cancelled() or "cancelled" in str(e).lower():
+                    raise RuntimeError("Job cancelled by user") from e
                 errors.append(f"monai.bundle CLI fallback: {e}")
 
         if not ran:
@@ -425,59 +700,54 @@ class InferenceEngine:
             )
 
         original_mask_shape = list(mask.shape)
+        input_grid = _merged_physical_geometry(in_meta, geometry)
+        same_grid = _geometry_matches(tuple(volume.shape), input_grid, tuple(mask.shape), mask_meta)
         resampled = False
-        # Ensure mask matches input geometry (shape). If not, resample back to input grid.
-        if list(mask.shape) != list(volume.shape):
-            resample_error = None
-            # Prefer SimpleITK physical-space resampling when possible.
+        # Equal voxel dimensions do not imply equal physical grids. Resample
+        # whenever known spacing/origin/direction differs, not only on shape mismatch.
+        if not same_grid:
+            shape_mismatch = tuple(mask.shape) != tuple(volume.shape)
             try:
-                import SimpleITK as sitk  # type: ignore
-                # Read original output mask (has its own spacing/origin/direction if NIfTI)
-                src = sitk.ReadImage(str(mask_path))
-                # Build reference image matching the INPUT volume geometry.
-                ref = sitk.Image(
-                    [int(volume.shape[2]), int(volume.shape[1]), int(volume.shape[0])],
-                    sitk.sitkUInt16,
-                )
-                # geometry manifest: spacing_zyx_mm, origin_xyz_mm, direction cosines
-                sp_zyx = geometry.get("spacing_zyx_mm") or [1.0, 1.0, 1.0]
-                org_xyz = geometry.get("origin_xyz_mm") or [0.0, 0.0, 0.0]
-                ref.SetSpacing([float(sp_zyx[2]), float(sp_zyx[1]), float(sp_zyx[0])])
-                ref.SetOrigin([float(org_xyz[0]), float(org_xyz[1]), float(org_xyz[2])])
-                rd = geometry.get("row_dir_xyz") or [1.0, 0.0, 0.0]
-                cd = geometry.get("col_dir_xyz") or [0.0, 1.0, 0.0]
-                sd = geometry.get("slice_dir_xyz") or [0.0, 0.0, 1.0]
-                # ITK direction matrix: columns = image-axis physical directions,
-                # i.e. the transpose of the (row_dir, col_dir, slice_dir) triple.
-                ref.SetDirection([
-                    float(rd[0]), float(cd[0]), float(sd[0]),
-                    float(rd[1]), float(cd[1]), float(sd[1]),
-                    float(rd[2]), float(cd[2]), float(sd[2]),
-                ])
-                res = sitk.Resample(src, ref, sitk.Transform(), sitk.sitkNearestNeighbor, 0, sitk.sitkUInt16)
-                mask = sitk.GetArrayFromImage(res).astype(np.int16)
+                mask = _resample_mask_to_input_grid(
+                    mask_path,
+                    in_path,
+                    tuple(int(v) for v in volume.shape),
+                    geometry,
+                    mask=mask,
+                    mask_meta=mask_meta,
+                    input_meta=in_meta,
+                ).astype(np.int16, copy=False)
                 resampled = True
-            except Exception as e:
-                resample_error = e
-                # Fallback: nearest-neighbor zoom (assumes same physical extent).
+            except Exception as resample_error:
+                # A same-shaped but physically different result cannot be
+                # corrected by an index-space resize. Fail closed rather than
+                # silently returning a misregistered mask.
+                if not shape_mismatch:
+                    raise ValueError(
+                        "MONAI output has a different physical grid from the input and could not be "
+                        f"resampled safely: {resample_error}"
+                    ) from resample_error
+                # For size-only mismatches, retain the legacy nearest-neighbour
+                # fallback (same-extent assumption) when physical resampling is
+                # unavailable. The returned stats carry an explicit warning.
                 try:
                     from scipy import ndimage as ndi  # type: ignore
                     zoom_factors = tuple(float(t) / float(s) for t, s in zip(volume.shape, mask.shape, strict=False))
                     mask = ndi.zoom(mask, zoom_factors, order=0).astype(np.int16)
                     resampled = True
                 except Exception:
-                    # Fallback: simple numpy index mapping
                     try:
                         zz = np.linspace(0, original_mask_shape[0] - 1, volume.shape[0]).round().astype(int)
                         yy = np.linspace(0, original_mask_shape[1] - 1, volume.shape[1]).round().astype(int)
                         xx = np.linspace(0, original_mask_shape[2] - 1, volume.shape[2]).round().astype(int)
                         mask = mask[np.ix_(zz, yy, xx)].astype(np.int16)
                         resampled = True
-                    except Exception as e2:
+                    except Exception as fallback_error:
                         raise ValueError(
                             f"Output mask shape {original_mask_shape} does not match input shape {list(volume.shape)} "
-                            f"and resampling failed (sitk={resample_error}, fallback={e2}). Geometry restoration/validation failed."
-                        ) from e2
+                            f"and resampling failed (physical={resample_error}, fallback={fallback_error}). "
+                            "Geometry restoration/validation failed."
+                        ) from fallback_error
             if list(mask.shape) != list(volume.shape):
                 raise ValueError(
                     f"Output mask shape {original_mask_shape} could not be resampled to input shape {list(volume.shape)} "
@@ -495,6 +765,7 @@ class InferenceEngine:
             "geometry": geometry,
             "input_meta": in_meta,
             "mask_meta": mask_meta,
+            "resampled_to_input_grid": resampled,
             "resampled_to_input_shape": resampled,
             "original_mask_shape_zyx": original_mask_shape,
             "engine_version": ENGINE_VERSION,
@@ -508,13 +779,44 @@ class InferenceEngine:
         if resampled:
             stats["resampled_from_zyx"] = original_mask_shape
             stats["resampled_to_zyx"] = list(mask.shape)
-            stats["warning"] = "Output mask was resampled to match input shape; verify alignment visually."
+            stats["warning"] = "Output mask was resampled to the input grid; verify alignment visually."
 
         return InferenceOutput(
             mask_path=str(final_mask_path),
             mask_meta_path=str(meta_path),
             labels=labels,
             stats=stats,
+        )
+
+    def run_totalsegmentator(
+        self,
+        *,
+        model_id: str,
+        task_name: str,
+        modality: str,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        """Run the optional TotalSegmentator CLI backend in a cancellable child process."""
+        from .totalsegmentator_runner import run_totalsegmentator
+
+        return run_totalsegmentator(
+            self,
+            model_id=model_id,
+            task_name=task_name,
+            modality=modality,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
         )
 
     def _find_output_mask_candidates(self, out_dir: Path, input_path: Path) -> list[Path]:
@@ -627,46 +929,64 @@ class InferenceEngine:
 
     def _normalize_mask(self, mask: np.ndarray) -> np.ndarray:
         arr = np.asarray(mask)
-        # squeeze channel dims
+        # Accept a single batch. Multiple batches cannot be mapped to the one
+        # volume this API submits.
         if arr.ndim == 5:
-            # N,C,Z,Y,X or N,Z,Y,X,C
-            if arr.shape[0] == 1:
-                arr = arr[0]
-            if arr.ndim == 4:
-                # C,Z,Y,X
-                if arr.shape[0] <= 8 and arr.shape[-1] > 8:
-                    arr = np.argmax(arr, axis=0)
-                else:
-                    arr = arr[0]
+            if arr.shape[0] != 1:
+                raise ValueError(f"Expected a single-volume MONAI output batch, got shape {arr.shape}")
+            arr = arr[0]
+
+        # Collapse singleton output channels before argmax. In particular,
+        # argmax over a one-channel binary probability map is all zeros.
         if arr.ndim == 4:
-            # C,Z,Y,X or Z,Y,X,C
-            if arr.shape[0] <= 8 and arr.shape[-1] > 8:
+            if arr.shape[0] == 1 and arr.shape[-1] == 1:
+                arr = arr[..., 0]
+            elif arr.shape[0] == 1:
+                arr = arr[0]
+            elif arr.shape[-1] == 1:
+                arr = arr[..., 0]
+            elif arr.shape[0] <= 8 and arr.shape[-1] > 8:
                 arr = np.argmax(arr, axis=0)
             elif arr.shape[-1] <= 8 and arr.shape[0] > 8:
                 arr = np.argmax(arr, axis=-1)
             else:
-                arr = arr[0]
+                raise ValueError(
+                    f"Cannot identify the channel axis in 4D MONAI output {arr.shape}; "
+                    "expected a singleton channel or a clearly separated class axis"
+                )
         if arr.ndim != 3:
             raise ValueError(f"Expected 3D mask after normalization, got {arr.shape}")
+        if arr.size == 0 or arr.dtype.kind not in "biuf":
+            raise ValueError(f"Output mask must be a non-empty real numeric array, got dtype={arr.dtype}")
 
-        # Convert to a label mask.
+        # Convert to a label mask without silently wrapping negative or
+        # out-of-range labels when the final service format becomes uint8.
         if arr.dtype.kind == "f":
+            if not np.isfinite(arr).all():
+                raise ValueError("Output mask contains non-finite values")
+            rounded = np.rint(arr)
             uniq = np.unique(arr)
-            if len(uniq) <= 64 and np.allclose(uniq, np.round(uniq)):
-                # integer-like label map
-                arr = np.round(arr).astype(np.int16)
+            if np.allclose(arr, rounded, rtol=0.0, atol=1e-4):
+                lo, hi = float(np.min(rounded)), float(np.max(rounded))
+                if lo < 0 or hi > 255:
+                    raise ValueError("Output label IDs are outside MedView's supported 0–255 range")
+                if len(np.unique(rounded)) > 256:
+                    raise ValueError("Output contains too many distinct values to be a label mask")
+                arr = rounded.astype(np.int16)
             elif float(arr.min()) >= 0.0 and float(arr.max()) <= 1.0:
-                # probability map -> binary mask (caller/model should define threshold; 0.5 is common)
+                # Probability map -> binary mask (0.5 threshold).
                 arr = (arr > 0.5).astype(np.uint8)
             else:
-                # Looks like an intensity image, not a mask.
                 raise ValueError(
                     f"Output looks like an intensity/probability image (not a segmentation label mask): "
                     f"dtype={arr.dtype}, range=[{float(arr.min()):.3f},{float(arr.max()):.3f}], unique_values={len(uniq)}. "
                     f"The wrong output file may have been selected."
                 )
         else:
-            arr = arr.astype(np.int16)
+            lo, hi = int(np.min(arr)), int(np.max(arr))
+            if lo < 0 or hi > 255:
+                raise ValueError("Output label IDs are outside MedView's supported 0–255 range")
+            arr = arr.astype(np.int16, copy=False)
             uniq = np.unique(arr)
             if len(uniq) > 256:
                 raise ValueError(
@@ -690,7 +1010,7 @@ class InferenceEngine:
                 "This usually means the wrong output file was selected (e.g. the input image instead of the segmentation), "
                 "or the model produced an invalid/inverted mask."
             )
-        return arr.astype(np.int16)
+        return arr.astype(np.int16, copy=False)
 
     def _extract_labels(self, bundle_dir: Path) -> dict[str, str]:
         # Best-effort: read metadata.json

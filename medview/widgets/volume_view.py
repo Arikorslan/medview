@@ -35,32 +35,44 @@ def vtk_available() -> bool:
     return _VTK_OK
 
 
-def _numpy_to_vtk_image(volume_zyx: np.ndarray, spacing_xyz: tuple[float, float, float], origin_xyz=(0.0, 0.0, 0.0)):
-    """volume_zyx: (z,y,x) scalar array."""
+def _numpy_to_vtk_image(
+    volume_zyx: np.ndarray,
+    spacing_xyz: tuple[float, float, float],
+    origin_xyz=(0.0, 0.0, 0.0),
+    *,
+    deep: bool = True,
+    return_buffer: bool = False,
+):
+    """Convert a C-order ``(z,y,x)`` array to VTK with x as the fast axis.
+
+    A C-order ``(z,y,x)`` buffer is already laid out x-fastest, matching VTK's
+    point ordering. This avoids an unnecessary transpose/flatten copy for large
+    volumes. When ``deep=False``, callers must retain the returned NumPy buffer.
+    """
     vol = np.asarray(volume_zyx)
     if vol.ndim != 3:
         raise ValueError("Expected 3D volume (z,y,x)")
-    vol_xyz = np.ascontiguousarray(np.transpose(vol, (2, 1, 0)))
-    if vol_xyz.dtype == np.int16:
+    if vol.dtype == np.int16:
         vtk_type = vtk.VTK_SHORT
-    elif vol_xyz.dtype == np.uint16:
+    elif vol.dtype == np.uint16:
         vtk_type = vtk.VTK_UNSIGNED_SHORT
-    elif vol_xyz.dtype == np.uint8:
+    elif vol.dtype == np.uint8:
         vtk_type = vtk.VTK_UNSIGNED_CHAR
-    elif vol_xyz.dtype == np.float32:
+    elif vol.dtype == np.float32:
         vtk_type = vtk.VTK_FLOAT
     else:
-        vol_xyz = vol_xyz.astype(np.float32)
+        vol = vol.astype(np.float32)
         vtk_type = vtk.VTK_FLOAT
-    flat = vol_xyz.ravel(order='F')  # x fastest
-    vtk_arr = numpy_support.numpy_to_vtk(flat, deep=True, array_type=vtk_type)
+    buffer = np.ascontiguousarray(vol).ravel(order="C")
+    vtk_arr = numpy_support.numpy_to_vtk(buffer, deep=deep, array_type=vtk_type)
     img = vtk.vtkImageData()
-    img.SetDimensions(vol_xyz.shape[0], vol_xyz.shape[1], vol_xyz.shape[2])
+    z, y, x = vol.shape
+    img.SetDimensions(int(x), int(y), int(z))
     sx, sy, sz = spacing_xyz
     img.SetSpacing(float(sx), float(sy), float(sz))
     img.SetOrigin(float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2]))
     img.GetPointData().SetScalars(vtk_arr)
-    return img
+    return (img, buffer) if return_buffer else img
 
 
 class VolumeViewWidget(QWidget):
@@ -68,6 +80,8 @@ class VolumeViewWidget(QWidget):
 
     statusMessage = Signal(str)
     maximizeRequested = Signal()
+    volumeReady = Signal()
+    maskSurfaceReady = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -87,6 +101,18 @@ class VolumeViewWidget(QWidget):
         self._scalar_range = (0.0, 1.0)
         self._spacing_xyz = (1.0, 1.0, 1.0)
         self._clip_planes = None
+        self._volume_buffer = None
+        self._mask_pipeline = None
+        self._surface_pipeline = None
+        self._volume_task = None
+        self._mask_surface_task = None
+        self._pending_mask_request = None
+        self._surface_task = None
+        self._pending_surface_request = None
+        self._volume_generation = 0
+        self._mask_generation = 0
+        self._surface_generation = 0
+        self._closing = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -230,24 +256,134 @@ class VolumeViewWidget(QWidget):
     def has_volume(self) -> bool:
         return self._image_data is not None
 
-    def set_volume(self, volume_zyx: np.ndarray, spacing_xyz: tuple[float, float, float], modality: str = "CT") -> None:
+    def set_volume(
+        self,
+        volume_zyx: np.ndarray,
+        spacing_xyz: tuple[float, float, float],
+        modality: str = "CT",
+        *,
+        scalar_range: tuple[float, float] | None = None,
+    ) -> None:
+        """Synchronous compatibility path; interactive workspaces use async."""
         if not self._vtk_ok:
             self.statusMessage.emit("VTK is not available for 3D rendering.")
             return
+        self._volume_generation += 1
+        self._cancel_handle("_volume_task")
         try:
-            self._image_data = _numpy_to_vtk_image(volume_zyx, spacing_xyz)
-        except Exception as e:
-            self.statusMessage.emit(f"3D volume build failed: {e}")
-            return
+            image_data, buffer = _numpy_to_vtk_image(
+                volume_zyx, spacing_xyz, deep=False, return_buffer=True
+            )
+            if scalar_range is None:
+                scalars = np.asarray(volume_zyx)
+                scalar_range = (float(np.min(scalars)), float(np.max(scalars)))
+            self._install_volume_data(
+                image_data, buffer, volume_zyx, spacing_xyz, modality, scalar_range
+            )
+        except Exception as exc:
+            self.statusMessage.emit(f"3D volume build failed: {exc}")
 
-        scalars = np.asarray(volume_zyx)
-        vmin = float(np.min(scalars))
-        vmax = float(np.max(scalars))
+    def set_volume_async(
+        self,
+        volume_zyx: np.ndarray,
+        spacing_xyz: tuple[float, float, float],
+        modality: str = "CT",
+        *,
+        scalar_range: tuple[float, float] | None = None,
+    ):
+        """Prepare the VTK image and range off-thread; install/render on GUI."""
+        if not self._vtk_ok:
+            self.statusMessage.emit("VTK is not available for 3D rendering.")
+            return None
+        if self._closing:
+            return None
+        from ..qt_tasks import run_background_task
+
+        self._volume_generation += 1
+        generation = self._volume_generation
+        self._cancel_handle("_volume_task")
+        self.statusMessage.emit("Preparing 3D volume in the background...")
+
+        def work(progress=None):
+            if progress:
+                progress(0, 1, "Preparing VTK volume data...")
+            image_data, buffer = _numpy_to_vtk_image(
+                volume_zyx, spacing_xyz, deep=False, return_buffer=True
+            )
+            data_range = scalar_range
+            if data_range is None:
+                values = np.asarray(volume_zyx)
+                data_range = (float(np.min(values)), float(np.max(values)))
+            if progress:
+                progress(1, 1, "Installing 3D volume...")
+            return image_data, buffer, data_range
+
+        def current() -> bool:
+            return not self._closing and generation == self._volume_generation
+
+        def ready(result):
+            if not current():
+                return
+            self._volume_task = None
+            image_data, buffer, data_range = result
+            try:
+                self._install_volume_data(
+                    image_data, buffer, volume_zyx, spacing_xyz, modality, data_range
+                )
+                self.volumeReady.emit()
+            except Exception as exc:
+                self.statusMessage.emit(f"3D volume build failed: {exc}")
+
+        def failed(message):
+            if not current():
+                return
+            self._volume_task = None
+            self.statusMessage.emit(f"3D volume build failed: {message}")
+
+        def cancelled():
+            if not current():
+                return
+            self._volume_task = None
+            self.statusMessage.emit("3D volume preparation cancelled.")
+
+        self._volume_task = run_background_task(
+            self,
+            title="Prepare 3D Volume",
+            label="Preparing volume for 3D rendering...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=1,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        return self._volume_task
+
+    def _install_volume_data(
+        self,
+        image_data,
+        buffer: np.ndarray,
+        volume_zyx: np.ndarray,
+        spacing_xyz: tuple[float, float, float],
+        modality: str,
+        scalar_range: tuple[float, float],
+    ) -> None:
+        # Any meshes made from the previous image are no longer valid. Do not
+        # let a slow filter install an actor against the newly installed volume.
+        self._invalidate_surface_requests()
+        self._remove_surface_actor()
+        self._remove_mask_actor()
+        vmin, vmax = map(float, scalar_range)
         if vmax <= vmin:
             vmax = vmin + 1.0
+        self._image_data = image_data
+        self._volume_buffer = buffer
         self._scalar_range = (vmin, vmax)
-        self._spacing_xyz = spacing_xyz
-        self._volume_np = volume_zyx  # keep reference for isosurface
+        self._spacing_xyz = tuple(float(v) for v in spacing_xyz)
+        self._volume_np = volume_zyx
+        self._modality = modality
 
         self._build_volume_actor()
         self._apply_preset_name(self.preset_combo.currentText())
@@ -255,6 +391,74 @@ class VolumeViewWidget(QWidget):
         self._renderer.ResetCamera()
         self._render()
         self.statusMessage.emit("3D volume ready.")
+
+    def _cancel_handle(self, attribute: str) -> None:
+        handle = getattr(self, attribute, None)
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        setattr(self, attribute, None)
+
+    @staticmethod
+    def _request_cancel(handle) -> None:
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+
+    def _invalidate_surface_requests(self) -> None:
+        """Invalidate and cooperatively cancel filters using the current image."""
+        self._surface_generation += 1
+        self._mask_generation += 1
+        self._pending_surface_request = None
+        self._pending_mask_request = None
+        self._request_cancel(self._surface_task)
+        self._request_cancel(self._mask_surface_task)
+
+    def _remove_surface_actor(self) -> None:
+        if self._vtk_ok and self._renderer is not None and self._surface_actor is not None:
+            try:
+                self._renderer.RemoveActor(self._surface_actor)
+            except Exception:
+                pass
+        self._surface_actor = None
+        self._surface_mapper = None
+        self._surface_pipeline = None
+
+    def _remove_mask_actor(self) -> None:
+        if self._vtk_ok and self._renderer is not None and self._mask_actor is not None:
+            try:
+                self._renderer.RemoveActor(self._mask_actor)
+            except Exception:
+                pass
+        self._mask_actor = None
+        self._mask_mapper = None
+        self._mask_pipeline = None
+
+    def shutdown_background(self) -> None:
+        """Cancel 3D preparation/mesh work before the owning window is destroyed."""
+        if self._closing:
+            return
+        self._closing = True
+        self._volume_generation += 1
+        self._invalidate_surface_requests()
+        handles = (self._volume_task, self._surface_task, self._mask_surface_task)
+        for handle in handles:
+            self._request_cancel(handle)
+            if handle is not None:
+                try:
+                    from ..background import stop_thread
+                    stop_thread(handle.thread, timeout_ms=0)
+                except Exception:
+                    pass
+        self._pending_surface_request = None
+        self._pending_mask_request = None
+        self._volume_task = None
+        self._surface_task = None
+        self._mask_surface_task = None
 
     def _build_volume_actor(self) -> None:
         if self._volume is not None:
@@ -508,31 +712,166 @@ class VolumeViewWidget(QWidget):
         if checked:
             self._update_surface_from_spin()
         else:
-            self.clear_surface()
+            self._surface_generation += 1
+            self._pending_surface_request = None
+            self._request_cancel(self._surface_task)
+            self._remove_surface_actor()
             self._render()
 
     def _update_surface_from_spin(self) -> None:
-        value = float(self.iso_spin.value())
-        self.set_isosurface(value)
         if not self.chk_surface.isChecked():
             self.chk_surface.blockSignals(True)
             self.chk_surface.setChecked(True)
             self.chk_surface.blockSignals(False)
+        self.set_isosurface_async(float(self.iso_spin.value()))
+
+    def set_isosurface_async(
+        self,
+        threshold: float,
+        color=(0.92, 0.86, 0.76),
+        opacity=1.0,
+    ):
+        """Extract/smooth a bone surface on a worker, then install its actor."""
+        if not self._vtk_ok or self._renderer is None or self._image_data is None:
+            return None
+        if self._closing:
+            return None
+        self._surface_generation += 1
+        self._pending_surface_request = (
+            float(threshold), tuple(color), float(opacity),
+            self._surface_generation, self._volume_generation,
+        )
+        if self._surface_task is not None:
+            self._request_cancel(self._surface_task)
+            return self._surface_task
+        return self._start_pending_surface()
+
+    def _start_pending_surface(self):
+        request = self._pending_surface_request
+        if request is None or self._closing or self._surface_task is not None:
+            return self._surface_task
+        from ..qt_tasks import run_background_task
+
+        threshold, color, opacity, generation, volume_generation = request
+        self._pending_surface_request = None
+        source_image = self._image_data
+        handle_ref = {}
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._surface_task is handle:
+                self._surface_task = None
+
+        def current() -> bool:
+            return (
+                not self._closing
+                and generation == self._surface_generation
+                and volume_generation == self._volume_generation
+            )
+
+        def work(progress=None):
+            if progress:
+                progress(0, 1, "Extracting and smoothing surface...")
+            marching = vtk.vtkMarchingCubes()
+            marching.SetInputData(source_image)
+            marching.SetValue(0, threshold)
+            marching.ComputeNormalsOn()
+            marching.Update()
+            smoother = vtk.vtkWindowedSincPolyDataFilter()
+            smoother.SetInputConnection(marching.GetOutputPort())
+            smoother.SetNumberOfIterations(15)
+            smoother.SetPassBand(0.1)
+            smoother.FeatureEdgeSmoothingOff()
+            smoother.BoundarySmoothingOff()
+            smoother.NonManifoldSmoothingOn()
+            smoother.NormalizeCoordinatesOn()
+            smoother.Update()
+            output = vtk.vtkPolyData()
+            output.ShallowCopy(smoother.GetOutput())
+            if progress:
+                progress(1, 1, "Installing surface...")
+            return output, marching, smoother
+
+        def ready(result):
+            clear_handle()
+            if current():
+                output, marching, smoother = result
+                try:
+                    self._remove_surface_actor()
+                    mapper = vtk.vtkPolyDataMapper()
+                    mapper.SetInputData(output)
+                    mapper.ScalarVisibilityOff()
+                    actor = vtk.vtkActor()
+                    actor.SetMapper(mapper)
+                    actor.GetProperty().SetColor(*color)
+                    actor.GetProperty().SetOpacity(opacity)
+                    actor.GetProperty().SetInterpolationToPhong()
+                    actor.GetProperty().SetSpecular(0.25)
+                    actor.GetProperty().SetSpecularPower(20)
+                    self._renderer.AddActor(actor)
+                    self._surface_actor = actor
+                    self._surface_mapper = mapper
+                    self._surface_pipeline = (output, marching, smoother)
+                    if self._clip_planes is not None:
+                        mapper.SetClippingPlanes(self._clip_planes)
+                    self.statusMessage.emit(f"Isosurface extracted at {threshold:.0f} HU.")
+                    self._render()
+                except Exception as exc:
+                    self.statusMessage.emit(f"Isosurface failed: {exc}")
+            elif self._pending_surface_request is None and not self._closing:
+                self.statusMessage.emit("Surface update discarded because the volume changed.")
+            if self._pending_surface_request is not None:
+                self._start_pending_surface()
+
+        def failed(message):
+            clear_handle()
+            if current():
+                self.statusMessage.emit(f"Isosurface failed: {message}")
+            if self._pending_surface_request is not None:
+                self._start_pending_surface()
+
+        def cancelled():
+            clear_handle()
+            if current() and self._pending_surface_request is None:
+                self.statusMessage.emit("Isosurface extraction cancelled.")
+            if self._pending_surface_request is not None:
+                self._start_pending_surface()
+
+        self.statusMessage.emit(f"Extracting isosurface at {threshold:.0f} HU...")
+        handle = run_background_task(
+            self,
+            title="Extract 3D Surface",
+            label=f"Extracting surface at {threshold:.0f} HU...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=1,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=500,
+        )
+        handle_ref["handle"] = handle
+        self._surface_task = handle
+        return handle
 
     def set_isosurface(self, threshold: float, color=(0.92, 0.86, 0.76), opacity=1.0) -> None:
+        """Synchronous compatibility path. UI actions use set_isosurface_async."""
         if not self._vtk_ok or self._renderer is None or self._image_data is None:
             return
-        self.clear_surface()
+        self._surface_generation += 1
+        self._pending_surface_request = None
+        self._request_cancel(self._surface_task)
+        self._remove_surface_actor()
         try:
-            mc = vtk.vtkMarchingCubes()
-            mc.SetInputData(self._image_data)
-            mc.SetValue(0, float(threshold))
-            mc.ComputeNormalsOn()
-            mc.Update()
+            marching = vtk.vtkMarchingCubes()
+            marching.SetInputData(self._image_data)
+            marching.SetValue(0, float(threshold))
+            marching.ComputeNormalsOn()
+            marching.Update()
 
-            # optional smoothing
             smoother = vtk.vtkWindowedSincPolyDataFilter()
-            smoother.SetInputConnection(mc.GetOutputPort())
+            smoother.SetInputConnection(marching.GetOutputPort())
             smoother.SetNumberOfIterations(15)
             smoother.SetPassBand(0.1)
             smoother.FeatureEdgeSmoothingOff()
@@ -544,7 +883,6 @@ class VolumeViewWidget(QWidget):
             mapper = vtk.vtkPolyDataMapper()
             mapper.SetInputConnection(smoother.GetOutputPort())
             mapper.ScalarVisibilityOff()
-
             actor = vtk.vtkActor()
             actor.SetMapper(mapper)
             actor.GetProperty().SetColor(*color)
@@ -555,21 +893,18 @@ class VolumeViewWidget(QWidget):
             self._renderer.AddActor(actor)
             self._surface_actor = actor
             self._surface_mapper = mapper
+            self._surface_pipeline = (marching, smoother)
             self.statusMessage.emit(f"Isosurface extracted at {threshold:.0f} HU.")
             self._render()
-        except Exception as e:
-            self.statusMessage.emit(f"Isosurface failed: {e}")
+        except Exception as exc:
+            self.statusMessage.emit(f"Isosurface failed: {exc}")
 
     def clear_surface(self) -> None:
-        if not self._vtk_ok or self._renderer is None:
-            return
-        if self._surface_actor is not None:
-            try:
-                self._renderer.RemoveActor(self._surface_actor)
-            except Exception:
-                pass
-        self._surface_actor = None
-        self._surface_mapper = None
+        self._surface_generation += 1
+        self._pending_surface_request = None
+        self._request_cancel(self._surface_task)
+        self._remove_surface_actor()
+        self._render()
 
     # ---------- Clipping ----------
 
@@ -624,22 +959,199 @@ class VolumeViewWidget(QWidget):
 
     # ---------- Mask overlay ----------
 
-    def set_mask_surface(self, mask_zyx: np.ndarray, spacing_xyz: tuple[float, float, float], color=(0.2, 0.5, 1.0), opacity=0.35) -> None:
+    def set_mask_surface_async(
+        self,
+        mask_zyx: np.ndarray,
+        spacing_xyz: tuple[float, float, float],
+        color=(0.2, 0.5, 1.0),
+        opacity=0.35,
+        *,
+        snapshot_in_worker: bool = False,
+    ):
+        """Debounce mask updates and extract the mesh without blocking Qt.
+
+        The default makes a strict call-time snapshot for arbitrary callers.
+        Internal versioned producers may request ``snapshot_in_worker`` to
+        move the full-volume copy off the GUI thread; newer requests invalidate
+        any result whose source changed while that copy was in flight.
+        """
+        if self._closing or not self._vtk_ok or self._renderer is None:
+            return None
+        try:
+            if snapshot_in_worker:
+                # This path is reserved for versioned producers such as
+                # Slicer3DWindow: later maskChanged requests supersede an
+                # overlapping copy before it can install a stale surface.
+                mask_snapshot = np.asarray(mask_zyx)
+            else:
+                # Strict API default: freeze arbitrary mutable caller input at
+                # invocation time before asynchronous mesh work begins.
+                mask_snapshot = np.array(mask_zyx, copy=True, order="C")
+        except Exception as exc:
+            self.statusMessage.emit(f"Could not snapshot segmentation mask: {exc}")
+            return None
+        self._mask_generation += 1
+        self._pending_mask_request = (
+            mask_snapshot, tuple(float(v) for v in spacing_xyz), tuple(color), float(opacity),
+            self._mask_generation, self._volume_generation, bool(snapshot_in_worker),
+        )
+        if self._mask_surface_task is not None:
+            self._request_cancel(self._mask_surface_task)
+            return self._mask_surface_task
+        return self._start_pending_mask_surface()
+
+    def _start_pending_mask_surface(self):
+        request = self._pending_mask_request
+        if request is None or self._closing or self._mask_surface_task is not None:
+            return self._mask_surface_task
+        from ..qt_tasks import run_background_task
+
+        mask_ref, spacing_xyz, color, opacity, generation, volume_generation, snapshot_in_worker = request
+        self._pending_mask_request = None
+        handle_ref = {}
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._mask_surface_task is handle:
+                self._mask_surface_task = None
+
+        def current() -> bool:
+            return (
+                not self._closing
+                and generation == self._mask_generation
+                and volume_generation == self._volume_generation
+            )
+
+        def work(progress=None):
+            if snapshot_in_worker:
+                source = np.asarray(mask_ref)
+                mask_data = np.empty(source.shape, dtype=source.dtype, order="C")
+                chunk_bytes = 8 * 1024 * 1024
+                elements = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+                chunks = max(1, (int(source.size) + elements - 1) // elements)
+                for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                    stop = min(int(source.size), start + elements)
+                    if progress:
+                        progress(index - 1, chunks + 1,
+                                 f"Snapshotting segmentation mask ({index}/{chunks})...")
+                    mask_data.flat[start:stop] = source.flat[start:stop]
+                if progress:
+                    progress(chunks, chunks + 1, "Preparing segmentation mask surface...")
+            else:
+                if progress:
+                    progress(0, 1, "Preparing segmentation mask surface...")
+                mask_data = mask_ref
+            binary = np.ascontiguousarray(np.asarray(mask_data) > 0, dtype=np.uint8)
+            voxel_count = int(np.count_nonzero(binary))
+            if voxel_count == 0:
+                return None, None, None, None, voxel_count
+            image_data, buffer = _numpy_to_vtk_image(
+                binary, spacing_xyz, deep=False, return_buffer=True
+            )
+            marching = vtk.vtkMarchingCubes()
+            marching.SetInputData(image_data)
+            marching.SetValue(0, 0.5)
+            marching.Update()
+            polydata = vtk.vtkPolyData()
+            polydata.ShallowCopy(marching.GetOutput())
+            if progress:
+                if snapshot_in_worker:
+                    progress(chunks + 1, chunks + 1, "Installing segmentation surface...")
+                else:
+                    progress(1, 1, "Installing segmentation surface...")
+            return polydata, marching, image_data, buffer, voxel_count
+
+        def ready(result):
+            clear_handle()
+            if current():
+                polydata, marching, image_data, buffer, voxel_count = result
+                try:
+                    self._remove_mask_actor()
+                    if polydata is not None:
+                        mapper = vtk.vtkPolyDataMapper()
+                        mapper.SetInputData(polydata)
+                        mapper.ScalarVisibilityOff()
+                        actor = vtk.vtkActor()
+                        actor.SetMapper(mapper)
+                        actor.GetProperty().SetColor(*color)
+                        actor.GetProperty().SetOpacity(opacity)
+                        actor.GetProperty().SetInterpolationToPhong()
+                        self._renderer.AddActor(actor)
+                        self._mask_actor = actor
+                        self._mask_mapper = mapper
+                        self._mask_pipeline = (polydata, marching, image_data, buffer)
+                        if self._clip_planes is not None:
+                            mapper.SetClippingPlanes(self._clip_planes)
+                        actor.SetVisibility(1 if self.chk_mask.isChecked() else 0)
+                        self.statusMessage.emit("Segmentation surface ready.")
+                    self._render()
+                    self.maskSurfaceReady.emit(voxel_count)
+                except Exception as exc:
+                    self.statusMessage.emit(f"Mask surface failed: {exc}")
+            if self._pending_mask_request is not None:
+                self._start_pending_mask_surface()
+
+        def failed(message):
+            clear_handle()
+            if current():
+                self.statusMessage.emit(f"Mask surface failed: {message}")
+            if self._pending_mask_request is not None:
+                self._start_pending_mask_surface()
+
+        def cancelled():
+            clear_handle()
+            if current() and self._pending_mask_request is None:
+                self.statusMessage.emit("Mask surface update cancelled.")
+            if self._pending_mask_request is not None:
+                self._start_pending_mask_surface()
+
+        self.statusMessage.emit("Preparing segmentation surface...")
+        handle = run_background_task(
+            self,
+            title="Update Segmentation Surface",
+            label="Building 3D mask surface...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=1,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=500,
+        )
+        handle_ref["handle"] = handle
+        self._mask_surface_task = handle
+        return handle
+
+    def set_mask_surface(
+        self,
+        mask_zyx: np.ndarray,
+        spacing_xyz: tuple[float, float, float],
+        color=(0.2, 0.5, 1.0),
+        opacity=0.35,
+    ) -> None:
+        """Synchronous compatibility path for non-interactive callers."""
         if not self._vtk_ok or self._renderer is None:
             return
-        self.clear_mask_surface()
+        self._mask_generation += 1
+        self._pending_mask_request = None
+        self._request_cancel(self._mask_surface_task)
+        self._remove_mask_actor()
         mask = (np.asarray(mask_zyx) > 0).astype(np.uint8)
-        if mask.max() == 0:
+        if not np.any(mask):
             self._render()
+            self.maskSurfaceReady.emit(0)
             return
         try:
-            img = _numpy_to_vtk_image(mask, spacing_xyz)
-            mc = vtk.vtkMarchingCubes()
-            mc.SetInputData(img)
-            mc.SetValue(0, 0.5)
-            mc.Update()
+            img, buffer = _numpy_to_vtk_image(mask, spacing_xyz, deep=False, return_buffer=True)
+            marching = vtk.vtkMarchingCubes()
+            marching.SetInputData(img)
+            marching.SetValue(0, 0.5)
+            marching.Update()
+            polydata = vtk.vtkPolyData()
+            polydata.ShallowCopy(marching.GetOutput())
             mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(mc.GetOutputPort())
+            mapper.SetInputData(polydata)
             mapper.ScalarVisibilityOff()
             actor = vtk.vtkActor()
             actor.SetMapper(mapper)
@@ -649,23 +1161,21 @@ class VolumeViewWidget(QWidget):
             self._renderer.AddActor(actor)
             self._mask_actor = actor
             self._mask_mapper = mapper
+            self._mask_pipeline = (polydata, marching, img, buffer)
             if self._clip_planes is not None:
                 mapper.SetClippingPlanes(self._clip_planes)
             actor.SetVisibility(1 if self.chk_mask.isChecked() else 0)
             self._render()
-        except Exception as e:
-            self.statusMessage.emit(f"Mask surface failed: {e}")
+            self.maskSurfaceReady.emit(int(np.count_nonzero(mask)))
+        except Exception as exc:
+            self.statusMessage.emit(f"Mask surface failed: {exc}")
 
     def clear_mask_surface(self) -> None:
-        if not self._vtk_ok or self._renderer is None:
-            return
-        if self._mask_actor is not None:
-            try:
-                self._renderer.RemoveActor(self._mask_actor)
-            except Exception:
-                pass
-        self._mask_actor = None
-        self._mask_mapper = None
+        self._mask_generation += 1
+        self._pending_mask_request = None
+        self._request_cancel(self._mask_surface_task)
+        self._remove_mask_actor()
+        self._render()
 
     def _on_mask_toggled(self, checked: bool) -> None:
         if self._mask_actor is not None:
@@ -680,8 +1190,10 @@ class VolumeViewWidget(QWidget):
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
         self.iso_spin.setValue(250)
-        self.set_isosurface(250.0)
-        self.chk_surface.setChecked(True)
+        if self.chk_surface.isChecked():
+            self.set_isosurface_async(250.0)
+        else:
+            self.chk_surface.setChecked(True)
         self.set_camera_view('anterior')
         self.statusMessage.emit("Skull reconstruction applied (bone preset + surface at 250 HU).")
 
@@ -691,8 +1203,10 @@ class VolumeViewWidget(QWidget):
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
         self.iso_spin.setValue(250)
-        self.set_isosurface(250.0)
-        self.chk_surface.setChecked(True)
+        if self.chk_surface.isChecked():
+            self.set_isosurface_async(250.0)
+        else:
+            self.chk_surface.setChecked(True)
         self.set_camera_view('anterior')
         self.statusMessage.emit("Trunk bone view applied (thorax/abdomen/pelvis).")
 

@@ -5,28 +5,54 @@ from .resizable_views import ResizableViews
 from .view_overlay import ImageOverlay, style_image_labels
 from .. import notifications
 import logging
+import copy
 
 
 from typing import Optional
 import json
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal, QObject, QThread, QTimer
+from PySide6.QtCore import Qt, Signal, QObject, QThread, QTimer, QEventLoop
 from pathlib import Path
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QTransform
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QFormLayout,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QFormLayout,
     QFileDialog, QMessageBox, QCheckBox, QSplitter, QFrame, QTabWidget, QLineEdit,
-    QProgressBar, QTextEdit, QMenu, QProgressDialog, QApplication,
+    QProgressBar, QTextEdit, QMenu,
     QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QScrollArea, QToolButton, QToolTip,
     QInputDialog,
 )
 
 from ..dicom_loader import DicomImage
-from .mpr_dialog import _normalize_to_u8, _estimate_slice_spacing
+from .mpr_dialog import _normalize_to_u8
 from ..localization import LocalizationStore
-from ..segmentation_model import SegmentationModel, export_surface_mesh_stl, export_surface_mesh_obj, export_labelmap_nifti_like_npz
-from ..mpr.volume_geometry import geometry_from_images
+from ..segmentation_model import SegmentationModel, export_labelmap_nifti_like_npz
+from ..volume_preparation import PreparedVolume, prepare_series_volume
+
+
+ROTATION_BEHAVIOR_ASK = "ask"
+ROTATION_BEHAVIOR_KEEP = "keep"
+ROTATION_BEHAVIOR_PHYSICAL = "physical"
+_ROTATION_BEHAVIORS = {
+    ROTATION_BEHAVIOR_ASK,
+    ROTATION_BEHAVIOR_KEEP,
+    ROTATION_BEHAVIOR_PHYSICAL,
+}
+
+
+def _display_segment_name(name: str) -> str:
+    """Humanize machine-style segment names without altering mixed-case names."""
+    text = " ".join(str(name or "").replace("_", " ").replace("-", " ").split())
+    if text and text == text.lower():
+        return text.title()
+    return text
+
+
+def _is_generic_segment_name(name: str, label: int) -> bool:
+    """Whether a name is only the auto-generated Segment N placeholder."""
+    text = _display_segment_name(name).casefold()
+    return text in {"", f"segment {int(label)}".casefold()}
+
 
 try:
     from scipy import ndimage as ndi
@@ -85,6 +111,140 @@ def _pack_history_array(arr) -> dict:
     return {'z': zlib.compress(raw, 1), 'shape': tuple(int(v) for v in a.shape), 'dtype': str(a.dtype)}
 
 
+def _pack_history_array_background(arr, progress=None, *, copy_source: bool = True, label: str = "undo data") -> dict:
+    """Copy and losslessly compress an array in cancellable worker-sized chunks."""
+    import zlib
+
+    source = np.asarray(arr)
+    chunk_bytes = 8 * 1024 * 1024
+    elements_per_chunk = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+    copy_chunks = max(1, (int(source.size) + elements_per_chunk - 1) // elements_per_chunk)
+    if copy_source:
+        packed_array = np.empty(source.shape, dtype=source.dtype, order="C")
+        completed = 0
+        for start in range(0, int(source.size), elements_per_chunk):
+            stop = min(int(source.size), start + elements_per_chunk)
+            if progress:
+                progress(completed, copy_chunks, f"Copying {label}...")
+            packed_array.flat[start:stop] = source.flat[start:stop]
+            completed += 1
+    else:
+        packed_array = np.ascontiguousarray(source)
+        completed = 0
+
+    if packed_array.nbytes < _HISTORY_COMPRESS_THRESHOLD:
+        if progress:
+            progress(copy_chunks, copy_chunks, f"Undo snapshot ready ({label}).")
+        return {"raw": packed_array}
+
+    byte_view = memoryview(packed_array).cast("B")
+    compress_chunks = max(1, (packed_array.nbytes + chunk_bytes - 1) // chunk_bytes)
+    total = copy_chunks + compress_chunks if copy_source else compress_chunks
+    offset = copy_chunks if copy_source else 0
+    compressor = zlib.compressobj(1)
+    chunks = []
+    for index, start in enumerate(range(0, packed_array.nbytes, chunk_bytes)):
+        stop = min(packed_array.nbytes, start + chunk_bytes)
+        if progress:
+            progress(offset + index, total, f"Compressing {label} history...")
+        chunks.append(compressor.compress(byte_view[start:stop]))
+    chunks.append(compressor.flush())
+    payload = b"".join(chunks)
+    if progress:
+        progress(total, total, f"Undo snapshot ready ({label}).")
+    return {
+        "z": payload,
+        "shape": tuple(int(value) for value in packed_array.shape),
+        "dtype": str(packed_array.dtype),
+    }
+
+
+def _copy_array_background(arr, progress=None, *, label: str = "array") -> np.ndarray:
+    """Create a C-order array snapshot in bounded chunks on a worker thread."""
+    source = np.asarray(arr)
+    destination = np.empty(source.shape, dtype=source.dtype, order="C")
+    chunk_bytes = 8 * 1024 * 1024
+    elements_per_chunk = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+    chunks = max(1, (int(source.size) + elements_per_chunk - 1) // elements_per_chunk)
+    completed = 0
+    for start in range(0, int(source.size), elements_per_chunk):
+        stop = min(int(source.size), start + elements_per_chunk)
+        if progress:
+            progress(completed, chunks, f"Copying {label}...")
+        destination.flat[start:stop] = source.flat[start:stop]
+        completed += 1
+    if progress:
+        progress(chunks, chunks, f"Snapshot ready ({label}).")
+    return destination
+
+
+def _label_mask_background(labels, label: int, progress=None, *, description: str = "active segment") -> np.ndarray:
+    """Build a uint8 label mask in cancellable bounded chunks on a worker."""
+    source = np.asarray(labels)
+    result = np.empty(source.shape, dtype=np.uint8)
+    chunk_bytes = 8 * 1024 * 1024
+    elements = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+    total = max(1, (int(source.size) + elements - 1) // elements)
+    for index, start in enumerate(range(0, int(source.size), elements), start=1):
+        stop = min(int(source.size), start + elements)
+        result.flat[start:stop] = source.flat[start:stop] == int(label)
+        if progress:
+            progress(index, total, f"Building {description} mask...")
+    return result
+
+
+def _labels_from_mask_background(mask, label: int, progress=None, *, description: str = "label volume") -> np.ndarray:
+    """Expand a binary mask to one segment label in cancellable chunks."""
+    source = np.asarray(mask)
+    result = np.empty(source.shape, dtype=np.int32)
+    chunk_bytes = 8 * 1024 * 1024
+    elements = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+    total = max(1, (int(source.size) + elements - 1) // elements)
+    for index, start in enumerate(range(0, int(source.size), elements), start=1):
+        stop = min(int(source.size), start + elements)
+        result.flat[start:stop] = np.where(source.flat[start:stop] > 0, int(label), 0)
+        if progress:
+            progress(index, total, f"Preparing {description}...")
+    return result
+
+
+def _summarize_label_volume_background(labels, progress=None):
+    """Return nonzero count, label IDs, and integer median centroid off-thread."""
+    source = np.asarray(labels)
+    if source.ndim != 3:
+        raise ValueError(f"Expected a 3D label volume, got shape {source.shape}")
+    elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+    total = max(1, (int(source.size) + elements - 1) // elements)
+    count = 0
+    labels_seen = set()
+    for index, start in enumerate(range(0, int(source.size), elements), start=1):
+        stop = min(int(source.size), start + elements)
+        block = source.flat[start:stop]
+        count += int(np.count_nonzero(block))
+        labels_seen.update(int(value) for value in np.unique(block) if int(value) != 0)
+        if progress:
+            progress(index, total, f"Summarizing labels ({index}/{total})...")
+    centroid = None
+    if count:
+        nonzero = source > 0
+        histograms = (
+            np.count_nonzero(nonzero, axis=(1, 2)),
+            np.count_nonzero(nonzero, axis=(0, 2)),
+            np.count_nonzero(nonzero, axis=(0, 1)),
+        )
+
+        def median_bin(histogram):
+            cumulative = np.cumsum(histogram, dtype=np.int64)
+            lower_rank = (count - 1) // 2 + 1
+            upper_rank = count // 2 + 1
+            lower = int(np.searchsorted(cumulative, lower_rank, side="left"))
+            upper = int(np.searchsorted(cumulative, upper_rank, side="left"))
+            return int((lower + upper) // 2)
+
+        centroid = tuple(median_bin(histogram) for histogram in histograms)
+    return {"count": count, "labels": tuple(sorted(labels_seen)), "centroid_zyx": centroid}
+
+
 def _unpack_history_array(obj):
     """Inverse of :func:`_pack_history_array`; also accepts plain arrays/dicts."""
     if isinstance(obj, dict):
@@ -116,6 +276,16 @@ def _history_snapshot_nbytes(snap) -> int:
     except Exception:
         pass
     return total
+
+
+def _label_counts_for_summary(labels: np.ndarray) -> list[tuple[int, int]]:
+    """Count non-background labels; call from workers for large arrays."""
+    unique, counts = np.unique(np.asarray(labels), return_counts=True)
+    return [
+        (int(value), int(count))
+        for value, count in zip(unique.tolist(), counts.tolist(), strict=True)
+        if int(value) != 0
+    ]
 
 
 class _CollapsibleSection(QWidget):
@@ -310,6 +480,9 @@ class _MaskSliceView(QWidget):
         self._mode = mode
 
     def set_image(self, qimg: QImage, crosshair_x=None, crosshair_y=None, info="") -> None:
+        # qimg is the complete base-image + segmentation-overlay composite.
+        # Keep it as one pixmap so resize/fit/zoom/rotation applies the same
+        # transform to both layers, regardless of each pane's pixel dimensions.
         self._image_size = (qimg.width(), qimg.height())
         self._pixmap = QPixmap.fromImage(qimg)
         self.info_label.setText(info)
@@ -700,19 +873,84 @@ class _MaskSliceView(QWidget):
         except Exception:
             pass
 
-    def _apply_view_transform(self, *, rotate_delta: int = 0, flip_h: bool = False, flip_v: bool = False, reset: bool = False):
+    def _rotation_behavior_for_action(self) -> str | None:
+        """Resolve the rotation preference, prompting when it is set to Ask."""
+        dialog = getattr(self, "_dialog", None)
+        behavior = getattr(dialog, "_rotation_behavior", ROTATION_BEHAVIOR_ASK)
+        if behavior == ROTATION_BEHAVIOR_KEEP or behavior == ROTATION_BEHAVIOR_PHYSICAL:
+            return behavior
+
+        answer = QMessageBox.question(
+            self,
+            "Rotate segmentation view",
+            "Maintain the current image dimensions and aspect ratio?\n\n"
+            "Yes keeps the current view sizing. No adjusts the rotated view to "
+            "physical voxel proportions while preserving the same displayed scale.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            return ROTATION_BEHAVIOR_KEEP
+        if answer == QMessageBox.StandardButton.No:
+            return ROTATION_BEHAVIOR_PHYSICAL
+        # A dismissed prompt must not rotate the image unexpectedly.
+        return None
+
+    def _fit_scale_for_rotation(self, rotation: int) -> float | None:
+        """Return the fit-to-pane scale for a given quarter-turn orientation."""
+        pixmap = getattr(self, "_pixmap", None)
+        if pixmap is None or pixmap.isNull():
+            return None
+        width, height = pixmap.width(), pixmap.height()
+        if int(rotation) % 180:
+            width, height = height, width
+        target = self.image_label.size()
+        if width <= 0 or height <= 0 or target.width() <= 1 or target.height() <= 1:
+            return None
+        return min(target.width() / width, target.height() / height)
+
+    def _apply_view_transform(
+        self,
+        *,
+        rotate_delta: int = 0,
+        flip_h: bool = False,
+        flip_v: bool = False,
+        reset: bool = False,
+    ) -> bool:
         try:
+            rotation_behavior = None
+            if rotate_delta:
+                rotation_behavior = self._rotation_behavior_for_action()
+                if rotation_behavior is None:
+                    return False
+
+            old_rotation = int(getattr(self, "_view_rotation", 0)) % 360
+            old_fit_scale = self._fit_scale_for_rotation(old_rotation) if rotate_delta else None
             if reset:
                 self._view_rotation = 0
                 self._view_flip_h = False
                 self._view_flip_v = False
             else:
                 if rotate_delta:
-                    self._view_rotation = (int(getattr(self, '_view_rotation', 0)) + int(rotate_delta)) % 360
+                    self._view_rotation = (old_rotation + int(rotate_delta)) % 360
                 if flip_h:
-                    self._view_flip_h = not bool(getattr(self, '_view_flip_h', False))
+                    self._view_flip_h = not bool(getattr(self, "_view_flip_h", False))
                 if flip_v:
-                    self._view_flip_v = not bool(getattr(self, '_view_flip_v', False))
+                    self._view_flip_v = not bool(getattr(self, "_view_flip_v", False))
+
+            # The physical mode compensates for the changed fit scale after a
+            # quarter-turn. This keeps screen pixels per physically scaled
+            # image pixel constant without introducing any non-uniform resize.
+            if (
+                rotate_delta
+                and rotation_behavior == ROTATION_BEHAVIOR_PHYSICAL
+                and old_fit_scale is not None
+            ):
+                new_fit_scale = self._fit_scale_for_rotation(self._view_rotation)
+                if new_fit_scale is not None and new_fit_scale > 0:
+                    zoom = float(getattr(self, "_zoom_factor", 1.0))
+                    self._zoom_factor = max(0.2, min(10.0, zoom * old_fit_scale / new_fit_scale))
+
             # Apply transform immediately; if source pixmap is stale/missing, rebuild via refresh.
             self._update_scaled()
             try:
@@ -721,16 +959,18 @@ class _MaskSliceView(QWidget):
             except Exception:
                 pass
             # If the view was never fully rendered (no pixmap), force a refresh.
-            if not getattr(self, '_pixmap', None) or self._pixmap.isNull():
-                dlg = getattr(self, '_dialog', None)
-                if dlg is not None and hasattr(dlg, '_refresh_all'):
+            if not getattr(self, "_pixmap", None) or self._pixmap.isNull():
+                dlg = getattr(self, "_dialog", None)
+                if dlg is not None and hasattr(dlg, "_refresh_all"):
                     dlg._refresh_all()
+            return True
         except Exception:
             # Never leave UI in a broken state because of a transform action.
             try:
                 self._update_scaled()
             except Exception:
                 pass
+            return False
 
     def _show_context_menu(self, global_pos, image_point=None):
         # Non-blocking menu to avoid nested-event-loop freezes in the event filter.
@@ -867,6 +1107,7 @@ class _MaskSliceView(QWidget):
                         self._update_scaled()
                     except Exception:
                         pass
+                QToolTip.hideText()
                 return False
             if et == event.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self.doubleClicked.emit()
@@ -949,15 +1190,10 @@ class _MaskSliceView(QWidget):
                             self._update_scaled()
                         except Exception:
                             pass
-                    # Tooltip for labeled structures.
+                    # Combine imported segment names and optional user slice labels.
                     try:
-                        if dlg is not None and bool(getattr(dlg, '_show_slice_labels', False)):
-                            tip = dlg._slice_label_tooltip(self, pt) if pt is not None else None
-                            if tip:
-                                from PySide6.QtGui import QCursor
-                                QToolTip.showText(QCursor.pos(), tip, self.image_label)
-                            else:
-                                QToolTip.hideText()
+                        if dlg is not None and hasattr(dlg, "_show_hover_tooltip"):
+                            dlg._show_hover_tooltip(self, pt)
                     except Exception:
                         pass
                 return False
@@ -1202,8 +1438,19 @@ class SegmentationDialog(QWidget):
     """Segmentation workspace for the current series."""
 
     maskChanged = Signal(object)  # emits mask np.ndarray or None
+    volumeReady = Signal(object)  # emits PreparedVolume after GUI-thread installation
 
-    def __init__(self, images: list[DicomImage], parent=None, standalone: bool = True):
+    def __init__(
+        self,
+        images: list[DicomImage],
+        parent=None,
+        standalone: bool = True,
+        *,
+        defer_volume_build: bool = False,
+        prepared_volume: PreparedVolume | None = None,
+        initial_mask: np.ndarray | None = None,
+        rotation_behavior: str = ROTATION_BEHAVIOR_ASK,
+    ):
         if standalone:
             super().__init__(parent, Qt.WindowType.Window)
         else:
@@ -1212,12 +1459,16 @@ class SegmentationDialog(QWidget):
         if standalone:
             self.resize(1500, 920)
         self.images = images
-        self._volume_images: list[DicomImage] = []  # filtered/sorted images matching volume z order
+        self._volume_images: list[DicomImage] = []  # display metadata aligned with output-volume Z
+        self._source_images: list[DicomImage] = []  # original source frames for SEG mapping/export
         self.volume: Optional[np.ndarray] = None
         self.mask: Optional[np.ndarray] = None  # uint8 (z,y,x) active segment (legacy compat)
         self._wc = 40.0
         self._ww = 400.0
         self._invert = False
+        self._rotation_behavior = (
+            rotation_behavior if rotation_behavior in _ROTATION_BEHAVIORS else ROTATION_BEHAVIOR_ASK
+        )
         self._spacing_row = 1.0
         self._spacing_col = 1.0
         self._slice_spacing = 1.0
@@ -1261,6 +1512,25 @@ class SegmentationDialog(QWidget):
         self._slice_labels = []
         self._show_slice_labels = False
         self._ai_poll_inflight = False
+        self._ai_ready_inflight = False
+        self._ai_ready_generation = 0
+        self._volume_prepare_task = None
+        self._volume_prepare_generation = 0
+        self._prepared_volume: PreparedVolume | None = None
+        self._pending_initial_mask = initial_mask
+        self._closing = False
+        self._segmentation_revision = 0
+        self.maskChanged.connect(self._on_segmentation_data_changed)
+        self._defer_volume_build = bool(defer_volume_build)
+        self._quick_stats_generation = 0
+        self._quick_stats_task = None
+        self._pending_quick_stats = None
+        self._quick_stats_timer = QTimer(self)
+        self._quick_stats_timer.setSingleShot(True)
+        self._quick_stats_timer.setInterval(90)
+        self._quick_stats_timer.timeout.connect(self._start_pending_quick_stats)
+        self._segment_report_generation = 0
+        self._segment_report_task = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -1440,13 +1710,13 @@ class SegmentationDialog(QWidget):
         fdraw.addStretch(1)
         tool_tabs.addTab(tab_draw, "Draw")
 
-        # -- Tab: AI (MONAI local service) --
+        # -- Tab: local AI service (MONAI bundles / TotalSegmentator) --
         tab_ai = QWidget()
         fai = QVBoxLayout(tab_ai)
         fai.setContentsMargins(8, 8, 8, 8)
         fai.setSpacing(6)
 
-        self.ai_title_label = QLabel("MONAI AI Service (local)")
+        self.ai_title_label = QLabel("Local AI Service (MONAI / TotalSegmentator)")
         self.ai_title_label.setStyleSheet("font-weight: 700; color: #d7ecff;")
         fai.addWidget(self.ai_title_label)
 
@@ -1473,14 +1743,24 @@ class SegmentationDialog(QWidget):
         fai.addWidget(self.btn_ai_load_model)
         self.btn_ai_load_selected = QPushButton("Load Selected Model")
         fai.addWidget(self.btn_ai_load_selected)
-        self.btn_ai_install = QPushButton("Install Selected Bundle")
-        self.btn_ai_install.setToolTip("Download/install the selected MONAI bundle into the AI service models directory (requires MONAI installed in the AI service environment).")
+        self.btn_ai_install = QPushButton("Install Selected MONAI Bundle")
+        self.btn_ai_install.setEnabled(False)
+        self.btn_ai_install.setToolTip("Download a registered MONAI bundle into the AI service models directory.")
         fai.addWidget(self.btn_ai_install)
 
         fai.addWidget(QLabel("Device:"))
         self.ai_device_combo = QComboBox()
         self.ai_device_combo.addItems(["auto", "cpu", "cuda"])
         fai.addWidget(self.ai_device_combo)
+
+        self.ai_fast_checkbox = QCheckBox("Fast mode (lower resolution; TotalSegmentator)")
+        self.ai_fast_checkbox.setToolTip(
+            "Use TotalSegmentator's lower-resolution fast model. This changes inference resolution; "
+            "leave unchecked for the default model."
+        )
+        self.ai_fast_checkbox.setChecked(False)
+        self.ai_fast_checkbox.setEnabled(False)
+        fai.addWidget(self.ai_fast_checkbox)
 
         self.btn_ai_run = QPushButton("Run AI Segmentation")
         self.btn_ai_run.setStyleSheet("font-weight: 600;")
@@ -1590,6 +1870,8 @@ class SegmentationDialog(QWidget):
         self.segment_combo = QComboBox()
         self.segment_combo.currentIndexChanged.connect(self._on_segment_changed)
         self.segment_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.segment_combo.setMinimumContentsLength(15)
+        self.segment_combo.setToolTip("Active segment. Names may come from the imported segmentation label map.")
         seg_sel_row.addWidget(self.segment_combo, 1)
         sw = QWidget(); sw.setLayout(seg_sel_row); ga.addWidget(sw)
 
@@ -1601,6 +1883,22 @@ class SegmentationDialog(QWidget):
         seg_btn_row.addWidget(self.btn_add_segment)
         seg_btn_row.addWidget(self.btn_remove_segment)
         sw2 = QWidget(); sw2.setLayout(seg_btn_row); ga.addWidget(sw2)
+
+        mask_clear_row = QHBoxLayout(); mask_clear_row.setSpacing(6)
+        self.btn_clear_current_mask = QPushButton("Clear Current Mask")
+        self.btn_clear_current_mask.setToolTip(
+            "Clear voxels in the active segment only; other segment masks are preserved."
+        )
+        self.btn_clear_current_mask.clicked.connect(self._clear_mask)
+        self.btn_clear_all_masks = QPushButton("Clear All Masks")
+        self.btn_clear_all_masks.setToolTip(
+            "Clear all labeled voxels while keeping segment names, colors, and settings. Undo is available."
+        )
+        self.btn_clear_all_masks.clicked.connect(lambda: self._clear_all_masks())
+        mask_clear_row.addWidget(self.btn_clear_current_mask)
+        mask_clear_row.addWidget(self.btn_clear_all_masks)
+        mask_clear_widget = QWidget(); mask_clear_widget.setLayout(mask_clear_row)
+        ga.addWidget(mask_clear_widget)
 
         name_row = QHBoxLayout(); name_row.setSpacing(6)
         lbl_name = QLabel("Name:")
@@ -1680,6 +1978,15 @@ class SegmentationDialog(QWidget):
         self.chk_show_slice_labels.setToolTip("When enabled, labeled points/structures on slices show a tooltip on hover. Right-click a slice to add a label.")
         self.chk_show_slice_labels.toggled.connect(self._on_toggle_slice_labels)
         go.addWidget(self.chk_show_slice_labels)
+
+        self.chk_show_segment_tooltips = QCheckBox("Show segment / organ name on hover")
+        self.chk_show_segment_tooltips.setChecked(False)
+        self.chk_show_segment_tooltips.setToolTip(
+            "When enabled, hovering over a labeled voxel shows its segment name (for example, "
+            "an organ name supplied with a TotalSegmentator result)."
+        )
+        self.chk_show_segment_tooltips.toggled.connect(self._on_toggle_segment_tooltips)
+        go.addWidget(self.chk_show_segment_tooltips)
 
         self.btn_export_slice_labels = QPushButton("Export Labels (CSV/XLSX)")
         self.btn_export_slice_labels.clicked.connect(self._export_slice_labels)
@@ -1820,7 +2127,15 @@ class SegmentationDialog(QWidget):
         self._left_panel = left_panel
         self._right_panel = right_panel
         self._seed = None  # (z,y,x)
-        self._build_volume()
+        if prepared_volume is not None:
+            # The constructor performs one final render after all signals are wired.
+            self._install_prepared_volume(prepared_volume, refresh=False)
+        elif not self._defer_volume_build and self.images:
+            self.prepare_volume_async()
+        elif self._defer_volume_build:
+            self.status.setText("Volume preparation has not started yet.")
+        else:
+            self._build_volume()
         self._wire()
         self._refresh_all()
         self._apply_style()
@@ -1870,12 +2185,33 @@ class SegmentationDialog(QWidget):
         except Exception:
             pass
 
+    def set_rotation_behavior(self, behavior: str) -> None:
+        """Update how later segmentation-view rotations are handled."""
+        self._rotation_behavior = (
+            behavior if behavior in _ROTATION_BEHAVIORS else ROTATION_BEHAVIOR_ASK
+        )
+
     def _apply_style(self):
         self._theme = "light"
         self.apply_theme("light")
 
+    @staticmethod
+    def _ensure_readable_tooltip_style() -> None:
+        """Set an explicit high-contrast style for Qt's shared tooltip window."""
+        app = QApplication.instance()
+        if app is None:
+            return
+        rule = (
+            "QToolTip { color: #f8fafc; background-color: #202833; "
+            "border: 1px solid #718096; padding: 5px 7px; }"
+        )
+        current = app.styleSheet() or ""
+        if rule not in current:
+            app.setStyleSheet(f"{current.rstrip()}\n{rule}".strip())
+
     def apply_theme(self, theme: str) -> None:
         """Apply dark/light theme. Image display areas remain dark."""
+        self._ensure_readable_tooltip_style()
         self._theme = "light" if str(theme).lower() == "light" else "dark"
         dark = self._theme == "dark"
         if dark:
@@ -2016,7 +2352,14 @@ class SegmentationDialog(QWidget):
             self.segment_combo.addItem("(no segment)", 0)
         else:
             for label, seg in sorted(self.seg_model.segments.items()):
-                self.segment_combo.addItem(f"{label}: {seg.name}", label)
+                name = _display_segment_name(getattr(seg, "name", "")) or f"Segment {label}"
+                text = f"{name}  ·  ID {int(label)}"
+                self.segment_combo.addItem(text, label)
+                self.segment_combo.setItemData(
+                    self.segment_combo.count() - 1,
+                    f"{name} (segment label {int(label)})",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
             # select active
             idx = self.segment_combo.findData(self.seg_model.active_label)
             if idx >= 0:
@@ -2218,13 +2561,16 @@ class SegmentationDialog(QWidget):
         if len(self.seg_model.segments) <= 1:
             notifications.information(self, "Delete segment", "Cannot delete the last remaining segment.")
             return
-        # Count voxels
-        vox = 0
-        try:
-            labels = np.asarray(self.seg_model.labels)
-            vox = int((labels == int(label)).sum())
-        except Exception:
-            vox = 0
+
+        model_ref = self.seg_model
+        labels_source = model_ref.labels
+        revision = self._segmentation_revision
+        vox = self._count_array_value_background(
+            labels_source, int(label), operation="Count segment"
+        )
+        if (vox is None or revision != self._segmentation_revision
+                or self.seg_model is not model_ref or model_ref.labels is not labels_source):
+            return
         res = notifications.question(
             self,
             "Delete segment",
@@ -2234,33 +2580,58 @@ class SegmentationDialog(QWidget):
         )
         if res != QMessageBox.StandardButton.Yes:
             return
-        self._push_history(full=True)
-        try:
-            labels = np.asarray(self.seg_model.labels).copy()
-            labels[labels == int(label)] = 0
-            self.seg_model.set_labels(labels)
-            # remove segment def
-            try:
-                del self.seg_model.segments[int(label)]
-            except Exception:
-                pass
-            # ensure active label is valid
-            if int(getattr(self.seg_model, 'active_label', -1)) == int(label):
-                remaining = sorted(self.seg_model.segments.keys())
-                if remaining:
-                    self.seg_model.active_label = remaining[0]
-            self._mask_from_model_labels(active_label=int(getattr(self.seg_model, 'active_label', 1)))
+        if (revision != self._segmentation_revision
+                or self.seg_model is not model_ref or model_ref.labels is not labels_source):
+            self.status.setText("Segmentation changed during confirmation; delete was not started.")
+            return
+        history_snapshot = self._capture_edit_history(full=True)
+        if history_snapshot is None or history_snapshot.get("_revision") != revision:
+            self.status.setText("Segmentation changed while preparing undo; delete was not started.")
+            return
+        remaining_labels = sorted(key for key in model_ref.segments if int(key) != int(label))
+        old_active = int(getattr(model_ref, "active_label", 1))
+        new_active = old_active if old_active != int(label) else int(remaining_labels[0])
+
+        def transform(arrays, progress=None):
+            labels_result = arrays["labels"]
+            flat = labels_result.flat
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(labels_result.dtype.itemsize)))
+            total = max(1, (int(labels_result.size) + elements - 1) // elements)
+            removed = 0
+            for index, start in enumerate(range(0, int(labels_result.size), elements), start=1):
+                stop = min(int(labels_result.size), start + elements)
+                block = flat[start:stop]
+                matches = block == int(label)
+                removed += int(np.count_nonzero(matches))
+                block[matches] = 0
+                flat[start:stop] = block
+                if progress:
+                    progress(index, total, f"Removing segment {label}...")
+            active_mask = _label_mask_background(
+                labels_result, new_active, progress, description="active segment"
+            )
+            return labels_result, active_mask, removed
+
+        def apply_result(result):
+            labels_result, active_mask, removed = result
+            if self.seg_model is not model_ref:
+                return False
+            model_ref.set_labels(labels_result, copy_data=False)
+            model_ref.segments.pop(int(label), None)
+            model_ref.active_label = new_active
+            self.mask = active_mask
             self._sync_segment_combo()
             self._sync_segment_style_fields()
             self._sync_segment_table()
             self._update_stats(); self._refresh_all()
-            try:
-                self.maskChanged.emit(self.mask)
-            except Exception:
-                pass
-            self.status.setText(f"Deleted segment [{label}] '{seg.name}' ({vox} voxels removed).")
-        except Exception as e:
-            notifications.warning(self, "Delete segment failed", str(e))
+            self.maskChanged.emit(self.mask)
+            self.status.setText(f"Deleted segment [{label}] '{seg.name}' ({removed} voxels removed).")
+            return True
+
+        self._run_segmentation_array_transform(
+            {"labels": labels_source}, transform, apply_result,
+            operation="Delete segment", history_snapshot=history_snapshot,
+        )
 
     def _merge_selected_segment(self):
         if self.seg_model is None:
@@ -2269,33 +2640,38 @@ class SegmentationDialog(QWidget):
         if src_label is None:
             notifications.information(self, "Merge segment", "Select a source segment in the table first.")
             return
-        src_seg = self.seg_model.segments.get(src_label)
+        model_ref = self.seg_model
+        src_seg = model_ref.segments.get(src_label)
         if src_seg is None:
             return
-        # Build target choices
-        targets = [(int(l), s) for l, s in sorted(self.seg_model.segments.items()) if int(l) != int(src_label)]
+        targets = [(int(label), seg) for label, seg in sorted(model_ref.segments.items())
+                   if int(label) != int(src_label)]
         if not targets:
             notifications.information(self, "Merge segment", "No other segment to merge into.")
             return
-        items = [f"[{l}] {s.name}" for l, s in targets]
+        items = [f"[{label}] {seg.name}" for label, seg in targets]
         from PySide6.QtWidgets import QInputDialog
-        choice, ok = QInputDialog.getItem(self, "Merge segment", f"Merge [{src_label}] '{src_seg.name}' into:", items, 0, False)
+        choice, ok = QInputDialog.getItem(
+            self, "Merge segment", f"Merge [{src_label}] '{src_seg.name}' into:", items, 0, False
+        )
         if not ok or not choice:
             return
-        # parse label
         try:
             tgt_label = int(str(choice).split(']')[0].lstrip('[').strip())
         except Exception:
             notifications.warning(self, "Merge segment", "Could not parse target segment.")
             return
-        if tgt_label == int(src_label) or tgt_label not in self.seg_model.segments:
+        if tgt_label == int(src_label) or tgt_label not in model_ref.segments:
             return
-        tgt_seg = self.seg_model.segments.get(tgt_label)
-        try:
-            labels = np.asarray(self.seg_model.labels)
-            vox = int((labels == int(src_label)).sum())
-        except Exception:
-            vox = 0
+        tgt_seg = model_ref.segments.get(tgt_label)
+        labels_source = model_ref.labels
+        revision = self._segmentation_revision
+        vox = self._count_array_value_background(
+            labels_source, int(src_label), operation="Count merge source"
+        )
+        if (vox is None or revision != self._segmentation_revision
+                or self.seg_model is not model_ref or model_ref.labels is not labels_source):
+            return
         res = notifications.question(
             self,
             "Merge segment",
@@ -2306,29 +2682,59 @@ class SegmentationDialog(QWidget):
         )
         if res != QMessageBox.StandardButton.Yes:
             return
-        self._push_history(full=True)
-        try:
-            labels = np.asarray(self.seg_model.labels).copy()
-            labels[labels == int(src_label)] = int(tgt_label)
-            self.seg_model.set_labels(labels)
-            try:
-                del self.seg_model.segments[int(src_label)]
-            except Exception:
-                pass
-            if int(getattr(self.seg_model, 'active_label', -1)) == int(src_label):
-                self.seg_model.active_label = int(tgt_label)
-            self._mask_from_model_labels(active_label=int(getattr(self.seg_model, 'active_label', tgt_label)))
+        if (revision != self._segmentation_revision
+                or self.seg_model is not model_ref or model_ref.labels is not labels_source):
+            self.status.setText("Segmentation changed during confirmation; merge was not started.")
+            return
+        history_snapshot = self._capture_edit_history(full=True)
+        if history_snapshot is None or history_snapshot.get("_revision") != revision:
+            self.status.setText("Segmentation changed while preparing undo; merge was not started.")
+            return
+        old_active = int(getattr(model_ref, "active_label", tgt_label))
+        new_active = int(tgt_label) if old_active == int(src_label) else old_active
+
+        def transform(arrays, progress=None):
+            labels_result = arrays["labels"]
+            flat = labels_result.flat
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(labels_result.dtype.itemsize)))
+            total = max(1, (int(labels_result.size) + elements - 1) // elements)
+            relabeled = 0
+            for index, start in enumerate(range(0, int(labels_result.size), elements), start=1):
+                stop = min(int(labels_result.size), start + elements)
+                block = flat[start:stop]
+                matches = block == int(src_label)
+                relabeled += int(np.count_nonzero(matches))
+                block[matches] = int(tgt_label)
+                flat[start:stop] = block
+                if progress:
+                    progress(index, total, f"Merging segment {src_label} into {tgt_label}...")
+            active_mask = _label_mask_background(
+                labels_result, new_active, progress, description="active segment"
+            )
+            return labels_result, active_mask, relabeled
+
+        def apply_result(result):
+            labels_result, active_mask, relabeled = result
+            if self.seg_model is not model_ref:
+                return False
+            model_ref.set_labels(labels_result, copy_data=False)
+            model_ref.segments.pop(int(src_label), None)
+            model_ref.active_label = new_active
+            self.mask = active_mask
             self._sync_segment_combo()
             self._sync_segment_style_fields()
             self._sync_segment_table()
             self._update_stats(); self._refresh_all()
-            try:
-                self.maskChanged.emit(self.mask)
-            except Exception:
-                pass
-            self.status.setText(f"Merged segment [{src_label}] into [{tgt_label}] ({vox} voxels relabeled).")
-        except Exception as e:
-            notifications.warning(self, "Merge segment failed", str(e))
+            self.maskChanged.emit(self.mask)
+            self.status.setText(
+                f"Merged segment [{src_label}] into [{tgt_label}] ({relabeled} voxels relabeled)."
+            )
+            return True
+
+        self._run_segmentation_array_transform(
+            {"labels": labels_source}, transform, apply_result,
+            operation="Merge segment", history_snapshot=history_snapshot,
+        )
 
     def _sync_segment_style_fields(self):
         if self.seg_model is None:
@@ -2471,209 +2877,490 @@ class SegmentationDialog(QWidget):
     def _remove_segment(self):
         if self.seg_model is None:
             return
-        label = self.seg_model.active_label
-        self.seg_model.remove_segment(label)
-        self._sync_segment_combo()
-        self._sync_mask_from_model()
-        self._refresh_all()
-        self.maskChanged.emit(self.mask)
+        model_ref = self.seg_model
+        label = int(model_ref.active_label)
+        if label not in model_ref.segments:
+            return
+        if len(model_ref.segments) <= 1:
+            notifications.information(self, "Remove segment", "Cannot remove the last remaining segment.")
+            return
+        labels_source = model_ref.labels
+        revision = self._segmentation_revision
+        history_snapshot = self._capture_edit_history(full=True)
+        if (history_snapshot is None or history_snapshot.get("_revision") != revision
+                or self.seg_model is not model_ref or model_ref.labels is not labels_source):
+            self.status.setText("Segmentation changed while preparing undo; remove was not started.")
+            return
+        remaining = sorted(key for key in model_ref.segments if int(key) != label)
+        new_active = int(remaining[0]) if remaining else 0
+
+        def transform(arrays, progress=None):
+            labels = arrays["labels"]
+            flat = labels.flat
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(labels.dtype.itemsize)))
+            total = max(1, (int(labels.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(labels.size), elements), start=1):
+                stop = min(int(labels.size), start + elements)
+                block = flat[start:stop]
+                block[block == label] = 0
+                flat[start:stop] = block
+                if progress:
+                    progress(index, total, f"Removing active segment {label}...")
+            active_mask = _label_mask_background(labels, new_active, progress)
+            return labels, active_mask
+
+        def apply_result(result):
+            labels_result, active_mask = result
+            if self.seg_model is not model_ref:
+                return False
+            model_ref.set_labels(labels_result, copy_data=False)
+            model_ref.segments.pop(label, None)
+            model_ref.active_label = new_active
+            self.mask = active_mask
+            self._sync_segment_combo()
+            self._sync_segment_style_fields()
+            self._sync_segment_table()
+            self._refresh_all(); self._update_stats(); self.maskChanged.emit(self.mask)
+            self.status.setText(f"Removed segment [{label}].")
+            return True
+
+        self._run_segmentation_array_transform(
+            {"labels": labels_source}, transform, apply_result,
+            operation="Remove segment", history_snapshot=history_snapshot,
+        )
 
     def _sync_mask_to_model(self, *, force_binary: bool = False):
-        # Sync active mask into the multi-label model.
-        # Performance: this can be expensive on large volumes. Call it on stroke end / explicit
-        # actions, not on every refresh. Uses cheap checks and avoids np.unique() for normal painting.
-        if self.seg_model is None or self.mask is None:
-            return
+        """Synchronize the editable mask into the model without large GUI work.
+
+        Normal painting uses chunked worker-side label updates; imports can
+        preserve a full multi-label mask. Source arrays are validated by both
+        revision and identity before a worker result is installed.
+        """
+        if self.seg_model is None or self.mask is None or self._closing:
+            return False
+        model_ref = self.seg_model
+        mask_ref = self.mask
+        labels_ref = model_ref.labels
+        if mask_ref.shape != labels_ref.shape:
+            return False
+        active_label = int(model_ref.ensure_active())
+        protect = True
         try:
-            m_arr = np.asarray(self.mask)
-            if m_arr.shape != self.seg_model.labels.shape:
-                return
-            lbl = self.seg_model.ensure_active()
-            labels = self.seg_model.labels
-
-            # Fast path for normal painting: active mask is binary (0/1).
-            # Avoid np.unique() full-volume scan.
-            is_binary_like = force_binary
-            if not is_binary_like:
-                try:
-                    # cheap check: max value tells us if it's binary-like
-                    mx = int(m_arr.max()) if m_arr.size else 0
-                    mn = int(m_arr.min()) if m_arr.size else 0
-                    is_binary_like = (mn >= 0 and mx <= 1)
-                except Exception:
-                    is_binary_like = False
-
-            if is_binary_like:
-                m = m_arr > 0
-                protect = True
-                try:
-                    if hasattr(self, 'protect_other_labels_chk') and self.protect_other_labels_chk is not None:
-                        protect = bool(self.protect_other_labels_chk.isChecked())
-                except Exception:
-                    protect = True
-
-                # Fast path: no other labels exist -> simple assign/clear.
-                try:
-                    has_other_labels = bool(np.any((labels != 0) & (labels != lbl)))
-                except Exception:
-                    has_other_labels = True
-
-                if (not protect) or (not has_other_labels):
-                    # No protection needed or no conflicting labels.
-                    labels[(labels == lbl) & (~m)] = 0
-                    labels[m] = lbl
-                    return
-
-                # Protect other labels: do not overwrite voxels belonging to other segments.
-                blocked = m & (labels != 0) & (labels != lbl)
-                if np.any(blocked):
-                    m2 = m & (~blocked)
-                    try:
-                        # Keep working mask consistent with protected labels.
-                        if self.mask is not None and self.mask.shape == m2.shape:
-                            self.mask[m2 != m] = 0
-                    except Exception:
-                        pass
-                    m = m2
-                labels[(labels == lbl) & (~m)] = 0
-                labels[m & ((labels == 0) | (labels == lbl))] = lbl
-                return
-
-            # Multi-label mask: preserve all labels (do not collapse to active label).
-            # This path is for imports / explicit multi-label loads (rare, not per-brush-stroke).
-            labels[:] = np.clip(m_arr, 0, 65535).astype(labels.dtype)
-            try:
-                existing = set(getattr(self.seg_model, 'segments', {}).keys())
-                unique_nonzero = [int(v) for v in np.unique(m_arr) if int(v) != 0]
-                palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                           '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                for vi in unique_nonzero:
-                    if vi in existing:
-                        continue
-                    try:
-                        from ..segmentation_model import SegmentDef
-                        name = f"Segment {vi}"
-                        color = palette[(max(1, vi) - 1) % len(palette)]
-                        self.seg_model.segments[vi] = SegmentDef(label=vi, name=name, color=color)
-                    except Exception:
-                        pass
-                if self.seg_model.active_label not in self.seg_model.segments and self.seg_model.segments:
-                    self.seg_model.active_label = sorted(self.seg_model.segments.keys())[0]
-            except Exception:
-                pass
+            if hasattr(self, "protect_other_labels_chk"):
+                protect = bool(self.protect_other_labels_chk.isChecked())
         except Exception:
             pass
+        revision = self._segmentation_revision
+        chunk_bytes = 8 * 1024 * 1024
+
+        def work(progress=None):
+            mask_copy = _copy_array_background(mask_ref, progress, label="editable mask")
+            labels_copy = _copy_array_background(labels_ref, progress, label="model label volume")
+            total = max(1, (int(mask_copy.size) + max(1, chunk_bytes // max(1, mask_copy.dtype.itemsize)) - 1)
+                        // max(1, chunk_bytes // max(1, mask_copy.dtype.itemsize)))
+            elements = max(1, chunk_bytes // max(1, int(mask_copy.dtype.itemsize)))
+            min_value = None
+            max_value = None
+            for start in range(0, int(mask_copy.size), elements):
+                stop = min(int(mask_copy.size), start + elements)
+                block = mask_copy.flat[start:stop]
+                if block.size:
+                    lo = np.min(block).item()
+                    hi = np.max(block).item()
+                    min_value = lo if min_value is None else min(min_value, lo)
+                    max_value = hi if max_value is None else max(max_value, hi)
+                if progress:
+                    progress(0, total, "Checking mask labels...")
+            is_binary_like = bool(force_binary or (
+                min_value is None or (min_value >= 0 and max_value <= 1)
+            ))
+
+            if is_binary_like:
+                labels_flat = labels_copy.flat
+                mask_flat = mask_copy.flat
+                label_elements = max(1, chunk_bytes // max(1, int(labels_copy.dtype.itemsize)))
+                chunks = max(1, (int(labels_copy.size) + label_elements - 1) // label_elements)
+                changed_mask = False
+                for index, start in enumerate(range(0, int(labels_copy.size), label_elements), start=1):
+                    stop = min(int(labels_copy.size), start + label_elements)
+                    current = labels_flat[start:stop]
+                    mask_block = np.asarray(mask_flat[start:stop])
+                    active = mask_block > 0
+                    if protect:
+                        blocked = active & (current != 0) & (current != active_label)
+                        if np.any(blocked):
+                            mask_block[blocked] = 0
+                            mask_copy.flat[start:stop] = mask_block
+                            active[blocked] = False
+                            changed_mask = True
+                    current[(current == active_label) & (~active)] = 0
+                    current[active & ((current == 0) | (current == active_label))] = active_label
+                    labels_flat[start:stop] = current
+                    if progress:
+                        progress(index, chunks, "Synchronizing active segment labels...")
+                return labels_copy, (mask_copy if changed_mask else None), ()
+
+            labels_copy = np.clip(mask_copy, 0, 65535).astype(labels_copy.dtype, copy=False)
+            unique_labels = tuple(int(value) for value in np.unique(mask_copy) if int(value) != 0)
+            if progress:
+                progress(1, 1, "Synchronizing multi-label mask...")
+            return labels_copy, None, unique_labels
+
+        try:
+            result = self._run_array_task_sync(
+                "Synchronize Segmentation",
+                "Updating the segment label volume off the UI thread...",
+                work,
+            )
+        except Exception as exc:
+            self.status.setText(f"Could not synchronize segmentation labels: {exc}")
+            return False
+        if result is None:
+            return False
+        if (revision != self._segmentation_revision
+                or self.seg_model is not model_ref
+                or self.mask is not mask_ref
+                or model_ref.labels is not labels_ref):
+            self.status.setText("Segmentation changed during synchronization; please retry.")
+            return False
+
+        new_labels, adjusted_mask, unique_labels = result
+        model_ref.labels = new_labels
+        if adjusted_mask is not None:
+            self.mask = adjusted_mask
+        if unique_labels:
+            try:
+                from ..segmentation_model import SegmentDef
+                palette = [
+                    "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                    "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                ]
+                for value in unique_labels:
+                    if value not in model_ref.segments:
+                        model_ref.segments[value] = SegmentDef(
+                            label=value,
+                            name=f"Segment {value}",
+                            color=palette[(max(1, value) - 1) % len(palette)],
+                        )
+                if model_ref.active_label not in model_ref.segments and model_ref.segments:
+                    model_ref.active_label = sorted(model_ref.segments)[0]
+            except Exception:
+                pass
+        self._invalidate_segment_report()
+        return True
 
     def _sync_mask_from_model(self):
         if self.seg_model is None:
-            return
-        try:
-            self.mask = self.seg_model.active_mask().astype(np.uint8)
-        except Exception:
-            pass
+            return False
+        return self._mask_from_model_labels()
 
     def _mask_from_model_labels(self, active_label=None):
-        """Refresh the editable active-label mask from the model's label volume."""
-        if self.seg_model is None:
-            return
+        """Build the editable active-label mask in a worker thread."""
+        model_ref = self.seg_model
+        if model_ref is None or self._closing:
+            return False
         try:
-            if active_label is not None:
-                try:
-                    if int(active_label) in self.seg_model.segments:
-                        self.seg_model.active_label = int(active_label)
-                except Exception:
-                    pass
-            self.mask = self.seg_model.active_mask().astype(np.uint8)
+            if active_label is not None and int(active_label) in model_ref.segments:
+                model_ref.active_label = int(active_label)
+            active = int(model_ref.ensure_active())
+            labels_ref = model_ref.labels
+            shape = tuple(labels_ref.shape)
+            revision = self._segmentation_revision
         except Exception:
-            pass
+            return False
+        chunk_bytes = 8 * 1024 * 1024
+
+        def work(progress=None):
+            mask = np.empty(shape, dtype=np.uint8)
+            elements = max(1, chunk_bytes // max(1, int(labels_ref.dtype.itemsize)))
+            total = max(1, (int(labels_ref.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(labels_ref.size), elements), start=1):
+                stop = min(int(labels_ref.size), start + elements)
+                mask.flat[start:stop] = labels_ref.flat[start:stop] == active
+                if progress:
+                    progress(index, total, "Building active segment mask...")
+            return mask
+
+        try:
+            mask = self._run_array_task_sync(
+                "Switch Active Segment",
+                "Preparing active segment mask off the UI thread...",
+                work,
+            )
+        except Exception as exc:
+            self.status.setText(f"Could not build active segment mask: {exc}")
+            return False
+        if mask is None:
+            return False
+        if (revision != self._segmentation_revision
+                or self.seg_model is not model_ref
+                or model_ref.labels is not labels_ref):
+            self.status.setText("Segmentation changed while switching segments; please retry.")
+            return False
+        self.mask = mask
+        return True
 
     def _active_label_value(self) -> int:
         if self.seg_model is None:
             return 1
         return int(self.seg_model.ensure_active())
 
-    def _show_segment_stats(self):
-        if self.seg_model is None or self.volume is None:
-            return
-        self._sync_mask_to_model()
-        lines = []
-        for st in self.seg_model.all_stats(volume_zyx=self.volume, geometry=self.geometry):
-            lines.append(f"[{st.label}] {st.name}")
-            lines.append(f"  Voxels: {st.voxel_count}")
-            lines.append(f"  Volume: {st.volume_mm3:.2f} mm³ ({st.volume_cm3:.3f} cm³)")
-            if st.surface_area_mm2 is not None:
-                lines.append(f"  Surface area: {st.surface_area_mm2:.2f} mm²")
-            if st.bbox_size_mm_zyx:
-                z,y,x = st.bbox_size_mm_zyx
-                lines.append(f"  BBox size (z,y,x mm): {z:.2f}, {y:.2f}, {x:.2f}")
-            if st.centroid_patient_xyz:
-                px,py,pz = st.centroid_patient_xyz
-                lines.append(f"  Centroid patient (LPS mm): {px:.2f}, {py:.2f}, {pz:.2f}")
-            if st.intensity_mean is not None:
-                lines.append(f"  Intensity: mean {st.intensity_mean:.2f}, min {st.intensity_min:.2f}, max {st.intensity_max:.2f}, std {st.intensity_std:.2f}")
-            lines.append("")
-        if not lines:
-            lines = ["No segments."]
-        notifications.information(self, "Segment Statistics", "\n".join(lines))
+    def _invalidate_segment_report(self) -> None:
+        """Advance the data revision and cancel reports based on older labels."""
+        self._segmentation_revision += 1
+        handle = getattr(self, "_segment_report_task", None)
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+
+    def _on_segmentation_data_changed(self, *_args) -> None:
+        """Invalidate reports whose worker snapshot overlaps a later edit."""
+        self._invalidate_segment_report()
+        self._update_stats()
+
+    def _snapshot_arrays_for_export(
+        self,
+        arrays: dict[str, np.ndarray | None],
+        on_ready,
+        *,
+        operation: str = "Export",
+    ):
+        """Copy mutable source arrays in a cancellable worker before file I/O.
+
+        The modal progress dialog prevents ordinary editing while the copy is
+        in flight. A revision check on the GUI-thread completion callback also
+        rejects snapshots if a programmatic or asynchronous edit overlapped it.
+        This keeps large-volume copies off the GUI thread without letting an
+        export consume a torn or stale segmentation.
+        """
+        from ..qt_tasks import run_background_task
+
+        try:
+            references = {
+                str(name): None if array is None else np.asarray(array)
+                for name, array in arrays.items()
+            }
+        except Exception as exc:
+            notifications.warning(self, f"{operation} failed", f"Could not prepare data snapshot: {exc}")
+            return None
+
+        revision = self._segmentation_revision
+        chunk_bytes = 8 * 1024 * 1024
+        chunk_counts = {}
+        for name, array in references.items():
+            if array is None:
+                chunk_counts[name] = 0
+            else:
+                elements_per_chunk = max(1, chunk_bytes // max(1, int(array.dtype.itemsize)))
+                chunk_counts[name] = max(1, (int(array.size) + elements_per_chunk - 1) // elements_per_chunk)
+        total_chunks = max(1, sum(chunk_counts.values()))
+
+        def work(progress=None):
+            snapshots = {}
+            completed = 0
+            for name, source in references.items():
+                if source is None:
+                    snapshots[name] = None
+                    continue
+                destination = np.empty(source.shape, dtype=source.dtype, order="C")
+                elements_per_chunk = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+                for start in range(0, int(source.size), elements_per_chunk):
+                    stop = min(int(source.size), start + elements_per_chunk)
+                    if progress:
+                        progress(completed, total_chunks, f"Snapshotting {name} for {operation.lower()}...")
+                    destination.flat[start:stop] = source.flat[start:stop]
+                    completed += 1
+                snapshots[name] = destination
+            if progress:
+                progress(total_chunks, total_chunks, f"Snapshot ready for {operation.lower()}.")
+            return snapshots
+
+        def ready(snapshots):
+            if self._closing:
+                return
+            if revision != self._segmentation_revision:
+                message = (
+                    f"Segmentation changed while preparing {operation.lower()}; "
+                    "no file was written. Please retry the export."
+                )
+                self.status.setText(message)
+                notifications.warning(self, f"{operation} cancelled", message)
+                return
+            on_ready(snapshots)
+
+        def failed(message):
+            if not self._closing:
+                notifications.warning(self, f"{operation} failed", str(message))
+
+        def cancelled():
+            if not self._closing:
+                self.status.setText(f"{operation} cancelled before writing any files.")
+
+        return run_background_task(
+            self,
+            title=f"Prepare {operation}",
+            label="Copying segmentation data off the UI thread...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=total_chunks,
+            cancellable=True,
+            modal=True,
+            minimum_duration_ms=0,
+        )
 
     def _export_surface(self):
         if self.seg_model is None:
             return
-        self._sync_mask_to_model()
         label = self._active_label_value()
-        mask = self.seg_model.mask_for_label(label)
-        if not np.any(mask):
-            notifications.information(self, "Export surface", "Active segment is empty.")
-            return
-        path, selected = QFileDialog.getSaveFileName(self, "Export surface mesh", f"segment_{label}.stl", "STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;VTK (*.vtk)")
+        protect_other_labels = True
+        try:
+            protect_other_labels = bool(self.protect_other_labels_chk.isChecked())
+        except Exception:
+            pass
+        path, selected = QFileDialog.getSaveFileName(
+            self,
+            "Export surface mesh",
+            f"segment_{label}.stl",
+            "STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;VTK (*.vtk)",
+        )
         if not path:
             return
-        mask_copy = np.asarray(mask).astype(np.uint8).copy()
+        # Keep references here; _snapshot_arrays_for_export copies them in a
+        # worker while the modal progress UI prevents ordinary edits.
+        labels_source = self.seg_model.labels
+        mask_source = self.mask
+        labels_snapshot = None
+        mask_snapshot = None
         geometry = self.geometry
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
 
         def work(progress=None):
-            if progress: progress(10, 100, "Generating surface mesh...")
-            from ..segmentation_model import export_surface_mesh_ply, export_surface_mesh_vtk
-            lp = path.lower()
-            if lp.endswith('.obj') or 'OBJ' in selected:
-                info = export_surface_mesh_obj(path, mask_copy, geometry=geometry)
-            elif lp.endswith('.ply') or 'PLY' in selected:
-                info = export_surface_mesh_ply(path, mask_copy, geometry=geometry)
-            elif lp.endswith('.vtk') or 'VTK' in selected:
-                info = export_surface_mesh_vtk(path, mask_copy, geometry=geometry)
-            else:
-                info = export_surface_mesh_stl(path, mask_copy, geometry=geometry)
-            if progress: progress(100, 100, "Done")
-            return {"path": path, "info": info}
+            import os
+            destination = Path(path)
+            temporary = destination.with_name(
+                f"{destination.stem}.tmp{destination.suffix}"
+            )
+            try:
+                if progress:
+                    progress(0, 100, "Preparing surface mesh...")
+                labels = labels_snapshot
+                if mask_snapshot is not None and mask_snapshot.shape == labels.shape:
+                    m_arr = mask_snapshot
+                    try:
+                        binary = int(m_arr.min()) >= 0 and int(m_arr.max()) <= 1
+                    except Exception:
+                        binary = False
+                    if binary:
+                        active = m_arr > 0
+                        has_other = bool(np.any((labels != 0) & (labels != label)))
+                        if not protect_other_labels or not has_other:
+                            labels[(labels == label) & (~active)] = 0
+                            labels[active] = label
+                        else:
+                            blocked = active & (labels != 0) & (labels != label)
+                            safe = active & (~blocked)
+                            labels[(labels == label) & (~safe)] = 0
+                            labels[safe & ((labels == 0) | (labels == label))] = label
+                    else:
+                        labels[:] = np.clip(m_arr, 0, 65535).astype(labels.dtype)
+                mask_copy = np.ascontiguousarray(labels == label, dtype=np.uint8)
+                if not np.any(mask_copy):
+                    return {"empty": True, "label": int(label)}
+                if progress:
+                    progress(10, 100, "Generating surface mesh...")
+                from ..segmentation_model import (
+                    export_surface_mesh_obj,
+                    export_surface_mesh_ply,
+                    export_surface_mesh_stl,
+                    export_surface_mesh_vtk,
+                )
+                file_type = (path.lower(), selected)
+                if file_type[0].endswith('.obj') or 'OBJ' in selected:
+                    info = export_surface_mesh_obj(temporary, mask_copy, geometry=geometry)
+                elif file_type[0].endswith('.ply') or 'PLY' in selected:
+                    info = export_surface_mesh_ply(temporary, mask_copy, geometry=geometry)
+                elif file_type[0].endswith('.vtk') or 'VTK' in selected:
+                    info = export_surface_mesh_vtk(temporary, mask_copy, geometry=geometry)
+                else:
+                    info = export_surface_mesh_stl(temporary, mask_copy, geometry=geometry)
+                label_counts = _label_counts_for_summary(labels)
+                if progress:
+                    progress(100, 100, "Finalizing surface mesh...")
+                os.replace(temporary, destination)
+                return {
+                    "empty": False,
+                    "path": str(destination),
+                    "info": info,
+                    "label": int(label),
+                    "label_counts": label_counts,
+                }
+            except BaseException:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
 
-        def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='surface_mesh', extra={'mesh': r.get('info', {}), 'active_label': int(label)})
-            msg = f"Saved: {r['path']}\nTriangles: {r['info'].get('triangles')}\nVertices: {r['info'].get('vertices')}"
+        def done(result):
+            if result.get("empty"):
+                notifications.information(self, "Export surface", "Active segment is empty.")
+                return
+            sidecar = self._write_export_sidecar(
+                result['path'],
+                kind='surface_mesh',
+                extra={'mesh': result.get('info', {}), 'active_label': int(result['label'])},
+                label_counts=result.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
+            info = result['info']
+            msg = (
+                f"Saved: {result['path']}\nTriangles: {info.get('triangles')}\n"
+                f"Vertices: {info.get('vertices')}"
+            )
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             notifications.information(self, "Surface exported", msg)
 
-        self._run_io_with_progress(
-            "Export Surface", "Exporting surface mesh...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal labels_snapshot, mask_snapshot
+            labels_snapshot = snapshots["labels"]
+            mask_snapshot = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export Surface",
+                "Exporting surface mesh...",
+                work,
+                on_done=done,
+                on_error=lambda message: notifications.warning(self, "Export failed", str(message)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"labels": labels_source, "mask": mask_source},
+            start_io,
+            operation="Surface export",
         )
 
     def _export_labels_bundle(self):
         if self.seg_model is None:
             return
-        self._sync_mask_to_model()
         path, _ = QFileDialog.getSaveFileName(self, "Export labels (.npy)", "segmentation_labels.npy", "NumPy mask (*.npy)")
         if not path:
             return
-        # Snapshot data on GUI thread
+        self._sync_mask_to_model()
+        self._invalidate_segment_report()
         try:
-            labels = np.asarray(self.seg_model.labels).copy()
+            labels_source = np.asarray(self.seg_model.labels)
+            labels = None
             metadata = self.seg_model.to_metadata()
+            segments_snapshot = copy.deepcopy(self.seg_model.segments)
+            segment_sidecar_metadata = self._segment_sidecar_metadata()
+            active_label = int(self.seg_model.active_label)
             geometry = self.geometry
             volume = None if self.volume is None else np.asarray(self.volume)
-            seg_model = self.seg_model
         except Exception as e:
             notifications.warning(self, "Export failed", str(e))
             return
@@ -2683,36 +3370,59 @@ class SegmentationDialog(QWidget):
             np.save(path, labels)
             meta_path = str(path) + ".json"
             if progress: progress(25, 100, "Saving metadata (.json)...")
-            # metadata json
             with open(meta_path, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, indent=2)
             stats_path = str(path) + ".stats.json"
             if progress: progress(50, 100, "Computing/saving stats...")
             try:
-                seg_model.save_stats_json(stats_path, volume_zyx=volume, geometry=geometry)
+                stats_model = SegmentationModel(labels.shape)
+                stats_model.labels = labels
+                stats_model.segments = segments_snapshot
+                stats_model.active_label = active_label
+                stats_model.save_stats_json(stats_path, volume_zyx=volume, geometry=geometry)
             except Exception:
-                # fallback: write minimal stats
                 with open(stats_path, 'w', encoding='utf-8') as f:
                     json.dump({"error": "stats export failed", "shape_zyx": list(labels.shape)}, f, indent=2)
             npz_path = str(path) + ".npz"
             if progress: progress(75, 100, "Saving NPZ bundle...")
             export_labelmap_nifti_like_npz(npz_path, labels, geometry=geometry, metadata=metadata)
             if progress: progress(100, 100, "Done")
-            return {"path": path, "meta_path": meta_path, "stats_path": stats_path, "npz_path": npz_path}
+            return {
+                "path": path,
+                "meta_path": meta_path,
+                "stats_path": stats_path,
+                "npz_path": npz_path,
+                "label_counts": _label_counts_for_summary(labels),
+            }
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='labels_bundle', extra={'meta_path': r.get('meta_path'), 'stats_path': r.get('stats_path'), 'npz_path': r.get('npz_path')})
+            sidecar = self._write_export_sidecar(
+                r['path'],
+                kind='labels_bundle',
+                extra={'meta_path': r.get('meta_path'), 'stats_path': r.get('stats_path'), 'npz_path': r.get('npz_path')},
+                label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
             msg = f"Saved:\n{r['path']}\n{r['meta_path']}\n{r['stats_path']}\n{r['npz_path']}"
             if sidecar:
                 msg += f"\n{sidecar}"
             self.status.setText(f"Labels exported: {r['path']}")
             notifications.information(self, "Labels exported", msg)
 
-        self._run_io_with_progress(
-            "Export Labels+Meta", "Exporting labels and metadata...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal labels
+            labels = snapshots["labels"]
+            self._run_io_with_progress(
+                "Export Labels+Meta", "Exporting labels and metadata...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"labels": labels_source},
+            start_io,
+            operation="Labels bundle export",
         )
 
     def _add_landmark_at_crosshair(self):
@@ -2790,74 +3500,172 @@ class SegmentationDialog(QWidget):
             pass
 
     def _build_volume(self):
-        # Slice counts may change with a new volume; stop any running cine.
+        """Build a volume from pixels already available (synchronous fallback)."""
         self.stop_all_cine()
-        imgs = [im for im in self.images if im.modality_pixels is not None and im.modality_pixels.ndim == 2]
-        if not imgs:
+        loaded = [
+            im for im in self.images
+            if getattr(im, "modality_pixels", None) is not None
+            and np.asarray(im.modality_pixels).ndim == 2
+        ]
+        if not loaded:
             self.status.setText("No suitable images to build a volume.")
             self._slice_spacing_report = None
             self._update_geometry_warning()
             return
-        rows, cols = imgs[0].rows, imgs[0].cols
-        filtered = [im for im in imgs if im.rows == rows and im.cols == cols]
-        if len(filtered) < 2:
+        rows, cols = int(loaded[0].rows), int(loaded[0].cols)
+        compatible = [im for im in loaded if int(im.rows) == rows and int(im.cols) == cols]
+        if len(compatible) < 2:
+            self._volume_images = list(compatible)
+            self.volume = np.stack([np.asarray(compatible[0].modality_pixels)], axis=0) if compatible else None
             self.status.setText("Need at least 2 slices.")
-            if filtered:
-                self._volume_images = list(filtered)
-                self.volume = filtered[0].modality_pixels[np.newaxis, :, :]
             self._slice_spacing_report = None
             self._update_geometry_warning()
             return
-        def key(im: DicomImage):
-            loc = im.slice_location if im.slice_location is not None else float("inf")
-            inst = im.instance_number if im.instance_number is not None else 10**9
-            # Multi-frame files share InstanceNumber across frames; frame_index
-            # preserves the native frame order as the tiebreaker.
-            return (loc, inst, int(getattr(im, "frame_index", 0) or 0))
-        filtered.sort(key=key)
-        # Store the exact slice list/order used to build the volume so exports (e.g. DICOM SEG)
-        # reference the same slices in the same order as the mask.
-        self._volume_images = list(filtered)
-        self.volume = np.stack([im.modality_pixels for im in filtered], axis=0)
-        mid = filtered[len(filtered)//2]
-        self._wc = float(mid.window_center)
-        self._ww = float(mid.window_width)
-        sp = filtered[0].pixel_spacing
-        self._spacing_row = float(sp[0]) if sp else 1.0
-        self._spacing_col = float(sp[1]) if sp else 1.0
-        sl = _estimate_slice_spacing(filtered)
-        self._slice_spacing = float(sl) if sl and sl > 0 else 1.0
+        try:
+            prepared = prepare_series_volume(self.images, decode_missing=False, min_slices=2)
+        except Exception as exc:
+            self.status.setText(f"Volume preparation failed: {exc}")
+            self._slice_spacing_report = None
+            self._update_geometry_warning()
+            return
+        self._install_prepared_volume(prepared)
+
+    def prepare_volume_async(self):
+        """Decode and stack the series in a worker while showing progress."""
+        if self.volume is not None or self._volume_prepare_task is not None:
+            return self._volume_prepare_task
+        if self._closing:
+            return None
+
+        from ..qt_tasks import run_background_task
+
+        self._volume_prepare_generation += 1
+        generation = self._volume_prepare_generation
+        images = list(self.images)
+        self.status.setText("Preparing 3-D volume in the background...")
+
+        def work(progress=None):
+            return prepare_series_volume(
+                images,
+                progress=progress,
+                decode_missing=True,
+                min_slices=2,
+            )
+
+        def is_current() -> bool:
+            return not self._closing and generation == self._volume_prepare_generation
+
+        def ready(prepared):
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self._install_prepared_volume(prepared)
+            if prepared.decode_errors:
+                self.status.setText(
+                    f"Volume ready ({len(prepared.images)} slices); "
+                    f"{len(prepared.decode_errors)} image(s) could not be decoded."
+                )
+
+        def failed(message):
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self.status.setText(f"Volume preparation failed: {message}")
+            notifications.warning(self, "Volume preparation failed", str(message))
+
+        def cancelled():
+            if not is_current():
+                return
+            self._volume_prepare_task = None
+            self.status.setText("Volume preparation cancelled.")
+
+        self._volume_prepare_task = run_background_task(
+            self,
+            title="Prepare Segmentation Volume",
+            label="Decoding slices and preparing the 3-D volume...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=len(self.images),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        return self._volume_prepare_task
+
+    def use_prepared_volume(self, prepared: PreparedVolume) -> bool:
+        """Adopt a cached/shared volume and discard redundant preparation work."""
+        if self._closing or self.volume is not None or not isinstance(prepared, PreparedVolume):
+            return False
+        self._volume_prepare_generation += 1
+        handle = self._volume_prepare_task
+        self._volume_prepare_task = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        self._install_prepared_volume(prepared)
+        return True
+
+    def _install_prepared_volume(
+        self, prepared: PreparedVolume, *, refresh: bool = True
+    ) -> None:
+        """Commit prepared data to widgets on the GUI thread."""
+        self.stop_all_cine()
+        self._prepared_volume = prepared
+        self._volume_images = list(prepared.images)
+        self._source_images = list(prepared.source_images or prepared.images)
+        self.volume = prepared.volume
+        self.geometry = prepared.geometry
+        self._slice_spacing_report = prepared.slice_spacing_report
+        self._spacing_row = float(prepared.spacing_row)
+        self._spacing_col = float(prepared.spacing_col)
+        self._slice_spacing = float(prepared.spacing_slice)
+        middle = prepared.images[len(prepared.images) // 2]
+        self._wc = float(middle.window_center)
+        self._ww = float(middle.window_width)
 
         z, y, x = self.volume.shape
-        self.axial.slider.setRange(0, z - 1); self.axial.slider.setValue(z // 2)
-        self.coronal.slider.setRange(0, y - 1); self.coronal.slider.setValue(y // 2)
-        self.sagittal.slider.setRange(0, x - 1); self.sagittal.slider.setValue(x // 2)
-        self.status.setText(f"Volume {z}x{y}x{x} loaded. Click on a view to set seed. Double-click to maximize.")
-
-        # Geometry + segmentation model
-        try:
-            self.geometry = geometry_from_images(filtered)
-        except Exception:
-            self.geometry = None
-        # Geometry sanity check: volume/MPR/SEG math assumes uniform slice
-        # spacing. Real series are sometimes irregular; flag it visibly.
-        self._slice_spacing_report = None
-        try:
-            from ..mpr.volume_geometry import slice_spacing_report
-            self._slice_spacing_report = slice_spacing_report(filtered)
-        except Exception:
-            self._slice_spacing_report = None
+        for slider, maximum, value in (
+            (self.axial.slider, z, z // 2),
+            (self.coronal.slider, y, y // 2),
+            (self.sagittal.slider, x, x // 2),
+        ):
+            slider.blockSignals(True)
+            slider.setRange(0, max(0, maximum - 1))
+            slider.setValue(value)
+            slider.blockSignals(False)
+        self.status.setText(f"Volume {z}x{y}x{x} ready. Click on a view to set seed.")
         self._update_geometry_warning()
-        try:
-            self.seg_model = SegmentationModel((z, y, x))
-            self._sync_segment_combo()
-        except Exception:
+
+        if z >= 2:
+            try:
+                self.seg_model = SegmentationModel((z, y, x))
+                self._sync_segment_combo()
+            except Exception:
+                self.seg_model = None
+        else:
             self.seg_model = None
+            self.status.setText("Need at least 2 slices for segmentation.")
+
+        initial_mask = getattr(self, "_pending_initial_mask", None)
+        if initial_mask is not None:
+            if initial_mask.shape == self.volume.shape:
+                # The pending initial mask is transferred into the dialog; avoid a
+                # second full-volume copy during GUI-thread installation.
+                self.mask = initial_mask
+            self._pending_initial_mask = None
         self._update_view_orientation_labels()
         try:
             self._load_slice_labels()
         except Exception:
             self._slice_labels = []
+        self._update_stats()
+        if refresh:
+            self._refresh_all()
+        self.volumeReady.emit(prepared)
 
     def _geometry_warnings(self) -> list[str]:
         """Human-readable geometry warnings for the loaded series."""
@@ -2992,11 +3800,7 @@ class SegmentationDialog(QWidget):
         if self._show_slice_labels:
             # Always reload so labels from DB / other sessions are visible.
             self._load_slice_labels()
-        else:
-            try:
-                QToolTip.hideText()
-            except Exception:
-                pass
+        self._refresh_hover_tooltips()
         self._refresh_all()
 
     def _image_point_to_voxel(self, plane: str, x: int, y: int) -> Optional[tuple[int, int, int]]:
@@ -3312,6 +4116,96 @@ class SegmentationDialog(QWidget):
             except Exception:
                 continue
         return out
+
+    def _segment_name_tooltip(self, view, image_point: tuple[int, int]) -> Optional[str]:
+        """Return the named segment under the cursor in this displayed plane."""
+        checkbox = getattr(self, "chk_show_segment_tooltips", None)
+        if checkbox is None or not checkbox.isChecked() or self.volume is None or self.seg_model is None:
+            return None
+        try:
+            plane = str(getattr(view, "_plane", ""))
+            voxel = self._image_point_to_voxel(
+                plane, int(round(image_point[0])), int(round(image_point[1]))
+            )
+            if voxel is None:
+                return None
+            z, y, x = (int(value) for value in voxel)
+            labels = self.seg_model.labels
+            if not (0 <= z < labels.shape[0] and 0 <= y < labels.shape[1] and 0 <= x < labels.shape[2]):
+                return None
+            label = int(labels[z, y, x])
+            # While a brush stroke is in progress the editable active mask may
+            # be newer than the multi-label model volume; prefer that live voxel.
+            if label == 0 and self.mask is not None and self.mask.shape == labels.shape:
+                if int(self.mask[z, y, x]) > 0:
+                    label = int(getattr(self.seg_model, "active_label", 0) or 0)
+            if label <= 0:
+                return None
+            segment = self.seg_model.segments.get(label)
+            if segment is None or not bool(getattr(segment, "visible", True)):
+                return None
+            raw_name = str(getattr(segment, "name", "") or "").strip()
+            if _is_generic_segment_name(raw_name, label):
+                return None
+            name = _display_segment_name(raw_name)
+            provenance = getattr(segment, "provenance", {}) or {}
+            provenance_text = " ".join(
+                str(provenance.get(key, ""))
+                for key in ("name", "model_id", "source")
+            ).casefold()
+            if "totalsegmentator" in provenance_text:
+                suffix = f"TotalSegmentator · label ID {label}"
+            else:
+                suffix = f"Segment ID {label}"
+            return f"{name}\n{suffix}"
+        except Exception:
+            return None
+
+    def _hover_tooltip_for_view(self, view, image_point: Optional[tuple[int, int]]) -> Optional[str]:
+        if image_point is None:
+            return None
+        parts = []
+        segment_tip = self._segment_name_tooltip(view, image_point)
+        if segment_tip:
+            parts.append(segment_tip)
+        if self._show_slice_labels:
+            slice_tip = self._slice_label_tooltip(view, image_point)
+            if slice_tip:
+                parts.append(slice_tip)
+        return "\n\n".join(parts) if parts else None
+
+    def _show_hover_tooltip(self, view, image_point: Optional[tuple[int, int]]) -> None:
+        tip = self._hover_tooltip_for_view(view, image_point)
+        if tip:
+            try:
+                from PySide6.QtGui import QCursor
+                QToolTip.showText(QCursor.pos(), tip, view.image_label)
+            except Exception:
+                pass
+        else:
+            QToolTip.hideText()
+
+    def _refresh_hover_tooltips(self) -> None:
+        active_view = None
+        for view in (getattr(self, "axial", None), getattr(self, "coronal", None), getattr(self, "sagittal", None)):
+            if view is None:
+                continue
+            point = getattr(view, "_hover_img_point", None)
+            if point is not None:
+                active_view = view
+                self._show_hover_tooltip(view, point)
+                break
+        if active_view is None:
+            QToolTip.hideText()
+
+    def _on_toggle_segment_tooltips(self, checked: bool) -> None:
+        # The divider hint competes with organ-name tips near view boundaries.
+        # Keep the resize hint available only when voxel hover tips are off.
+        try:
+            self._view_layout.set_divider_tooltips_enabled(not bool(checked))
+        except Exception:
+            pass
+        self._refresh_hover_tooltips()
 
     def _slice_label_tooltip(self, view, image_point: tuple[int, int]) -> Optional[str]:
         if not self._show_slice_labels or self.volume is None:
@@ -3647,8 +4541,8 @@ class SegmentationDialog(QWidget):
                     return
         except Exception:
             pass
-        if self.mask is None:
-            self.mask = np.zeros_like(self.volume, dtype=np.uint8)
+        if not self._ensure_mask():
+            return
         z, y, x = seed
         r = int(self.brush_size_spin.value()) if hasattr(self, 'brush_size_spin') else 5
         use_3d = ("3D" in mode) or (hasattr(self, 'chk_3d_brush') and self.chk_3d_brush.isChecked() and 'Brush' in mode)
@@ -3882,8 +4776,8 @@ class SegmentationDialog(QWidget):
         if self.volume is None or len(pts) < 3:
             self.status.setText("Freehand: draw a larger closed shape (need at least 3 points).")
             return
-        if self.mask is None:
-            self.mask = np.zeros_like(self.volume, dtype=np.uint8)
+        if not self._ensure_mask():
+            return
 
         zdim, ydim, xdim = self.volume.shape
         plane_name = self._freehand_plane
@@ -3959,8 +4853,8 @@ class SegmentationDialog(QWidget):
             seg = self.seg_model.segments.get(self.seg_model.active_label) if self.seg_model else None
             self.status.setText(f"Segment '{getattr(seg, 'name', 'active')}' is locked. Unlock it before editing.")
             return
-        if self.mask is None:
-            self.mask = np.zeros_like(self.volume, dtype=np.uint8)
+        if not self._ensure_mask():
+            return
         z, y, x = seed
         # axial-slice shape workflow (uses x,y image coords and current axial z)
         self._polygon_points.append((int(x), int(y)))
@@ -4062,42 +4956,379 @@ class SegmentationDialog(QWidget):
         if self.volume is None:
             return False
         if self.mask is None:
-            self.mask = np.zeros_like(self.volume, dtype=np.uint8)
+            shape = tuple(self.volume.shape)
+            try:
+                empty = self._run_array_task_sync(
+                    "Initialize Mask", "Allocating an empty segmentation mask off the UI thread...",
+                    lambda progress=None: np.zeros(shape, dtype=np.uint8),
+                )
+            except Exception as exc:
+                self.status.setText(f"Could not initialize segmentation mask: {exc}")
+                return False
+            if empty is None:
+                return False
+            self.mask = empty
         return True
 
-    def _history_snapshot(self, *, full: bool = False):
-        # Lightweight snapshot by default (fast): stores active mask only.
-        # Full snapshot stores the complete multi-label volume + segment defs (needed for
-        # delete/merge/propagate/import/session operations).
-        # Arrays are stored via _pack_history_array (compressed for larger volumes)
-        # so a deep undo stack does not hold gigabytes of uncompressed copies.
-        if self.seg_model is not None:
-            try:
-                active = int(getattr(self.seg_model, 'active_label', 1))
-                if not full:
-                    # Fast path: copy only active mask (much smaller than full labels volume).
-                    m = self.mask
-                    if m is None:
-                        m = self.seg_model.active_mask().astype(np.uint8)
-                    return {
-                        'kind': 'mask',
-                        'mask': _pack_history_array(m),
-                        'active_label': active,
-                    }
-                labels = _pack_history_array(np.asarray(self.seg_model.labels))
-                return {
-                    'kind': 'labels',
-                    'labels': labels,
-                    'active_label': active,
-                    'segments': {int(k): {'name': v.name, 'color': v.color, 'opacity': float(getattr(v, 'opacity', 0.35)), 'visible': bool(getattr(v, 'visible', True)), 'locked': bool(getattr(v, 'locked', False)), 'category': str(getattr(v, 'category', 'General')), 'note': str(getattr(v, 'note', '')), 'algorithm_type': str(getattr(v, 'algorithm_type', 'MANUAL') or 'MANUAL'), 'provenance': dict(getattr(v, 'provenance', {}) or {})} for k, v in getattr(self.seg_model, 'segments', {}).items()},
-                }
-            except Exception:
-                pass
-        if self.mask is None:
-            if self.volume is None:
+    def _run_array_task_sync(
+        self, title: str, label: str, fn, *, cancellable: bool = False
+    ):
+        """Wait cooperatively for a worker while the Qt event loop stays responsive.
+
+        Cancellation is opt-in: history capture/restore must finish atomically,
+        while preview/count operations can safely discard their result.
+        """
+        if self._closing:
+            return None
+        from ..qt_tasks import run_background_task
+
+        state = {}
+        loop = QEventLoop(self)
+
+        def ready(result):
+            state["result"] = result
+            loop.quit()
+
+        def failed(message):
+            state["error"] = str(message)
+            loop.quit()
+
+        def cancelled():
+            state["cancelled"] = True
+            loop.quit()
+
+        handle = run_background_task(
+            self,
+            title=title,
+            label=label,
+            fn=fn,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=0,
+            cancellable=bool(cancellable),
+            modal=True,
+            minimum_duration_ms=0,
+        )
+        loop.exec()
+        try:
+            # The result callback can arrive just before QThread has completed
+            # its shutdown. Do not stack another synchronous task on a worker
+            # that is still unwinding.
+            if handle.thread.isRunning() and not handle.thread.wait(1000):
+                self.status.setText("Background array task did not stop cleanly.")
                 return None
-            return {'kind': 'mask', 'mask': _pack_history_array(np.zeros_like(self.volume, dtype=np.uint8)), 'active_label': 1}
-        return {'kind': 'mask', 'mask': _pack_history_array(np.asarray(self.mask)), 'active_label': int(getattr(self.seg_model, 'active_label', 1) if self.seg_model is not None else 1)}
+        except RuntimeError:
+            pass
+        if self._closing or state.get("cancelled"):
+            return None
+        if "error" in state:
+            raise RuntimeError(state["error"])
+        return state.get("result")
+
+    def _count_array_value_background(self, array, value, *, operation: str):
+        """Count a label/value in chunks on a cancellable worker thread."""
+        source = np.asarray(array)
+        revision = self._segmentation_revision
+        chunk_bytes = 8 * 1024 * 1024
+        elements = max(1, chunk_bytes // max(1, int(source.dtype.itemsize)))
+
+        def work(progress=None):
+            count = 0
+            total = max(1, (int(source.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                stop = min(int(source.size), start + elements)
+                count += int(np.count_nonzero(source.flat[start:stop] == value))
+                if progress:
+                    progress(index, total, f"Counting voxels for {operation.lower()}...")
+            return count
+
+        try:
+            result = self._run_array_task_sync(
+                operation,
+                f"Counting segmentation voxels for {operation.lower()}...",
+                work,
+                cancellable=True,
+            )
+        except Exception as exc:
+            self.status.setText(f"{operation} cancelled: {exc}")
+            return None
+        if result is None or revision != self._segmentation_revision:
+            return None
+        return int(result)
+
+    def _count_nonzero_background(self, array, *, operation: str):
+        """Count nonzero voxels in cancellable chunks off the GUI thread."""
+        source = np.asarray(array)
+        revision = self._segmentation_revision
+        elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+
+        def work(progress=None):
+            count = 0
+            total = max(1, (int(source.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                stop = min(int(source.size), start + elements)
+                count += int(np.count_nonzero(source.flat[start:stop]))
+                if progress:
+                    progress(index, total, f"Counting nonzero voxels for {operation.lower()}...")
+            return count
+
+        try:
+            result = self._run_array_task_sync(
+                operation, f"Counting segmentation voxels for {operation.lower()}...",
+                work, cancellable=True,
+            )
+        except Exception as exc:
+            self.status.setText(f"{operation} cancelled: {exc}")
+            return None
+        if result is None or revision != self._segmentation_revision:
+            return None
+        return int(result)
+
+    def _record_history_snapshot(self, snapshot) -> None:
+        """Commit a prepared undo snapshot after its edit successfully finishes."""
+        if snapshot is None:
+            return
+        self._history.append(snapshot)
+        self._trim_history_stack(self._history)
+        self._redo.clear()
+        self._history_update_ui()
+
+    def _capture_edit_history(self, *, full: bool = False):
+        """Prepare an undo state or fail closed before a destructive edit."""
+        try:
+            snapshot = self._history_snapshot(full=full)
+        except Exception as exc:
+            notifications.warning(self, "Undo snapshot failed", str(exc))
+            return None
+        if snapshot is None:
+            if not self._closing:
+                self.status.setText("Edit was not started because undo state could not be prepared.")
+            return None
+        return snapshot
+
+    def _run_segmentation_array_transform(
+        self,
+        arrays: dict[str, np.ndarray],
+        transform,
+        on_ready,
+        *,
+        operation: str,
+        history_snapshot=None,
+        expected_revision: int | None = None,
+        current_check=None,
+        cancellable: bool = True,
+    ):
+        """Copy/transform large segmentation arrays off-thread, then commit on GUI.
+
+        An optional undo snapshot is only added after a current worker result is
+        accepted. Cancellation, errors, and stale revisions therefore leave
+        both the segmentation and undo/redo stacks unchanged.
+        """
+        if self._closing:
+            return None
+        from ..qt_tasks import run_background_task
+
+        try:
+            references = {name: np.asarray(array) for name, array in arrays.items()}
+        except Exception as exc:
+            notifications.warning(self, f"{operation} failed", f"Could not prepare inputs: {exc}")
+            return None
+        revision = self._segmentation_revision
+        model_ref = self.seg_model
+        labels_ref = getattr(model_ref, "labels", None) if model_ref is not None else None
+        mask_ref = self.mask
+        volume_ref = self.volume
+        if expected_revision is None and isinstance(history_snapshot, dict):
+            expected_revision = history_snapshot.get("_revision")
+        if ("mask" in references and references["mask"] is not mask_ref
+                or "labels" in references and model_ref is not None
+                and references["labels"] is not labels_ref
+                or "volume" in references and references["volume"] is not volume_ref):
+            self.status.setText(f"Segmentation changed before {operation.lower()} could start; please retry.")
+            return None
+        if expected_revision is not None and int(expected_revision) != revision:
+            message = f"Segmentation changed before {operation.lower()} could start; please retry."
+            self.status.setText(message)
+            return None
+
+        def work(progress=None):
+            snapshots = {}
+            for name, source in references.items():
+                snapshots[name] = _copy_array_background(
+                    source, progress, label=f"{name} for {operation.lower()}"
+                )
+            return transform(snapshots, progress)
+
+        def ready(result):
+            if self._closing:
+                return
+            state_is_current = (
+                revision == self._segmentation_revision
+                and self.seg_model is model_ref
+                and self.mask is mask_ref
+                and self.volume is volume_ref
+                and (model_ref is None or model_ref.labels is labels_ref)
+            )
+            if current_check is not None:
+                try:
+                    state_is_current = state_is_current and bool(current_check())
+                except Exception:
+                    state_is_current = False
+            if not state_is_current:
+                message = f"Segmentation changed during {operation.lower()}; the operation was discarded."
+                self.status.setText(message)
+                notifications.warning(self, f"{operation} cancelled", message)
+                return
+            try:
+                applied = on_ready(result)
+            except Exception as exc:
+                notifications.warning(self, f"{operation} failed", str(exc))
+                return
+            if applied is not False:
+                self._record_history_snapshot(history_snapshot)
+
+        def failed(message):
+            if not self._closing:
+                notifications.warning(self, f"{operation} failed", str(message))
+
+        def cancelled():
+            if not self._closing:
+                self.status.setText(f"{operation} cancelled; no changes were committed.")
+
+        return run_background_task(
+            self,
+            title=operation,
+            label=f"Processing segmentation data for {operation.lower()}...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=0,
+            cancellable=bool(cancellable),
+            modal=True,
+            minimum_duration_ms=0,
+        )
+
+    def _history_snapshot(self, *, full: bool = False):
+        """Capture undo state without copying/compressing a volume on the GUI thread.
+
+        The method remains synchronous to its callers, but waits in a nested Qt
+        event loop while a modal progress dialog keeps editing disabled. The
+        copy and streaming compression happen in a worker. A revision/reference
+        check rejects a snapshot if any asynchronous edit replaces or changes
+        the segmentation before the worker returns.
+        """
+        if self._closing:
+            return None
+
+        labels_ref = None
+        active_label = 1
+        segments_snapshot = None
+
+        # Segment metadata is lightweight; only the array payload crosses the
+        # worker boundary. Re-capture after an overlapping asynchronous edit.
+        for _attempt in range(3):
+            revision = self._segmentation_revision
+            model_at_request = self.seg_model
+            volume_at_request = self.volume
+            volume_shape = (
+                tuple(int(value) for value in volume_at_request.shape)
+                if volume_at_request is not None else None
+            )
+            labels_at_request = getattr(model_at_request, "labels", None) if model_at_request is not None else None
+            mask_at_request = self.mask
+            if model_at_request is not None:
+                try:
+                    active_label = int(model_at_request.ensure_active())
+                    labels_ref = np.asarray(labels_at_request)
+                    if full:
+                        segments_snapshot = {
+                            int(key): {
+                                "name": str(value.name),
+                                "color": str(value.color),
+                                "opacity": float(getattr(value, "opacity", 0.35)),
+                                "visible": bool(getattr(value, "visible", True)),
+                                "locked": bool(getattr(value, "locked", False)),
+                                "category": str(getattr(value, "category", "General")),
+                                "note": str(getattr(value, "note", "")),
+                                "algorithm_type": str(getattr(value, "algorithm_type", "MANUAL") or "MANUAL"),
+                                "provenance": copy.deepcopy(getattr(value, "provenance", {}) or {}),
+                            }
+                            for key, value in model_at_request.segments.items()
+                        }
+                except Exception:
+                    model_at_request = None
+                    labels_ref = None
+            if full and labels_ref is not None:
+                kind = "labels"
+
+                def work(progress=None):
+                    return _pack_history_array_background(
+                        labels_ref, progress, copy_source=True, label="label-volume"
+                    )
+            elif mask_at_request is not None:
+                kind = "mask"
+
+                def work(progress=None):
+                    return _pack_history_array_background(
+                        mask_at_request, progress, copy_source=True, label="active-mask"
+                    )
+            elif labels_ref is not None:
+                kind = "mask"
+                captured_labels = labels_ref
+                captured_active = active_label
+
+                def work(progress=None):
+                    if progress:
+                        progress(0, 0, "Building active-mask undo snapshot...")
+                    active = (captured_labels == captured_active).astype(np.uint8)
+                    return _pack_history_array_background(
+                        active, progress, copy_source=False, label="active-mask"
+                    )
+            elif volume_shape is not None:
+                kind = "mask"
+                captured_shape = volume_shape
+
+                def work(progress=None):
+                    if progress:
+                        progress(0, 0, "Building empty-mask undo snapshot...")
+                    empty_mask = np.zeros(captured_shape, dtype=np.uint8)
+                    return _pack_history_array_background(
+                        empty_mask, progress, copy_source=False, label="empty-mask"
+                    )
+            else:
+                return None
+
+            payload = self._run_array_task_sync(
+                "Save Undo Snapshot",
+                "Preparing undo state off the UI thread...",
+                work,
+            )
+            if self._closing or payload is None:
+                return None
+
+            if (revision == self._segmentation_revision
+                    and model_at_request is self.seg_model
+                    and (model_at_request is None or labels_at_request is model_at_request.labels)
+                    and mask_at_request is self.mask
+                    and volume_at_request is self.volume):
+                if kind == "labels":
+                    return {
+                        "kind": "labels",
+                        "labels": payload,
+                        "active_label": active_label,
+                        "segments": segments_snapshot or {},
+                        "_revision": revision,
+                    }
+                return {
+                    "kind": "mask",
+                    "mask": payload,
+                    "active_label": active_label,
+                    "_revision": revision,
+                }
+
+        raise RuntimeError("Segmentation changed repeatedly while preparing undo state; edit was not applied.")
 
     def _restore_history_snapshot(self, snap):
         if snap is None:
@@ -4106,43 +5337,75 @@ class SegmentationDialog(QWidget):
         if isinstance(snap, dict):
             kind = snap.get('kind')
             if kind == 'labels' and self.seg_model is not None and 'labels' in snap:
-                labels = _unpack_history_array(snap['labels'])
-                if labels.shape == self.seg_model.labels.shape:
-                    self.seg_model.labels[:] = labels.astype(self.seg_model.labels.dtype)
-                    # restore segment defs (best effort)
-                    segs = snap.get('segments') or {}
+                has_segment_snapshot = 'segments' in snap
+                segs = snap.get('segments') or {}
+                active = int(snap.get('active_label', getattr(self.seg_model, 'active_label', 1)))
+                try:
+                    segment_labels = {int(key) for key in segs}
+                except Exception:
+                    segment_labels = set()
+                if not segment_labels and not has_segment_snapshot:
+                    segment_labels = set(getattr(self.seg_model, "segments", {}))
+                if active not in segment_labels and segment_labels:
+                    active = min(segment_labels)
+                elif has_segment_snapshot and not segment_labels:
+                    active = 0
+                target_shape = tuple(self.seg_model.labels.shape)
+                target_dtype = np.dtype(self.seg_model.labels.dtype)
+                history_labels = snap['labels']
+
+                def unpack_labels(progress=None):
+                    if progress:
+                        progress(0, 2, "Restoring label history...")
+                    labels = _unpack_history_array(history_labels)
+                    labels = np.asarray(labels).astype(target_dtype, copy=False)
+                    if progress:
+                        progress(1, 2, "Restoring active mask...")
+                    active_mask = (labels == active).astype(np.uint8)
+                    if progress:
+                        progress(2, 2, "Undo state restored.")
+                    return labels, active_mask
+
+                restored = self._run_array_task_sync(
+                    "Restore Undo Snapshot", "Restoring labels off the UI thread...", unpack_labels
+                )
+                if restored is None:
+                    return
+                labels, active_mask = restored
+                if tuple(labels.shape) == target_shape:
+                    # Transfer worker-owned arrays; do not make another full
+                    # copy on the GUI thread during undo/redo installation.
+                    self.seg_model.labels = labels
                     try:
-                        if segs:
-                            from ..segmentation_model import SegmentDef
-                            new_segments = {}
-                            for k, v in segs.items():
-                                try:
-                                    lbl = int(k)
-                                except Exception:
-                                    continue
-                                if not isinstance(v, dict):
-                                    continue
-                                new_segments[lbl] = SegmentDef(
-                                    label=lbl,
-                                    name=str(v.get('name') or f'Segment {lbl}'),
-                                    color=str(v.get('color') or '#3DDC97'),
-                                    opacity=float(v.get('opacity', 0.35)),
-                                    visible=bool(v.get('visible', True)),
-                                    locked=bool(v.get('locked', False)),
-                                    category=str(v.get('category', 'General')),
-                                    note=str(v.get('note', '')),
-                                    algorithm_type=str(v.get('algorithm_type') or 'MANUAL'),
-                                    provenance=dict(v.get('provenance') or {}),
-                                )
-                            if new_segments:
-                                self.seg_model.segments = new_segments
+                        from ..segmentation_model import SegmentDef
+                        new_segments = {}
+                        for key, value in segs.items():
+                            try:
+                                label_value = int(key)
+                            except Exception:
+                                continue
+                            if not isinstance(value, dict):
+                                continue
+                            new_segments[label_value] = SegmentDef(
+                                label=label_value,
+                                name=str(value.get('name') or f'Segment {label_value}'),
+                                color=str(value.get('color') or '#3DDC97'),
+                                opacity=float(value.get('opacity', 0.35)),
+                                visible=bool(value.get('visible', True)),
+                                locked=bool(value.get('locked', False)),
+                                category=str(value.get('category', 'General')),
+                                note=str(value.get('note', '')),
+                                algorithm_type=str(value.get('algorithm_type') or 'MANUAL'),
+                                provenance=dict(value.get('provenance') or {}),
+                            )
+                        if has_segment_snapshot:
+                            self.seg_model.segments = new_segments
                     except Exception:
                         pass
-                    active = int(snap.get('active_label', getattr(self.seg_model, 'active_label', 1)))
                     if active not in self.seg_model.segments and self.seg_model.segments:
                         active = sorted(self.seg_model.segments.keys())[0]
                     self.seg_model.active_label = active
-                    self._mask_from_model_labels(active_label=active)
+                    self.mask = active_mask
                     try:
                         self._sync_segment_combo()
                         self._sync_segment_style_fields()
@@ -4151,17 +5414,32 @@ class SegmentationDialog(QWidget):
                         pass
                     return
             if kind == 'mask' and 'mask' in snap:
-                arr = _unpack_history_array(snap['mask'])
+                packed_mask = snap['mask']
                 active = int(snap.get('active_label', getattr(self.seg_model, 'active_label', 1) if self.seg_model is not None else 1))
-                self.mask = arr.copy()
+
+                def unpack_mask(progress=None):
+                    if progress:
+                        progress(0, 1, "Restoring mask history...")
+                    result = _unpack_history_array(packed_mask)
+                    if progress:
+                        progress(1, 1, "Mask history restored.")
+                    return result
+
+                arr = self._run_array_task_sync(
+                    "Restore Undo Snapshot", "Restoring mask off the UI thread...", unpack_mask
+                )
+                if arr is None:
+                    return
+                self.mask = arr
                 try:
                     if self.seg_model is not None:
                         # Ensure active label exists.
                         if active in getattr(self.seg_model, 'segments', {}):
                             self.seg_model.active_label = active
                         self._sync_mask_to_model(force_binary=True)
-                        # Refresh active mask view from model (keeps consistency)
-                        self._mask_from_model_labels(active_label=int(getattr(self.seg_model, 'active_label', active)))
+                        # _sync_mask_to_model also clears protected conflicts in
+                        # self.mask; retain this owned snapshot instead of
+                        # rebuilding another full-volume active mask here.
                         self._sync_segment_style_fields()
                         self._sync_segment_table()
                 except Exception:
@@ -4175,7 +5453,9 @@ class SegmentationDialog(QWidget):
 
         # Legacy/plain mask snapshot (old format)
         arr = np.asarray(snap)
-        self.mask = arr.copy()
+        # History entries are popped before restore; take ownership rather than
+        # allocating another full-volume copy on the GUI thread.
+        self.mask = arr
         try:
             if self.seg_model is not None:
                 self._sync_mask_to_model(force_binary=True)
@@ -4215,22 +5495,37 @@ class SegmentationDialog(QWidget):
 
     def _push_history(self, *, full: bool = False):
         snap = self._history_snapshot(full=full)
-        if snap is None:
-            return
-        self._history.append(snap)
-        self._trim_history_stack(self._history)
-        self._redo.clear()
-        self._history_update_ui()
+        self._record_history_snapshot(snap)
+
+    @staticmethod
+    def _history_snapshot_is_full(snap) -> bool:
+        if not isinstance(snap, dict):
+            return False
+        return snap.get("kind") == "labels" or (
+            "kind" not in snap and "labels" in snap
+        )
+
+    def _append_history_entry(self, stack: list, snapshot) -> None:
+        stack.append(snapshot)
+        self._trim_history_stack(stack)
 
     def _undo_mask(self):
         if not self._history:
             return
-        cur = self._history_snapshot()
-        if cur is not None:
-            self._redo.append(cur)
-            self._trim_history_stack(self._redo)
+        target = self._history[-1]
+        current = self._history_snapshot(full=self._history_snapshot_is_full(target))
+        if current is None:
+            return
         snap = self._history.pop()
-        self._restore_history_snapshot(snap)
+        self._append_history_entry(self._redo, current)
+        try:
+            self._restore_history_snapshot(snap)
+        except Exception as exc:
+            self._redo.pop()
+            self._history.append(snap)
+            self._history_update_ui()
+            notifications.warning(self, "Undo failed", str(exc))
+            return
         self._update_stats(); self._refresh_all()
         self._history_update_ui()
         try:
@@ -4241,12 +5536,20 @@ class SegmentationDialog(QWidget):
     def _redo_mask(self):
         if not self._redo:
             return
-        cur = self._history_snapshot()
-        if cur is not None:
-            self._history.append(cur)
-            self._trim_history_stack(self._history)
+        target = self._redo[-1]
+        current = self._history_snapshot(full=self._history_snapshot_is_full(target))
+        if current is None:
+            return
         snap = self._redo.pop()
-        self._restore_history_snapshot(snap)
+        self._append_history_entry(self._history, current)
+        try:
+            self._restore_history_snapshot(snap)
+        except Exception as exc:
+            self._history.pop()
+            self._redo.append(snap)
+            self._history_update_ui()
+            notifications.warning(self, "Redo failed", str(exc))
+            return
         self._update_stats(); self._refresh_all()
         self._history_update_ui()
         try:
@@ -4257,16 +5560,40 @@ class SegmentationDialog(QWidget):
     def _apply_threshold(self):
         if self.volume is None:
             return
-        self._push_history()
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+        volume_ref = self.volume
         lo = int(self.thr_min.value())
         hi = int(self.thr_max.value())
-        self.mask = ((self.volume >= lo) & (self.volume <= hi)).astype(np.uint8)
-        self._mark_segment_tool('Threshold', algorithm_type='SEMIAUTOMATIC',
-                                family='HistogramAnalysis', parameters={'min': lo, 'max': hi})
-        self._update_stats()
-        self._refresh_all()
-        self.maskChanged.emit(self.mask)
-        self.status.setText(f"Threshold mask applied: [{lo}, {hi}]")
+
+        def transform(arrays, progress=None):
+            source = arrays["volume"]
+            mask = np.empty(source.shape, dtype=np.uint8)
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+            total = max(1, (int(source.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                stop = min(int(source.size), start + elements)
+                block = source.flat[start:stop]
+                mask.flat[start:stop] = (block >= lo) & (block <= hi)
+                if progress:
+                    progress(index, total, f"Applying threshold ({index}/{total})...")
+            return mask
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool(
+                "Threshold", algorithm_type="SEMIAUTOMATIC", family="HistogramAnalysis",
+                parameters={"min": lo, "max": hi},
+            )
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            self.status.setText(f"Threshold mask applied: [{lo}, {hi}]")
+            return True
+
+        self._run_segmentation_array_transform(
+            {"volume": volume_ref}, transform, apply_result,
+            operation="Apply threshold", history_snapshot=history_snapshot,
+        )
 
     def _apply_region_grow(self):
         if self.volume is None or self._seed is None:
@@ -4275,97 +5602,334 @@ class SegmentationDialog(QWidget):
         if not _SKIMAGE_OK:
             notifications.warning(self, "Missing dependency", "scikit-image/scipy is required for region growing.")
             return
-        z,y,x = self._seed
-        seed_val = float(self.volume[z,y,x])
-        tol = float(self.tolerance_spin.value())
-        lo = seed_val - tol
-        hi = seed_val + tol
-        # constrain by threshold range too? use tolerance around seed
-        condition = (self.volume >= lo) & (self.volume <= hi)
-        self._push_history()
-        # connected component from seed
-        labeled, n = ndi.label(condition)
-        label_at_seed = labeled[z,y,x]
-        if label_at_seed == 0:
-            # seed not in condition, fallback to simple threshold around seed
-            self.mask = condition.astype(np.uint8)
-        else:
-            self.mask = (labeled == label_at_seed).astype(np.uint8)
-        self._mark_segment_tool('Region grow', algorithm_type='SEMIAUTOMATIC',
-                                family='NeighborhoodAnalysis',
-                                parameters={'seed_value': round(seed_val, 2), 'tolerance': round(tol, 2)})
-        self._update_stats()
-        self._refresh_all()
-        self.maskChanged.emit(self.mask)
-        self.status.setText(f"Region growing done (seed={seed_val:.0f}, tol=±{tol:.0f}).")
+        seed = tuple(int(value) for value in self._seed)
+        volume_ref = self.volume
+        try:
+            seed_val = float(volume_ref[seed])
+        except Exception:
+            notifications.warning(self, "Region grow failed", "The selected seed is outside the volume.")
+            return
+        tolerance = float(self.tolerance_spin.value())
+        lo, hi = seed_val - tolerance, seed_val + tolerance
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+
+        def transform(arrays, progress=None):
+            volume = arrays["volume"]
+            condition = np.empty(volume.shape, dtype=bool)
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(volume.dtype.itemsize)))
+            total = max(1, (int(volume.size) + elements - 1) // elements)
+            for index, start in enumerate(range(0, int(volume.size), elements), start=1):
+                stop = min(int(volume.size), start + elements)
+                values = volume.flat[start:stop]
+                condition.flat[start:stop] = (values >= lo) & (values <= hi)
+                if progress:
+                    progress(index, total, f"Preparing region-grow range ({index}/{total})...")
+            if progress:
+                progress(0, 0, "Finding the connected region from the seed...")
+            labeled, _component_count = ndi.label(condition)
+            label_at_seed = int(labeled[seed])
+            if label_at_seed == 0:
+                result = condition.astype(np.uint8)
+            else:
+                result = (labeled == label_at_seed).astype(np.uint8)
+            if progress:
+                progress(1, 1, "Region-grow mask ready.")
+            return result
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool(
+                "Region grow", algorithm_type="SEMIAUTOMATIC", family="NeighborhoodAnalysis",
+                parameters={"seed_value": round(seed_val, 2), "tolerance": round(tolerance, 2)},
+            )
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            self.status.setText(f"Region growing done (seed={seed_val:.0f}, tol=±{tolerance:.0f}).")
+            return True
+
+        self._run_segmentation_array_transform(
+            {"volume": volume_ref}, transform, apply_result,
+            operation="Region growing", history_snapshot=history_snapshot,
+        )
 
     def _fill_holes(self):
         if self.mask is None or not _SKIMAGE_OK:
             return
-        self._push_history()
-        # fill holes slice by slice for stability/memory
-        out = np.zeros_like(self.mask)
-        for i in range(self.mask.shape[0]):
-            out[i] = ndi.binary_fill_holes(self.mask[i]).astype(np.uint8)
-        # also 3D fill
-        out = ndi.binary_fill_holes(out).astype(np.uint8)
-        self.mask = out
-        self._mark_segment_tool('Fill holes', family='MorphologicalOperations')
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+
+        def transform(arrays, progress=None):
+            source = arrays["mask"]
+            out = np.empty(source.shape, dtype=np.uint8)
+            total = max(1, int(source.shape[0]))
+            for index in range(source.shape[0]):
+                out[index] = ndi.binary_fill_holes(source[index])
+                if progress:
+                    progress(index + 1, total + 1, f"Filling holes in slice {index + 1}/{total}...")
+            filled = ndi.binary_fill_holes(out).astype(np.uint8)
+            if progress:
+                progress(total + 1, total + 1, "Finishing 3D hole fill...")
+            return filled
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool("Fill holes", family="MorphologicalOperations")
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"mask": self.mask}, transform, apply_result,
+            operation="Fill holes", history_snapshot=history_snapshot,
+        )
 
     def _morph(self, kind: str):
         if self.mask is None or not _SKIMAGE_OK:
             return
-        self._push_history()
+        if kind not in {"open", "close", "dilate", "erode"}:
+            return
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
         from skimage.morphology import ball, binary_opening, binary_closing, binary_dilation, binary_erosion
-        selem = ball(1)
-        m = self.mask.astype(bool)
-        if kind == "open":
-            self.mask = binary_opening(m, selem).astype(np.uint8)
-        elif kind == "close":
-            self.mask = binary_closing(m, selem).astype(np.uint8)
-        elif kind == "dilate":
-            self.mask = binary_dilation(m, selem).astype(np.uint8)
-        elif kind == "erode":
-            self.mask = binary_erosion(m, selem).astype(np.uint8)
-        self._mark_segment_tool(f'Morphological {kind}', family='MorphologicalOperations')
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+        operations = {
+            "open": binary_opening,
+            "close": binary_closing,
+            "dilate": binary_dilation,
+            "erode": binary_erosion,
+        }
+
+        def transform(arrays, progress=None):
+            if progress:
+                progress(0, 0, f"Applying {kind} morphology...")
+            result = operations[kind](arrays["mask"] > 0, ball(1)).astype(np.uint8)
+            if progress:
+                progress(1, 1, "Morphological mask ready.")
+            return result
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool(f"Morphological {kind}", family="MorphologicalOperations")
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"mask": self.mask}, transform, apply_result,
+            operation=f"Morphological {kind}", history_snapshot=history_snapshot,
+        )
 
     def _remove_small_islands(self, min_size: int = 500) -> None:
         if self.mask is None or not _SKIMAGE_OK:
             return
-        self._push_history()
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
         try:
             from skimage.morphology import remove_small_objects
-            cleaned = remove_small_objects(self.mask.astype(bool), min_size=min_size)
-            self.mask = cleaned.astype(np.uint8)
-            self._mark_segment_tool('Remove small islands', family='MorphologicalOperations',
-                                    parameters={'min_size_voxels': int(min_size)})
+        except Exception as exc:
+            notifications.warning(self, "Remove small islands failed", str(exc))
+            return
+
+        def transform(arrays, progress=None):
+            if progress:
+                progress(0, 0, "Removing small connected islands...")
+            result = remove_small_objects(arrays["mask"] > 0, min_size=int(min_size)).astype(np.uint8)
+            if progress:
+                progress(1, 1, "Island removal complete.")
+            return result
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool(
+                "Remove small islands", family="MorphologicalOperations",
+                parameters={"min_size_voxels": int(min_size)},
+            )
             self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
             self.status.setText(f"Removed small islands (< {min_size} voxels).")
-        except Exception as e:
-            self.status.setText(f"Remove small islands failed: {e}")
+            return True
+
+        self._run_segmentation_array_transform(
+            {"mask": self.mask}, transform, apply_result,
+            operation="Remove small islands", history_snapshot=history_snapshot,
+        )
 
     def _keep_largest(self):
         if self.mask is None or not _SKIMAGE_OK:
             return
-        self._push_history()
-        labeled, n = ndi.label(self.mask)
-        if n == 0:
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
             return
-        counts = np.bincount(labeled.ravel())
-        counts[0] = 0
-        largest = int(np.argmax(counts))
-        self.mask = (labeled == largest).astype(np.uint8)
-        self._mark_segment_tool('Keep largest component', family='MorphologicalOperations')
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
 
-    def _clear_mask(self):
+        def transform(arrays, progress=None):
+            if progress:
+                progress(0, 0, "Finding connected components...")
+            labeled, count = ndi.label(arrays["mask"])
+            if count == 0:
+                return None
+            counts = np.bincount(labeled.ravel())
+            counts[0] = 0
+            largest = int(np.argmax(counts))
+            if progress:
+                progress(1, 1, "Preparing largest component...")
+            return (labeled == largest).astype(np.uint8)
+
+        def apply_result(mask):
+            if mask is None:
+                self.status.setText("No mask components found.")
+                return False
+            self.mask = mask
+            self._mark_segment_tool("Keep largest component", family="MorphologicalOperations")
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"mask": self.mask}, transform, apply_result,
+            operation="Keep largest component", history_snapshot=history_snapshot,
+        )
+
+    def _clear_mask(self, _checked=False):
+        """Compatibility action used by Refine and the active-segment controls."""
+        self._clear_current_mask()
+
+    def _clear_legacy_mask(self, operation: str):
+        """Clear the single binary mask when no multi-label model is installed."""
         if self.volume is None:
             return
-        self._push_history()
-        self.mask = np.zeros_like(self.volume, dtype=np.uint8)
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+        shape = tuple(self.volume.shape)
+
+        def transform(_arrays, progress=None):
+            mask = np.zeros(shape, dtype=np.uint8)
+            if progress:
+                progress(1, 1, "Empty mask ready.")
+            return mask
+
+        def apply_result(mask):
+            self.mask = mask
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {}, transform, apply_result,
+            operation=operation, history_snapshot=history_snapshot,
+        )
+
+    def _clear_current_mask(self):
+        """Clear only the active segment, preserving every other label."""
+        if self.volume is None:
+            return
+        if self.seg_model is None:
+            self._clear_legacy_mask("Clear current mask")
+            return
+        if not self._sync_mask_to_model():
+            return
+        model_ref = self.seg_model
+        labels_ref = model_ref.labels
+        active_label = int(model_ref.ensure_active())
+        shape = tuple(int(value) for value in labels_ref.shape)
+        history_snapshot = self._capture_edit_history(full=True)
+        if history_snapshot is None:
+            return
+        chunk_bytes = 8 * 1024 * 1024
+
+        def transform(arrays, progress=None):
+            labels = arrays["labels"]
+            elements = max(1, chunk_bytes // max(1, int(labels.dtype.itemsize)))
+            total = max(1, (int(labels.size) + elements - 1) // elements)
+            changed = False
+            labels_flat = labels.flat
+            for index, start in enumerate(range(0, int(labels.size), elements), start=1):
+                stop = min(int(labels.size), start + elements)
+                block = labels_flat[start:stop]
+                active = block == active_label
+                if np.any(active):
+                    block[active] = 0
+                    labels_flat[start:stop] = block
+                    changed = True
+                if progress:
+                    progress(index, total, "Clearing the active segment...")
+            return labels, np.zeros(shape, dtype=np.uint8), changed
+
+        def apply_result(result):
+            labels, empty_mask, changed = result
+            if not changed:
+                self.status.setText("The active segment is already empty.")
+                return False
+            model_ref.labels = labels
+            self.mask = empty_mask
+            self._mark_segment_edited(active_label)
+            self._sync_segment_combo()
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"labels": labels_ref}, transform, apply_result,
+            operation="Clear current mask", history_snapshot=history_snapshot,
+        )
+
+    def _clear_all_masks(self, *, confirm: bool = True):
+        """Clear voxels for all segments but retain their definitions and colors."""
+        if self.volume is None:
+            return
+        if confirm:
+            answer = notifications.question(
+                self,
+                "Clear all masks",
+                "Clear all labeled voxels? Segment names, colors, and settings will be kept. Undo is available.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if self.seg_model is None:
+            self._clear_legacy_mask("Clear all masks")
+            return
+        if not self._sync_mask_to_model():
+            return
+        model_ref = self.seg_model
+        labels_ref = model_ref.labels
+        shape = tuple(int(value) for value in labels_ref.shape)
+        history_snapshot = self._capture_edit_history(full=True)
+        if history_snapshot is None:
+            return
+        chunk_bytes = 8 * 1024 * 1024
+
+        def transform(arrays, progress=None):
+            labels = arrays["labels"]
+            elements = max(1, chunk_bytes // max(1, int(labels.dtype.itemsize)))
+            total = max(1, (int(labels.size) + elements - 1) // elements)
+            cleared_labels = set()
+            labels_flat = labels.flat
+            for index, start in enumerate(range(0, int(labels.size), elements), start=1):
+                stop = min(int(labels.size), start + elements)
+                block = labels_flat[start:stop]
+                cleared_labels.update(int(value) for value in np.unique(block) if int(value) != 0)
+                block.fill(0)
+                labels_flat[start:stop] = block
+                if progress:
+                    progress(index, total, "Clearing all segment masks...")
+            return labels, np.zeros(shape, dtype=np.uint8), tuple(sorted(cleared_labels))
+
+        def apply_result(result):
+            labels, empty_mask, cleared_labels = result
+            if not cleared_labels:
+                self.status.setText("All masks are already empty.")
+                return False
+            model_ref.labels = labels
+            self.mask = empty_mask
+            for label in cleared_labels:
+                self._mark_segment_edited(label)
+            self._sync_segment_combo()
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"labels": labels_ref}, transform, apply_result,
+            operation="Clear all masks", history_snapshot=history_snapshot,
+        )
 
     # ---------- per-segment provenance (DICOM SEG algorithm type) ----------
 
@@ -4433,23 +5997,59 @@ class SegmentationDialog(QWidget):
         except Exception:
             pass
 
-    def _mark_all_present_segments_ai(self, job_id: str, model_id: str, model_hash: str = '') -> None:
-        """Record AUTOMATIC provenance for every non-empty label just imported from AI."""
+    def _mark_segments_ai(
+        self, labels, job_id: str, model_id: str, model_hash: str = '',
+        *, present_labels=None,
+    ) -> None:
+        """Record AUTOMATIC provenance using worker-supplied present labels."""
         try:
             if self.seg_model is None:
                 return
-            present = [int(v) for v in np.unique(self.seg_model.labels) if int(v) != 0]
-            for lbl in present:
-                self._set_segment_provenance(lbl, {
-                    'algorithm_type': 'AUTOMATIC',
-                    'name': str(model_id or 'MedView AI model'),
-                    'version': _medview_version(),
-                    'source': 'MedView AI service',
-                    'family': 'ArtificialIntelligence',
-                    'job_id': str(job_id or ''),
-                    'model_id': str(model_id or ''),
-                    'model_hash': str(model_hash or ''),
-                })
+            if present_labels is None:
+                label_volume = self.seg_model.labels
+                summary = self._run_array_task_sync(
+                    "Check AI label provenance",
+                    "Checking imported segment labels off the UI thread...",
+                    lambda progress=None: _summarize_label_volume_background(label_volume, progress),
+                )
+                present_labels = summary["labels"] if summary is not None else ()
+            present = {int(value) for value in present_labels if int(value) != 0}
+            provenance = {
+                'algorithm_type': 'AUTOMATIC',
+                'name': str(model_id or 'MedView AI model'),
+                'version': _medview_version(),
+                'source': 'MedView AI service',
+                'family': 'ArtificialIntelligence',
+                'job_id': str(job_id or ''),
+                'model_id': str(model_id or ''),
+                'model_hash': str(model_hash or ''),
+            }
+            for raw_label in labels:
+                try:
+                    label = int(raw_label)
+                except (TypeError, ValueError):
+                    continue
+                if label in present:
+                    self._set_segment_provenance(label, provenance)
+        except Exception:
+            pass
+
+    def _mark_all_present_segments_ai(self, job_id: str, model_id: str, model_hash: str = '') -> None:
+        """Record AUTOMATIC provenance for present labels, computed in a worker."""
+        try:
+            if self.seg_model is None:
+                return
+            labels_ref = self.seg_model.labels
+            summary = self._run_array_task_sync(
+                "Check AI label provenance",
+                "Checking imported segment labels off the UI thread...",
+                lambda progress=None: _summarize_label_volume_background(labels_ref, progress),
+            )
+            if summary is not None:
+                present = summary["labels"]
+                self._mark_segments_ai(
+                    present, job_id, model_id, model_hash, present_labels=present
+                )
         except Exception:
             pass
 
@@ -4525,14 +6125,254 @@ class SegmentationDialog(QWidget):
             pass
 
     def _update_stats(self):
+        """Debounce volume-wide mask counting and calculate it in a worker."""
+        self._quick_stats_generation += 1
+        generation = self._quick_stats_generation
+        # Any report computed from older labels/mask state is no longer valid.
+        self._segment_report_generation += 1
+        report_task = self._segment_report_task
+        if report_task is not None:
+            try:
+                report_task.cancel()
+            except Exception:
+                pass
+
         if self.mask is None or self.volume is None:
+            self._pending_quick_stats = None
+            self._quick_stats_timer.stop()
             self.stats_label.setText("Mask: empty")
             return
-        vox = int(np.count_nonzero(self.mask))
-        total = int(self.mask.size)
-        vol_mm3 = vox * self._spacing_col * self._spacing_row * self._slice_spacing
-        pct = (vox / total * 100.0) if total else 0
-        self.stats_label.setText(f"Mask voxels: {vox} ({pct:.2f}%)\nVolume: {vol_mm3:.0f} mm³ ({vol_mm3/1000.0:.2f} cm³)")
+        if self._closing:
+            return
+
+        self._pending_quick_stats = (
+            self.mask,
+            int(np.asarray(self.mask).size),
+            float(
+                getattr(self.geometry, "voxel_volume_mm3", None)
+                or self._spacing_col * self._spacing_row * self._slice_spacing
+            ),
+            generation,
+        )
+        self.stats_label.setText("Updating mask statistics...")
+        self._quick_stats_timer.start()
+
+    def _start_pending_quick_stats(self):
+        request = self._pending_quick_stats
+        if request is None or self._closing:
+            return
+        if self._quick_stats_task is not None:
+            try:
+                self._quick_stats_task.cancel()
+            except Exception:
+                pass
+            return
+
+        from ..qt_tasks import run_background_task
+        mask_ref, total, voxel_volume, generation = request
+        self._pending_quick_stats = None
+        handle_ref = {}
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._quick_stats_task is handle:
+                self._quick_stats_task = None
+
+        def is_current() -> bool:
+            return not self._closing and generation == self._quick_stats_generation
+
+        def work(progress=None):
+            if progress:
+                progress(0, 1, "Counting mask voxels...")
+            count = int(np.count_nonzero(mask_ref))
+            if progress:
+                progress(1, 1, "Updating mask summary...")
+            return count
+
+        def ready(count):
+            clear_handle()
+            if is_current():
+                percent = (count / total * 100.0) if total else 0.0
+                volume_mm3 = count * voxel_volume
+                self.stats_label.setText(
+                    f"Mask voxels: {count} ({percent:.2f}%)\n"
+                    f"Volume: {volume_mm3:.0f} mm³ ({volume_mm3/1000.0:.2f} cm³)"
+                )
+            if self._pending_quick_stats is not None:
+                QTimer.singleShot(0, self._start_pending_quick_stats)
+
+        def failed(message):
+            clear_handle()
+            if is_current():
+                self.stats_label.setText(f"Mask statistics failed: {message}")
+            if self._pending_quick_stats is not None:
+                QTimer.singleShot(0, self._start_pending_quick_stats)
+
+        def cancelled():
+            clear_handle()
+            if is_current():
+                self.stats_label.setText("Mask statistics cancelled.")
+            if self._pending_quick_stats is not None:
+                QTimer.singleShot(0, self._start_pending_quick_stats)
+
+        handle = run_background_task(
+            self,
+            title="Update Mask Statistics",
+            label="Counting mask voxels...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=1,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=700,
+        )
+        handle_ref["handle"] = handle
+        self._quick_stats_task = handle
+
+    def _show_segment_stats(self):
+        if self.seg_model is None or self.volume is None:
+            return
+        if self._closing:
+            return
+        if self._segment_report_task is not None:
+            self.status.setText("Segment statistics are already being calculated.")
+            return
+
+        # Retain references cheaply; snapshot/copy large arrays in the worker so
+        # the GUI does not block on multi-hundred-megabyte mask copies.
+        labels_ref = self.seg_model.labels
+        mask_ref = self.mask
+        volume_ref = self.volume
+        geometry = self.geometry
+        active_label = int(self.seg_model.ensure_active())
+        protect_other_labels = True
+        try:
+            protect_other_labels = bool(self.protect_other_labels_chk.isChecked())
+        except Exception:
+            pass
+        segments_snapshot = copy.deepcopy(self.seg_model.segments)
+        revision = self._segmentation_revision
+
+        self._segment_report_generation += 1
+        generation = self._segment_report_generation
+        from ..qt_tasks import run_background_task
+        handle_ref = {}
+
+        def clear_handle():
+            handle = handle_ref.get("handle")
+            if self._segment_report_task is handle:
+                self._segment_report_task = None
+
+        def is_current() -> bool:
+            return (
+                not self._closing
+                and generation == self._segment_report_generation
+                and revision == self._segmentation_revision
+            )
+
+        def work(progress=None):
+            from ..segmentation_model import SegmentDef
+
+            labels = np.array(labels_ref, copy=True)
+            if mask_ref is not None and np.asarray(mask_ref).shape == labels.shape:
+                mask_array = np.asarray(mask_ref)
+                try:
+                    is_binary = (int(mask_array.min()) >= 0 and int(mask_array.max()) <= 1)
+                except Exception:
+                    is_binary = False
+                if is_binary:
+                    active_mask = mask_array > 0
+                    has_other = bool(np.any((labels != 0) & (labels != active_label)))
+                    if not protect_other_labels or not has_other:
+                        labels[(labels == active_label) & (~active_mask)] = 0
+                        labels[active_mask] = active_label
+                    else:
+                        blocked = active_mask & (labels != 0) & (labels != active_label)
+                        safe_mask = active_mask & (~blocked)
+                        labels[(labels == active_label) & (~safe_mask)] = 0
+                        labels[safe_mask & ((labels == 0) | (labels == active_label))] = active_label
+                else:
+                    labels[:] = np.clip(mask_array, 0, 65535).astype(labels.dtype)
+
+            model = SegmentationModel(labels.shape)
+            model.labels = labels.astype(np.uint8, copy=False)
+            model.segments = copy.deepcopy(segments_snapshot)
+            if active_label in model.segments:
+                model.active_label = active_label
+
+            found_labels = {int(v) for v in np.unique(model.labels) if int(v) != 0}
+            palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff',
+                       '#ffaa44', '#88ff00', '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
+            for label in sorted(found_labels):
+                if label not in model.segments:
+                    model.segments[label] = SegmentDef(
+                        label=label,
+                        name=f"Segment {label}",
+                        color=palette[(max(1, label) - 1) % len(palette)],
+                    )
+            if not model.segments:
+                return "No segments."
+
+            lines = []
+            labels_to_report = sorted(model.segments)
+            for index, label in enumerate(labels_to_report, start=1):
+                if progress:
+                    progress(index - 1, len(labels_to_report), f"Calculating statistics for segment {label}...")
+                stats = model.stats_for_label(label, volume_zyx=volume_ref, geometry=geometry)
+                lines.append(f"[{stats.label}] {stats.name}")
+                lines.append(f"  Voxels: {stats.voxel_count}")
+                lines.append(f"  Volume: {stats.volume_mm3:.2f} mm³ ({stats.volume_cm3:.3f} cm³)")
+                if stats.surface_area_mm2 is not None:
+                    lines.append(f"  Surface area: {stats.surface_area_mm2:.2f} mm²")
+                if stats.bbox_size_mm_zyx:
+                    z_size, y_size, x_size = stats.bbox_size_mm_zyx
+                    lines.append(f"  BBox size (z,y,x mm): {z_size:.2f}, {y_size:.2f}, {x_size:.2f}")
+                if stats.centroid_patient_xyz:
+                    px, py, pz = stats.centroid_patient_xyz
+                    lines.append(f"  Centroid patient (LPS mm): {px:.2f}, {py:.2f}, {pz:.2f}")
+                if stats.intensity_mean is not None:
+                    lines.append(
+                        f"  Intensity: mean {stats.intensity_mean:.2f}, min {stats.intensity_min:.2f}, "
+                        f"max {stats.intensity_max:.2f}, std {stats.intensity_std:.2f}"
+                    )
+                lines.append("")
+                if progress:
+                    progress(index, len(labels_to_report), f"Calculated segment {label} ({index}/{len(labels_to_report)})")
+            return "\n".join(lines)
+
+        def ready(text):
+            clear_handle()
+            if is_current():
+                notifications.information(self, "Segment Statistics", text or "No segments.")
+
+        def failed(message):
+            clear_handle()
+            if is_current():
+                notifications.warning(self, "Segment Statistics", f"Could not calculate statistics: {message}")
+
+        def cancelled():
+            clear_handle()
+            if is_current():
+                self.status.setText("Segment statistics cancelled.")
+
+        handle = run_background_task(
+            self,
+            title="Segment Statistics",
+            label="Calculating per-segment geometry and intensity...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=max(1, len(segments_snapshot)),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=500,
+        )
+        handle_ref["handle"] = handle
+        self._segment_report_task = handle
+        self.status.setText("Calculating segment statistics in the background...")
 
     def _export_mask(self):
         logging.getLogger("medview.segmentation").info("Mask export requested")
@@ -4543,27 +6383,41 @@ class SegmentationDialog(QWidget):
         if not path:
             return
         self._sync_mask_to_model()
-        mask = np.asarray(self.mask).copy()
+        self._invalidate_segment_report()
+        mask_source = np.asarray(self.mask)
+        mask = None
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
 
         def work(progress=None):
             if progress: progress(10, 100, "Preparing mask export...")
             np.save(path, mask)
+            label_counts = _label_counts_for_summary(mask)
             if progress: progress(100, 100, "Done")
-            return {"path": path}
+            return {"path": path, "label_counts": label_counts}
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='mask_npy')
+            sidecar = self._write_export_sidecar(
+                r['path'], kind='mask_npy', label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
             msg = f"Mask saved:\n{r['path']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"Mask saved: {r['path']}")
             notifications.information(self, "Export complete", msg)
 
-        self._run_io_with_progress(
-            "Export Mask", "Exporting mask (.npy)...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal mask
+            mask = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export Mask", "Exporting mask (.npy)...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"mask": mask_source}, start_io, operation="Mask export"
         )
 
     def _export_nifti(self):
@@ -4574,6 +6428,7 @@ class SegmentationDialog(QWidget):
         if not path:
             return
         self._sync_mask_to_model()
+        self._invalidate_segment_report()
         geom = getattr(self, 'geometry', None)
         geometry = self._geometry_manifest_dict() if geom is not None else None
         export_mask = self.mask
@@ -4582,29 +6437,43 @@ class SegmentationDialog(QWidget):
                 export_mask = self.seg_model.labels
         except Exception:
             export_mask = self.mask
-        mask = np.asarray(export_mask).astype(np.uint16).copy()
+        mask_source = np.asarray(export_mask)
+        mask = None
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
 
         def work(progress=None):
             if progress: progress(10, 100, "Preparing NIfTI export...")
+            export_array = np.asarray(mask).astype(np.uint16, copy=False)
             from ..segmentation.io.nifti_io import export_labelmap_nifti
             if progress: progress(30, 100, "Writing NIfTI file...")
-            export_labelmap_nifti(path, mask, geometry=geometry, metadata={"source": "medview"})
+            export_labelmap_nifti(path, export_array, geometry=geometry, metadata={"source": "medview"})
+            label_counts = _label_counts_for_summary(export_array)
             if progress: progress(100, 100, "Done")
-            return {"path": path}
+            return {"path": path, "label_counts": label_counts}
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='mask_nifti')
+            sidecar = self._write_export_sidecar(
+                r['path'], kind='mask_nifti', label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
             msg = f"NIfTI saved:\n{r['path']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"NIfTI saved: {r['path']}")
             notifications.information(self, "Export complete", msg)
 
-        self._run_io_with_progress(
-            "Export NIfTI", "Exporting NIfTI mask...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "NIfTI export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal mask
+            mask = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export NIfTI", "Exporting NIfTI mask...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "NIfTI export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"mask": mask_source}, start_io, operation="NIfTI export"
         )
 
     def _export_nrrd(self):
@@ -4615,6 +6484,7 @@ class SegmentationDialog(QWidget):
         if not path:
             return
         self._sync_mask_to_model()
+        self._invalidate_segment_report()
         geom = getattr(self, 'geometry', None)
         geometry = self._geometry_manifest_dict() if geom is not None else None
         export_mask = self.mask
@@ -4623,29 +6493,43 @@ class SegmentationDialog(QWidget):
                 export_mask = self.seg_model.labels
         except Exception:
             export_mask = self.mask
-        mask = np.asarray(export_mask).astype(np.uint16).copy()
+        mask_source = np.asarray(export_mask)
+        mask = None
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
 
         def work(progress=None):
             if progress: progress(10, 100, "Preparing NRRD export...")
+            export_array = np.asarray(mask).astype(np.uint16, copy=False)
             from ..segmentation.io.nrrd_io import save_nrrd
             if progress: progress(30, 100, "Writing NRRD file...")
-            save_nrrd(path, mask, geometry=geometry, metadata={"source": "medview"})
+            save_nrrd(path, export_array, geometry=geometry, metadata={"source": "medview"})
+            label_counts = _label_counts_for_summary(export_array)
             if progress: progress(100, 100, "Done")
-            return {"path": path}
+            return {"path": path, "label_counts": label_counts}
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='mask_nrrd')
+            sidecar = self._write_export_sidecar(
+                r['path'], kind='mask_nrrd', label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
             msg = f"NRRD saved:\n{r['path']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"NRRD saved: {r['path']}")
             notifications.information(self, "Export complete", msg)
 
-        self._run_io_with_progress(
-            "Export NRRD", "Exporting NRRD mask...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "NRRD export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal mask
+            mask = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export NRRD", "Exporting NRRD mask...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "NRRD export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"mask": mask_source}, start_io, operation="NRRD export"
         )
 
     def _export_dicom_seg(self):
@@ -4657,24 +6541,34 @@ class SegmentationDialog(QWidget):
             return
         try:
             self._sync_mask_to_model()
-            # Build source datasets in the exact slice order used to build the volume/mask.
-            volume_images = list(getattr(self, '_volume_images', None) or [])
+            self._invalidate_segment_report()
+            # Resampled masks live on the output geometry, not the source frame
+            # grid. Keep original DICOMs as references and encode the SEG with
+            # its own patient-space geometry in that case.
+            resampled = bool(getattr(self._prepared_volume, "resampled", False))
+            volume_images = list(
+                (getattr(self, "_source_images", None) if resampled else
+                 getattr(self, "_volume_images", None)) or []
+            )
             if not volume_images:
-                # Fallback for older state: try to reconstruct from current images.
-                volume_images = [im for im in (self.images or []) if getattr(im, 'modality_pixels', None) is not None and getattr(im, 'modality_pixels', None).ndim == 2]
+                volume_images = [
+                    im for im in (self.images or [])
+                    if getattr(im, "modality_pixels", None) is not None
+                    and np.asarray(getattr(im, "modality_pixels", None)).ndim == 2
+                ]
             source_datasets = []
             for im in volume_images:
                 ds = getattr(im, 'dataset', None)
                 if ds is not None:
                     source_datasets.append(ds)
             if not source_datasets:
-                raise ValueError("No source DICOM datasets available for DICOM SEG export.")
-            # If there is a slice-count mismatch, give a clear message.
-            if self.mask is not None and len(source_datasets) != int(self.mask.shape[0]):
+                raise ValueError("No original source DICOM datasets are available for DICOM SEG export.")
+            if not resampled and self.mask is not None and len(source_datasets) != int(self.mask.shape[0]):
                 raise ValueError(
                     f"Source slice count ({len(source_datasets)}) does not match mask slices ({int(self.mask.shape[0])}). "
                     "The segmentation volume and source DICOM series must match."
                 )
+            geometry_for_export = self.geometry
             label_map = {}
             export_mask = self.mask
             try:
@@ -4688,11 +6582,13 @@ class SegmentationDialog(QWidget):
                 export_mask = self.mask
             if export_mask is None:
                 raise ValueError("No segmentation mask to export.")
-            mask = np.asarray(export_mask).copy()
+            mask_source = np.asarray(export_mask)
+            mask = None
             # Copy label_map for thread safety
             label_map = dict(label_map)
             # Per-segment provenance (algorithm type MANUAL/SEMIAUTOMATIC/AUTOMATIC)
             provenance = self._segment_provenance_map()
+            segment_sidecar_metadata = self._segment_sidecar_metadata()
         except Exception as e:
             notifications.warning(self, "DICOM SEG export failed", str(e))
             return
@@ -4701,49 +6597,79 @@ class SegmentationDialog(QWidget):
             if progress: progress(5, 100, "Preparing DICOM SEG export...")
             from ..segmentation.io.dicom_seg import export_dicom_seg
             if progress: progress(20, 100, "Building DICOM SEG object...")
-            out = export_dicom_seg(path, mask, source_datasets=source_datasets, label_map=label_map, provenance=provenance)
+            out = export_dicom_seg(
+                path,
+                mask,
+                source_datasets=source_datasets,
+                label_map=label_map,
+                provenance=provenance,
+                geometry=geometry_for_export,
+                resampled=resampled,
+            )
+            label_counts = _label_counts_for_summary(mask)
             if progress: progress(100, 100, "Done")
-            return {"path": str(out)}
+            return {"path": str(out), "label_counts": label_counts}
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='dicom_seg', extra={'label_map': {str(k): v for k, v in (label_map or {}).items()}, 'segment_provenance': {str(k): v for k, v in (provenance or {}).items()}})
+            sidecar = self._write_export_sidecar(
+                r['path'],
+                kind='dicom_seg',
+                extra={
+                    'label_map': {str(k): v for k, v in (label_map or {}).items()},
+                    'segment_provenance': {str(k): v for k, v in (provenance or {}).items()},
+                },
+                label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
             msg = f"DICOM SEG saved:\n{r['path']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"DICOM SEG saved: {r['path']}")
             notifications.information(self, "Export complete", msg)
 
-        self._run_io_with_progress(
-            "Export DICOM SEG", "Exporting DICOM SEG...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "DICOM SEG export failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal mask
+            mask = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export DICOM SEG", "Exporting DICOM SEG...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "DICOM SEG export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"mask": mask_source}, start_io, operation="DICOM SEG export"
         )
 
     def _export_segmented_slice_pngs(self):
-        """Export axial slices that contain segmentation as PNG images (base image + mask overlay)."""
+        """Render segmented axial PNGs on a worker from invocation-time snapshots."""
         if self.mask is None or self.volume is None:
             notifications.information(self, "No mask", "Create a mask first.")
             return
         folder = QFileDialog.getExistingDirectory(self, "Select folder for segmented slice PNGs")
         if not folder:
             return
-        self._sync_mask_to_model()
-        export_mask = self.mask
+
+        labels_ref = None
         try:
-            if self.seg_model is not None and getattr(self.seg_model, 'labels', None) is not None and self.seg_model.labels.shape == self.mask.shape:
-                export_mask = self.seg_model.labels
+            if (self.seg_model is not None
+                    and getattr(self.seg_model, 'labels', None) is not None
+                    and self.seg_model.labels.shape == self.mask.shape):
+                labels_ref = self.seg_model.labels
         except Exception:
-            export_mask = self.mask
-        mask = np.asarray(export_mask).copy()
-        if mask.ndim != 3:
-            notifications.warning(self, "Export failed", f"Expected 3D mask, got {mask.shape}")
-            return
-        zs = np.where(np.any(mask > 0, axis=(1, 2)))[0]
-        if len(zs) == 0:
-            notifications.information(self, "No segmented slices", "Mask is empty - nothing to export.")
-            return
-        volume = np.asarray(self.volume).copy()
+            labels_ref = None
+        mask_ref = self.mask
+        volume_ref = np.asarray(self.volume)
+        has_model_labels = labels_ref is not None
+        source_ref = labels_ref if has_model_labels else mask_ref
+        source_snapshot = None
+        mask_snapshot = None
+        active_label = self._active_label_value()
+        protect_other_labels = True
+        try:
+            protect_other_labels = bool(self.protect_other_labels_chk.isChecked())
+        except Exception:
+            pass
         wc = float(getattr(self, '_wc', 40.0))
         ww = float(getattr(self, '_ww', 400.0))
         alpha = 0.45
@@ -4752,7 +6678,6 @@ class SegmentationDialog(QWidget):
                 alpha = max(0.05, min(0.95, float(self.opacity_slider.value()) / 100.0))
         except Exception:
             alpha = 0.45
-        # Capture segment styles
         seg_styles = []
         try:
             if self.seg_model is not None and getattr(self.seg_model, 'segments', None):
@@ -4763,23 +6688,59 @@ class SegmentationDialog(QWidget):
                     if len(color_hex) != 6:
                         color_hex = '00ff66'
                     try:
-                        rv = int(color_hex[0:2], 16); gv = int(color_hex[2:4], 16); bv = int(color_hex[4:6], 16)
+                        rv = int(color_hex[0:2], 16)
+                        gv = int(color_hex[2:4], 16)
+                        bv = int(color_hex[4:6], 16)
                     except Exception:
                         rv, gv, bv = 0, 255, 102
                     seg_styles.append((int(label), rv, gv, bv))
         except Exception:
             seg_styles = []
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
         folder_str = str(folder)
 
         def work(progress=None):
+            import os
+            if progress:
+                progress(0, 0, "Compositing segmented slices...")
+            labels = source_snapshot
+            if has_model_labels and mask_snapshot is not None and mask_snapshot.shape == labels.shape:
+                active = mask_snapshot
+                try:
+                    binary = int(active.min()) >= 0 and int(active.max()) <= 1
+                except Exception:
+                    binary = False
+                if binary:
+                    active_mask = active > 0
+                    has_other = bool(np.any((labels != 0) & (labels != active_label)))
+                    if not protect_other_labels or not has_other:
+                        labels[(labels == active_label) & (~active_mask)] = 0
+                        labels[active_mask] = active_label
+                    else:
+                        blocked = active_mask & (labels != 0) & (labels != active_label)
+                        safe = active_mask & (~blocked)
+                        labels[(labels == active_label) & (~safe)] = 0
+                        labels[safe & ((labels == 0) | (labels == active_label))] = active_label
+                else:
+                    labels[:] = np.clip(active, 0, 65535).astype(labels.dtype)
+            if labels.ndim != 3:
+                raise ValueError(f"Expected 3D mask, got {labels.shape}")
+            if volume_ref.ndim != 3 or volume_ref.shape != labels.shape:
+                raise ValueError(
+                    f"Volume shape {volume_ref.shape} does not match mask shape {labels.shape}"
+                )
+            zs = np.flatnonzero(np.any(labels > 0, axis=(1, 2)))
+            if len(zs) == 0:
+                return {"empty": True, "folder": folder_str, "saved": 0}
+            label_counts = _label_counts_for_summary(labels)
             folder_p = Path(folder_str)
             folder_p.mkdir(parents=True, exist_ok=True)
-            total = max(1, len(zs))
+            total = len(zs)
             saved = 0
             for i, z in enumerate(zs.tolist()):
                 if progress:
                     progress(i, total, f"Exporting slice {i+1}/{total} (z={int(z)})...")
-                base = np.asarray(volume[z, :, :], dtype=np.float32)
+                base = np.asarray(volume_ref[z, :, :], dtype=np.float32)
                 ww_eff = ww if ww > 0 else 1.0
                 lo = wc - ww_eff / 2.0
                 hi = wc + ww_eff / 2.0
@@ -4787,53 +6748,92 @@ class SegmentationDialog(QWidget):
                 gray_u8 = (gray * 255.0).astype(np.uint8)
                 rgb = np.stack([gray_u8, gray_u8, gray_u8], axis=-1).astype(np.float32)
 
-                sl = mask[z, :, :]
+                slice_labels = labels[z, :, :]
                 if seg_styles:
                     for label, rv, gv, bv in seg_styles:
-                        m = (sl == int(label))
-                        if not np.any(m):
+                        mask_slice = (slice_labels == int(label))
+                        if not np.any(mask_slice):
                             continue
-                        for c, val in enumerate((rv, gv, bv)):
-                            ch = rgb[..., c]
-                            ch[m] = (1.0 - alpha) * ch[m] + alpha * float(val)
-                            rgb[..., c] = ch
+                        for channel, value in enumerate((rv, gv, bv)):
+                            rgb[..., channel][mask_slice] = (
+                                (1.0 - alpha) * rgb[..., channel][mask_slice]
+                                + alpha * float(value)
+                            )
                 else:
-                    m = sl > 0
-                    if np.any(m):
-                        for c, val in enumerate((0, 255, 102)):
-                            ch = rgb[..., c]
-                            ch[m] = (1.0 - alpha) * ch[m] + alpha * float(val)
-                            rgb[..., c] = ch
+                    mask_slice = slice_labels > 0
+                    if np.any(mask_slice):
+                        for channel, value in enumerate((0, 255, 102)):
+                            rgb[..., channel][mask_slice] = (
+                                (1.0 - alpha) * rgb[..., channel][mask_slice]
+                                + alpha * float(value)
+                            )
 
                 rgb_u8 = np.clip(rgb, 0, 255).astype(np.uint8)
                 h, w = rgb_u8.shape[:2]
                 qimg = QImage(rgb_u8.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
                 out_path = folder_p / f"seg_slice_z{int(z):04d}.png"
-                if not qimg.save(str(out_path), "PNG"):
-                    raise RuntimeError(f"Failed to save {out_path}")
+                temporary = out_path.with_name(out_path.name + ".tmp")
+                try:
+                    if not qimg.save(str(temporary), "PNG"):
+                        raise RuntimeError(f"Failed to save {temporary}")
+                    os.replace(temporary, out_path)
+                except BaseException:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    raise
                 saved += 1
             if progress:
                 progress(total, total, "Done")
-            return {"folder": folder_str, "saved": saved}
+            return {
+                "folder": folder_str,
+                "saved": saved,
+                "label_counts": label_counts,
+                "slices": len(zs),
+            }
 
-        def _done(r):
-            # Write summary next to the folder (as a JSON file inside folder)
+        def _done(result):
+            if result.get('empty'):
+                notifications.information(self, "No segmented slices", "Mask is empty - nothing to export.")
+                return
             sidecar = None
             try:
-                sidecar = self._write_export_sidecar(str(Path(r['folder']) / 'segmented_slices_export'), kind='segmented_slice_pngs', extra={'slices_exported': int(r.get('saved', 0)), 'folder': str(r.get('folder', ''))})
+                sidecar = self._write_export_sidecar(
+                    str(Path(result['folder']) / 'segmented_slices_export'),
+                    kind='segmented_slice_pngs',
+                    extra={
+                        'slices_exported': int(result.get('saved', 0)),
+                        'folder': str(result.get('folder', '')),
+                    },
+                    label_counts=result.get('label_counts'),
+                    segment_metadata=segment_sidecar_metadata,
+                )
             except Exception:
                 sidecar = None
-            msg = f"Exported {r['saved']} segmented slice PNG(s) to:\n{r['folder']}"
+            msg = f"Exported {result['saved']} segmented slice PNG(s) to:\n{result['folder']}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
-            self.status.setText(f"Exported {r['saved']} segmented slice PNG(s) to: {r['folder']}")
+            self.status.setText(f"Exported {result['saved']} segmented slice PNG(s) to: {result['folder']}")
             notifications.information(self, "Export complete", msg)
 
-        self._run_io_with_progress(
-            "Export Segmented Slices", f"Exporting {len(zs)} segmented slice(s)...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
-            max_value=max(1, len(zs)),
+        def start_io(snapshots):
+            nonlocal source_snapshot, mask_snapshot
+            source_snapshot = snapshots["source"]
+            mask_snapshot = snapshots["mask"]
+            self._run_io_with_progress(
+                "Export Segmented Slices",
+                "Preparing segmented slice PNGs...",
+                work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "Export failed", str(msg)),
+                max_value=0,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"source": source_ref, "mask": mask_ref if has_model_labels else None},
+            start_io,
+            operation="Segmented slice export",
         )
 
     def _save_segmentation_session(self):
@@ -4844,7 +6844,9 @@ class SegmentationDialog(QWidget):
         if not path:
             return
         self._sync_mask_to_model()
-        labels = np.asarray(self.seg_model.labels).copy()
+        self._invalidate_segment_report()
+        labels_source = np.asarray(self.seg_model.labels)
+        labels = None
         segments = []
         try:
             for _label, seg in sorted(self.seg_model.segments.items()):
@@ -4862,6 +6864,7 @@ class SegmentationDialog(QWidget):
                 })
         except Exception:
             segments = []
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
         payload = {
             "format": "medview_seg_session_v1",
             "active_label": int(getattr(self.seg_model, 'active_label', 1)),
@@ -4878,60 +6881,80 @@ class SegmentationDialog(QWidget):
                 meta_json=np.array(json.dumps(payload, ensure_ascii=False)),
                 format=np.array("medview_seg_session_v1"),
             )
+            label_counts = _label_counts_for_summary(labels)
             if progress: progress(100, 100, "Done")
-            return {"path": path, "labels": labels}
+            return {
+                "path": path,
+                "label_counts": label_counts,
+                "labels_present": [label for label, _count in label_counts],
+            }
 
         def _done(r):
-            sidecar = self._write_export_sidecar(r['path'], kind='segmentation_session')
-            labels_list = [int(v) for v in np.unique(r['labels']) if int(v) != 0]
+            sidecar = self._write_export_sidecar(
+                r['path'], kind='segmentation_session',
+                label_counts=r.get('label_counts'),
+                segment_metadata=segment_sidecar_metadata,
+            )
+            labels_list = r.get('labels_present', [])
             msg = f"Segmentation session saved:\n{r['path']}\n\nLabels present: {labels_list}"
             if sidecar:
                 msg += f"\n\nSummary JSON: {sidecar}"
             self.status.setText(f"Session saved: {r['path']}")
             notifications.information(self, "Session saved", msg)
 
-        self._run_io_with_progress(
-            "Save Segmentation Session", "Saving segmentation session...", work,
-            on_done=_done,
-            on_error=lambda msg: notifications.warning(self, "Save failed", str(msg)),
-            max_value=100,
+        def start_io(snapshots):
+            nonlocal labels
+            labels = snapshots["labels"]
+            self._run_io_with_progress(
+                "Save Segmentation Session", "Saving segmentation session...", work,
+                on_done=_done,
+                on_error=lambda msg: notifications.warning(self, "Save failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"labels": labels_source},
+            start_io,
+            operation="Segmentation session save",
         )
 
     def _load_segmentation_session(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load Segmentation Session", "", "MedView Seg Session (*.seg.npz *.npz);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Segmentation Session", "",
+            "MedView Seg Session (*.seg.npz *.npz);;All Files (*)",
+        )
         if not path:
             return
 
         def work(progress=None):
-            if progress: progress(10, 100, "Loading segmentation session...")
-            # Pickle-free loading only. Legacy object-array sessions are unsafe to unpickle.
+            if progress:
+                progress(10, 100, "Loading segmentation session...")
             try:
                 data = np.load(str(path), allow_pickle=False)
-            except ValueError as e:
+            except ValueError as exc:
                 raise ValueError(
                     "This segmentation session file uses legacy pickle/object arrays and cannot be loaded safely. "
                     "Open it with the previous MedView version and re-save it (new sessions are pickle-free)."
-                ) from e
+                ) from exc
             try:
                 labels = None
-                if 'labels' in data:
-                    labels = np.asarray(data['labels'])
-                elif 'mask' in data:
-                    labels = np.asarray(data['mask'])
+                if "labels" in data:
+                    labels = np.asarray(data["labels"])
+                elif "mask" in data:
+                    labels = np.asarray(data["mask"])
                 meta = {}
-                if 'meta_json' in data:
-                    raw = data['meta_json']
+                if "meta_json" in data:
+                    raw = data["meta_json"]
                     try:
-                        # handle 0-d unicode array, 0-d bytes, or 1-element object/str array
-                        if getattr(raw, 'shape', None) == ():
-                            raw_val = raw.item()
-                        elif hasattr(raw, '__len__') and len(raw) > 0:
-                            raw_val = raw[0]
+                        if getattr(raw, "shape", None) == ():
+                            raw_value = raw.item()
+                        elif hasattr(raw, "__len__") and len(raw) > 0:
+                            raw_value = raw[0]
                         else:
-                            raw_val = raw
-                        if isinstance(raw_val, bytes):
-                            raw_val = raw_val.decode('utf-8', errors='replace')
-                        meta = json.loads(str(raw_val))
+                            raw_value = raw
+                        if isinstance(raw_value, bytes):
+                            raw_value = raw_value.decode("utf-8", errors="replace")
+                        meta = json.loads(str(raw_value))
                     except Exception:
                         meta = {}
                 return {"labels": labels, "meta": meta, "path": str(path)}
@@ -4943,128 +6966,244 @@ class SegmentationDialog(QWidget):
 
         def done(result):
             try:
-                labels = result.get('labels')
+                labels = result.get("labels")
                 if labels is None:
                     raise ValueError("No 'labels' array found in session file.")
                 labels = np.asarray(labels)
                 if labels.ndim != 3:
                     raise ValueError(f"Expected 3D labels, got shape {labels.shape}")
-                if self.volume is not None and labels.shape != self.volume.shape:
-                    raise ValueError(f"Session mask shape {labels.shape} does not match volume shape {self.volume.shape}")
-                existing = int((self.mask > 0).sum()) if self.mask is not None else 0
-                msg = "Load segmentation session and replace current mask?"
-                if existing > 0:
-                    msg = f"Current mask has {existing} labeled voxels. Replace it with the session?"
-                res = notifications.question(self, "Load session", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-                if res != QMessageBox.StandardButton.Yes:
+                volume_ref = self.volume
+                if volume_ref is not None and labels.shape != volume_ref.shape:
+                    raise ValueError(
+                        f"Session mask shape {labels.shape} does not match volume shape {volume_ref.shape}"
+                    )
+                mask_ref = self.mask
+                model_ref = self.seg_model
+                model_labels_ref = model_ref.labels if model_ref is not None else None
+                revision = self._segmentation_revision
+                existing = (
+                    self._count_nonzero_background(mask_ref, operation="Count current mask")
+                    if mask_ref is not None else 0
+                )
+                if existing is None:
                     return
-                self._push_history(full=True)
-                labels_arr = np.clip(np.rint(np.asarray(labels)), 0, 65535).astype(np.uint16)
-                meta = result.get('meta') or {}
-                unique_nonzero = [int(v) for v in np.unique(labels_arr) if int(v) != 0]
-                if self.seg_model is not None:
-                    # restore segments if available
-                    seg_defs = meta.get('segments') if isinstance(meta, dict) else None
-                    self.seg_model.labels[:] = labels_arr.astype(self.seg_model.labels.dtype)
-                    if isinstance(seg_defs, list) and seg_defs:
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed while preparing session import; please retry.")
+                    return
+                message = "Load segmentation session and replace current mask?"
+                if existing > 0:
+                    message = f"Current mask has {existing} labeled voxels. Replace it with the session?"
+                confirmed = notifications.question(
+                    self, "Load session", message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if confirmed != QMessageBox.StandardButton.Yes:
+                    return
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed during confirmation; session was not loaded.")
+                    return
+                history_snapshot = self._capture_edit_history(full=True)
+                if history_snapshot is None or history_snapshot.get("_revision") != revision:
+                    self.status.setText("Segmentation changed while preparing undo; session was not loaded.")
+                    return
+
+                meta = result.get("meta") or {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                segment_defs = meta.get("segments")
+                declared_labels = set()
+                if isinstance(segment_defs, list):
+                    for definition in segment_defs:
+                        try:
+                            label_id = int(definition.get("label", 0))
+                        except Exception:
+                            continue
+                        if label_id > 0:
+                            declared_labels.add(label_id)
+                existing_segment_labels = set(model_ref.segments) if model_ref is not None else set()
+                model_dtype = model_labels_ref.dtype if model_labels_ref is not None else np.dtype(np.uint16)
+                target_shape = tuple(labels.shape)
+
+                def prepare(progress=None):
+                    source = np.asarray(labels)
+                    converted = np.empty(target_shape, dtype=np.uint16)
+                    elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+                    total = max(1, (int(source.size) + elements - 1) // elements)
+                    present = set()
+                    for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                        stop = min(int(source.size), start + elements)
+                        source_block = source.flat[start:stop]
+                        if source.dtype.kind in "biu":
+                            block = np.clip(source_block, 0, 65535).astype(np.uint16)
+                        else:
+                            rounded = np.rint(source_block.astype(np.float64, copy=False))
+                            rounded = np.nan_to_num(
+                                rounded, nan=0.0, posinf=65535.0, neginf=0.0
+                            )
+                            block = np.clip(rounded, 0.0, 65535.0).astype(np.uint16)
+                        converted.flat[start:stop] = block
+                        present.update(int(value) for value in np.unique(block) if int(value) != 0)
+                        if progress:
+                            progress(index, total, f"Preparing session labels ({index}/{total})...")
+                    if model_ref is not None:
+                        model_labels = converted.astype(model_dtype, copy=False)
+                        active_default = min(present) if present else 1
+                        try:
+                            active = int(meta.get("active_label", active_default))
+                        except Exception:
+                            active = active_default
+                        segment_labels = (
+                            declared_labels if segment_defs and declared_labels
+                            else existing_segment_labels
+                        )
+                        segment_labels = set(segment_labels) | present
+                        if active not in segment_labels and present:
+                            active = min(present)
+                        if active not in segment_labels and segment_labels:
+                            active = min(segment_labels)
+                        active_mask = _label_mask_background(
+                            model_labels, active, progress, description="restored active segment"
+                        )
+                        return {
+                            "labels": model_labels, "mask": active_mask,
+                            "present": tuple(sorted(present)), "active": int(active),
+                        }
+                    return {
+                        "labels": None,
+                        "mask": (converted > 0).astype(np.uint8),
+                        "present": tuple(sorted(present)), "active": 1,
+                    }
+
+                prepared = self._run_array_task_sync(
+                    "Prepare Segmentation Session",
+                    "Converting labels off the UI thread...",
+                    prepare,
+                    cancellable=True,
+                )
+                if prepared is None:
+                    self.status.setText("Session import cancelled.")
+                    return
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed during session import; no data was installed.")
+                    return
+
+                unique_nonzero = list(prepared["present"])
+                if model_ref is not None:
+                    model_ref.set_labels(prepared["labels"], copy_data=False)
+                    if isinstance(segment_defs, list) and segment_defs:
                         try:
                             from ..segmentation_model import SegmentDef
-                            new_segments = {}
-                            for s in seg_defs:
+                            restored_segments = {}
+                            for definition in segment_defs:
                                 try:
-                                    lbl = int(s.get('label', 0))
+                                    label_id = int(definition.get("label", 0))
                                 except Exception:
                                     continue
-                                if lbl <= 0:
+                                if label_id <= 0:
                                     continue
-                                new_segments[lbl] = SegmentDef(
-                                    label=lbl,
-                                    name=str(s.get('name') or f'Segment {lbl}'),
-                                    color=str(s.get('color') or '#3DDC97'),
-                                    opacity=float(s.get('opacity', 0.35)),
-                                    visible=bool(s.get('visible', True)),
-                                    locked=bool(s.get('locked', False)),
-                                    category=str(s.get('category', 'General')),
-                                    note=str(s.get('note', '')),
-                                    algorithm_type=str(s.get('algorithm_type') or 'MANUAL'),
-                                    provenance=dict(s.get('provenance') or {}),
+                                restored_segments[label_id] = SegmentDef(
+                                    label=label_id,
+                                    name=str(definition.get("name") or f"Segment {label_id}"),
+                                    color=str(definition.get("color") or "#3DDC97"),
+                                    opacity=float(definition.get("opacity", 0.35)),
+                                    visible=bool(definition.get("visible", True)),
+                                    locked=bool(definition.get("locked", False)),
+                                    category=str(definition.get("category", "General")),
+                                    note=str(definition.get("note", "")),
+                                    algorithm_type=str(definition.get("algorithm_type") or "MANUAL"),
+                                    provenance=dict(definition.get("provenance") or {}),
                                 )
-                            if new_segments:
-                                self.seg_model.segments = new_segments
+                            if restored_segments:
+                                model_ref.segments = restored_segments
                         except Exception:
                             pass
-                    # ensure all labels have segment defs
-                    for vi in unique_nonzero:
-                        if vi not in self.seg_model.segments:
-                            from ..segmentation_model import SegmentDef
-                            palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                                       '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                            self.seg_model.segments[vi] = SegmentDef(label=vi, name=f"Segment {vi}", color=palette[(vi-1)%len(palette)])
-                    # active label
-                    try:
-                        active = int(meta.get('active_label', unique_nonzero[0] if unique_nonzero else 1))
-                    except Exception:
-                        active = unique_nonzero[0] if unique_nonzero else 1
-                    if active not in self.seg_model.segments and unique_nonzero:
-                        active = unique_nonzero[0]
-                    self.seg_model.active_label = active
-                    if self.seg_model.segments and self.seg_model.active_label not in self.seg_model.segments:
-                        self.seg_model.active_label = sorted(self.seg_model.segments.keys())[0]
+                    from ..segmentation_model import SegmentDef
+                    palette = [
+                        "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                        "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                    ]
+                    for label_id in unique_nonzero:
+                        if label_id not in model_ref.segments:
+                            model_ref.segments[label_id] = SegmentDef(
+                                label=label_id, name=f"Segment {label_id}",
+                                color=palette[(label_id - 1) % len(palette)],
+                            )
+                    model_ref.active_label = int(prepared["active"])
+                    if model_ref.segments and model_ref.active_label not in model_ref.segments:
+                        model_ref.active_label = sorted(model_ref.segments)[0]
+                    self.mask = prepared["mask"]
                     try:
                         self._sync_segment_combo()
                         self._sync_segment_style_fields()
                     except Exception:
                         pass
-                    # active mask for editing
-                    self.mask = self.seg_model.active_mask().astype(np.uint8)
                 else:
-                    # No segmentation model: fall back to binary mask.
-                    self.mask = (labels_arr > 0).astype(np.uint8)
+                    self.mask = prepared["mask"]
+
                 self._refresh_all()
                 self._update_stats()
                 self.maskChanged.emit(self.mask)
+                self._record_history_snapshot(history_snapshot)
                 self.status.setText(f"Session loaded: {path} (labels={unique_nonzero})")
 
-                # Geometry/orientation warning for session load.
                 warn_lines = []
                 try:
-                    saved_geom = meta.get('geometry') if isinstance(meta, dict) else None
-                    cur_geom = self._geometry_manifest_dict() or {}
-                    if isinstance(saved_geom, dict) and cur_geom:
+                    saved_geom = meta.get("geometry") if isinstance(meta, dict) else None
+                    current_geom = self._geometry_manifest_dict() or {}
+                    if isinstance(saved_geom, dict) and current_geom:
                         def _vclose(a, b, tol=1e-2):
                             try:
-                                return len(a) == len(b) and all(abs(float(x)-float(y)) <= tol for x, y in zip(a, b, strict=True))
+                                return len(a) == len(b) and all(
+                                    abs(float(x) - float(y)) <= tol
+                                    for x, y in zip(a, b, strict=True)
+                                )
                             except Exception:
                                 return False
                         for key, tol, label in [
-                            ('spacing_zyx_mm', 1e-2, 'Spacing (zyx mm)'),
-                            ('origin_xyz_mm', 1.0, 'Origin (xyz mm)'),
-                            ('direction_cosines', 1e-3, 'Direction cosines'),
+                            ("spacing_zyx_mm", 1e-2, "Spacing (zyx mm)"),
+                            ("origin_xyz_mm", 1.0, "Origin (xyz mm)"),
+                            ("direction_cosines", 1e-3, "Direction cosines"),
                         ]:
-                            sv = saved_geom.get(key)
-                            cv = cur_geom.get(key)
-                            if sv and cv and not _vclose(sv, cv, tol=tol):
-                                warn_lines.append(f"{label} differs from current volume (session {sv} vs volume {cv}).")
-                        s_uid = str(saved_geom.get('series_instance_uid') or '')
-                        c_uid = str(cur_geom.get('series_instance_uid') or '')
-                        if s_uid and c_uid and s_uid != c_uid:
-                            warn_lines.append("SeriesInstanceUID differs from current volume. Session may belong to a different series.")
+                            saved_value = saved_geom.get(key)
+                            current_value = current_geom.get(key)
+                            if saved_value and current_value and not _vclose(saved_value, current_value, tol):
+                                warn_lines.append(
+                                    f"{label} differs from current volume "
+                                    f"(session {saved_value} vs volume {current_value})."
+                                )
+                        saved_uid = str(saved_geom.get("series_instance_uid") or "")
+                        current_uid = str(current_geom.get("series_instance_uid") or "")
+                        if saved_uid and current_uid and saved_uid != current_uid:
+                            warn_lines.append(
+                                "SeriesInstanceUID differs from current volume. Session may belong to a different series."
+                            )
                     elif saved_geom is None:
                         warn_lines.append("Session has no geometry metadata; alignment could not be verified.")
                 except Exception:
                     pass
-
-                msg = f"Segmentation session loaded:\n{path}\n\nLabels: {unique_nonzero}"
+                message = f"Segmentation session loaded:\n{path}\n\nLabels: {unique_nonzero}"
                 if warn_lines:
-                    msg += "\n\nGeometry/orientation warnings:\n" + "\n".join(f"- {w}" for w in warn_lines)
-                notifications.information(self, "Session loaded", msg)
-            except Exception as e:
-                notifications.warning(self, "Load failed", str(e))
+                    message += "\n\nGeometry/orientation warnings:\n" + "\n".join(
+                        f"- {line}" for line in warn_lines
+                    )
+                notifications.information(self, "Session loaded", message)
+            except Exception as exc:
+                notifications.warning(self, "Load failed", str(exc))
 
         self._run_io_with_progress(
             "Load Segmentation Session", "Loading segmentation session...", work,
             on_done=done,
-            on_error=lambda msg: notifications.warning(self, "Load failed", str(msg)),
+            on_error=lambda message: notifications.warning(self, "Load failed", str(message)),
             max_value=100,
         )
 
@@ -5123,10 +7262,20 @@ class SegmentationDialog(QWidget):
                 # Try to map to current volume geometry when available.
                 try:
                     vol_shape = tuple(int(x) for x in (self.volume.shape if self.volume is not None else ()))
-                    vol_images = list(getattr(self, '_volume_images', []) or [])
+                    resampled_volume = bool(getattr(self._prepared_volume, "resampled", False))
+                    vol_images = list(
+                        (getattr(self, "_source_images", None) if resampled_volume else
+                         getattr(self, "_volume_images", None)) or []
+                    )
                     if len(vol_shape) == 3 and vol_images:
-                        if progress: progress(55, 100, "Mapping DICOM SEG frames to volume...")
-                        mapped = map_dicom_seg_to_volume(res, vol_images, vol_shape)  # type: ignore[arg-type]
+                        if progress: progress(55, 100, "Mapping DICOM SEG frames to patient-space volume...")
+                        mapped = map_dicom_seg_to_volume(
+                            res,
+                            vol_images,
+                            vol_shape,
+                            volume_geometry=self.geometry,
+                            allow_source_index_mapping=not resampled_volume,
+                        )  # type: ignore[arg-type]
                         mapping_report = mapped.get('report')
                         mapped_labels = mapped.get('labels')
                         # Only use mapped labels when mapping actually succeeded (prevents silent empty-mask import).
@@ -5138,7 +7287,9 @@ class SegmentationDialog(QWidget):
                     elif len(vol_shape) == 3 and (not vol_images):
                         # No source image list; try direct shape mapping
                         if progress: progress(55, 100, "Mapping DICOM SEG (no source image list; using shape heuristics)...")
-                        mapped = map_dicom_seg_to_volume(res, [], vol_shape)  # type: ignore[arg-type]
+                        mapped = map_dicom_seg_to_volume(
+                            res, [], vol_shape, volume_geometry=self.geometry
+                        )  # type: ignore[arg-type]
                         mapping_report = mapped.get('report')
                         mapped_labels = mapped.get('labels')
                         if mapped_labels is not None and isinstance(mapping_report, dict) and bool(mapping_report.get('mapped')):
@@ -5183,122 +7334,174 @@ class SegmentationDialog(QWidget):
                 mask = np.asarray(result.get("mask"))
                 if mask.ndim != 3:
                     raise ValueError(f"Expected 3D mask, got shape {mask.shape}")
-                if self.volume is not None and mask.shape != self.volume.shape:
-                    raise ValueError(f"Mask shape {mask.shape} does not match volume shape {self.volume.shape}")
-                existing = int((self.mask > 0).sum()) if self.mask is not None else 0
-                meta = result.get('meta', {}) if isinstance(result, dict) else {}
-                geom_warnings = []
-                try:
-                    geom_warnings = self._mask_import_geometry_warnings(meta, mask_shape=tuple(mask.shape), source_name=str(result.get('path') or ''))
-                except Exception:
-                    geom_warnings = []
-
-                msg = "Import mask and replace current mask?"
-                if existing > 0:
-                    msg = f"Current mask has {existing} labeled voxels. Replace it with imported mask?"
-                if geom_warnings:
-                    preview_warn = "\n".join(f"- {w}" for w in geom_warnings[:8])
-                    if len(geom_warnings) > 8:
-                        preview_warn += f"\n- ... ({len(geom_warnings)-8} more)"
-                    msg += "\n\nGeometry/orientation warnings:\n" + preview_warn
-                res = notifications.question(self, "Import mask", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-                if res != QMessageBox.StandardButton.Yes:
+                volume_ref = self.volume
+                if volume_ref is not None and mask.shape != volume_ref.shape:
+                    raise ValueError(
+                        f"Mask shape {mask.shape} does not match volume shape {volume_ref.shape}"
+                    )
+                mask_ref = self.mask
+                model_ref = self.seg_model
+                model_labels_ref = model_ref.labels if model_ref is not None else None
+                revision = self._segmentation_revision
+                existing = (
+                    self._count_nonzero_background(mask_ref, operation="Count current mask")
+                    if mask_ref is not None else 0
+                )
+                if existing is None:
                     return
-                self._push_history(full=True)
-                # Preserve multi-label masks (do not collapse to binary).
-                mask_arr = np.asarray(mask)
-                if mask_arr.dtype == np.bool_:
-                    labels_full = mask_arr.astype(np.uint16)
-                else:
-                    labels_full = np.clip(np.rint(mask_arr), 0, 65535).astype(np.uint16)
-                unique_nonzero = [int(v) for v in np.unique(labels_full) if int(v) != 0]
+                meta = result.get("meta", {}) if isinstance(result, dict) else {}
+                geometry_warnings = []
                 try:
-                    if self.seg_model is not None and len(unique_nonzero) > 1:
-                        # Multi-label import: load full labelmap into model
-                        self.seg_model.labels[:] = labels_full.astype(self.seg_model.labels.dtype)
-                        for vi in unique_nonzero:
-                            if vi not in self.seg_model.segments:
-                                from ..segmentation_model import SegmentDef
-                                palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                                           '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                                color = palette[(vi - 1) % len(palette)]
-                                self.seg_model.segments[vi] = SegmentDef(label=vi, name=f"Segment {vi}", color=color)
-                        self.seg_model.active_label = unique_nonzero[0]
-                        try:
-                            self._sync_segment_combo()
-                            self._sync_segment_style_fields()
-                        except Exception:
-                            pass
-                        # Set self.mask to active segment mask for editing
-                        self.mask = self.seg_model.active_mask().astype(np.uint8)
-                    elif self.seg_model is not None and len(unique_nonzero) == 1:
-                        val = unique_nonzero[0]
-                        # Preserve original label id in model so non-1 labels survive round-trip.
-                        if val not in self.seg_model.segments:
-                            from ..segmentation_model import SegmentDef
-                            palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                                       '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                            color = palette[(max(1, val) - 1) % len(palette)]
-                            self.seg_model.segments[val] = SegmentDef(label=val, name=f"Segment {val}", color=color)
-                        if val != 1:
-                            self.seg_model.active_label = val
-                            try:
-                                self._sync_segment_combo()
-                                self._sync_segment_style_fields()
-                            except Exception:
-                                pass
-                        # Load full labelmap into model then expose active mask for editing.
-                        self.seg_model.labels[:] = labels_full.astype(self.seg_model.labels.dtype)
-                        self.mask = self.seg_model.active_mask().astype(np.uint8)
-                    else:
-                        # Empty mask (or no model): clear labels for replace semantics.
-                        self.mask = (labels_full > 0).astype(np.uint8)
-                        if self.seg_model is not None:
-                            try:
-                                self.seg_model.labels[:] = 0
-                            except Exception:
-                                pass
-                        self._sync_mask_to_model()
+                    geometry_warnings = self._mask_import_geometry_warnings(
+                        meta, mask_shape=tuple(mask.shape),
+                        source_name=str(result.get("path") or ""),
+                    )
                 except Exception:
+                    geometry_warnings = []
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed while preparing mask import; please retry.")
+                    return
+
+                message = "Import mask and replace current mask?"
+                if existing > 0:
+                    message = f"Current mask has {existing} labeled voxels. Replace it with imported mask?"
+                if geometry_warnings:
+                    warning_preview = "\n".join(f"- {line}" for line in geometry_warnings[:8])
+                    if len(geometry_warnings) > 8:
+                        warning_preview += f"\n- ... ({len(geometry_warnings) - 8} more)"
+                    message += "\n\nGeometry/orientation warnings:\n" + warning_preview
+                confirmed = notifications.question(
+                    self, "Import mask", message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if confirmed != QMessageBox.StandardButton.Yes:
+                    return
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed during confirmation; mask was not imported.")
+                    return
+                history_snapshot = self._capture_edit_history(full=True)
+                if history_snapshot is None or history_snapshot.get("_revision") != revision:
+                    self.status.setText("Segmentation changed while preparing undo; mask was not imported.")
+                    return
+                target_shape = tuple(mask.shape)
+                target_dtype = model_labels_ref.dtype if model_labels_ref is not None else np.dtype(np.uint16)
+                active_before = int(getattr(model_ref, "active_label", 1)) if model_ref is not None else 1
+
+                def prepare_import(progress=None):
+                    source = np.asarray(mask)
+                    labels_full = np.empty(target_shape, dtype=np.uint16)
+                    elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+                    total = max(1, (int(source.size) + elements - 1) // elements)
+                    present = set()
+                    for index, offset in enumerate(range(0, int(source.size), elements), start=1):
+                        stop = min(int(source.size), offset + elements)
+                        source_block = source.flat[offset:stop]
+                        if source.dtype == np.bool_:
+                            values = source_block.astype(np.uint16)
+                        elif source.dtype.kind in "iu":
+                            values = np.clip(source_block, 0, 65535).astype(np.uint16)
+                        else:
+                            rounded = np.rint(source_block.astype(np.float64, copy=False))
+                            rounded = np.nan_to_num(
+                                rounded, nan=0.0, posinf=65535.0, neginf=0.0
+                            )
+                            values = np.clip(rounded, 0.0, 65535.0).astype(np.uint16)
+                        labels_full.flat[offset:stop] = values
+                        present.update(int(value) for value in np.unique(values) if int(value) != 0)
+                        if progress:
+                            progress(index, total, f"Preparing imported labels ({index}/{total})...")
+                    present = tuple(sorted(present))
+                    if model_ref is not None:
+                        model_labels = labels_full.astype(target_dtype, copy=False)
+                        if len(present) > 1:
+                            active = int(present[0])
+                        elif len(present) == 1 and int(present[0]) != 1:
+                            active = int(present[0])
+                        else:
+                            active = active_before
+                        display_mask = _label_mask_background(
+                            model_labels, active, progress, description="imported active segment"
+                        )
+                        report_labels = model_labels
+                    else:
+                        model_labels = None
+                        active = 1
+                        display_mask = (labels_full > 0).astype(np.uint8)
+                        report_labels = display_mask
+                    summary = _summarize_label_volume_background(report_labels, progress)
+                    return {
+                        "model_labels": model_labels,
+                        "display_mask": display_mask,
+                        "active": active,
+                        "present": present,
+                        "summary": summary,
+                    }
+
+                prepared = self._run_array_task_sync(
+                    "Prepare Mask Import", "Converting imported mask off the UI thread...",
+                    prepare_import, cancellable=True,
+                )
+                if prepared is None:
+                    self.status.setText("Mask import cancelled.")
+                    return
+                if (revision != self._segmentation_revision or self.mask is not mask_ref
+                        or self.seg_model is not model_ref
+                        or (model_ref is not None and model_ref.labels is not model_labels_ref)
+                        or self.volume is not volume_ref):
+                    self.status.setText("Segmentation changed during mask import; no data was installed.")
+                    return
+
+                unique_nonzero = list(prepared["present"])
+                if model_ref is not None:
+                    model_ref.set_labels(prepared["model_labels"], copy_data=False)
+                    from ..segmentation_model import SegmentDef
+                    palette = [
+                        "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                        "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                    ]
+                    for value in unique_nonzero:
+                        if value not in model_ref.segments:
+                            model_ref.segments[value] = SegmentDef(
+                                label=value, name=f"Segment {value}",
+                                color=palette[(value - 1) % len(palette)],
+                            )
+                    model_ref.active_label = int(prepared["active"])
+                    self.mask = prepared["display_mask"]
                     try:
-                        self._sync_mask_to_model()
+                        self._sync_segment_combo()
+                        self._sync_segment_style_fields()
                     except Exception:
                         pass
+                else:
+                    self.mask = prepared["display_mask"]
+
                 self._refresh_all()
                 self._update_stats()
                 self.maskChanged.emit(self.mask)
-                # DICOM SEG import: carry segment names and algorithm provenance
-                # (MANUAL/SEMIAUTOMATIC/AUTOMATIC) from the SEG's SegmentSequence
-                # over to the imported segments so re-export preserves them.
-                try:
-                    self._apply_imported_seg_metadata(meta)
-                except Exception:
-                    pass
-                # Report from full model labels when available (multi-label safe).
-                report_labels = None
-                try:
-                    if self.seg_model is not None:
-                        report_labels = np.asarray(self.seg_model.labels)
-                except Exception:
-                    report_labels = None
-                if report_labels is None:
-                    report_labels = np.asarray(self.mask)
-                nvox = int((report_labels > 0).sum())
-                labels = [int(v) for v in np.unique(report_labels) if int(v) != 0]
-                self.status.setText(f"Imported mask: {path} ({nvox} voxels, labels={labels})")
+                self._apply_imported_seg_metadata(meta)
+                self._record_history_snapshot(history_snapshot)
+                summary = prepared["summary"]
+                nvox = int(summary["count"])
+                labels_report = list(summary["labels"])
+                self.status.setText(f"Imported mask: {path} ({nvox} voxels, labels={labels_report})")
 
-                # Build import report (includes DICOM SEG mapping report when present).
                 report_lines = [
                     f"Imported mask: {path}",
                     f"Voxels: {nvox}",
-                    f"Labels: {labels}",
+                    f"Labels: {labels_report}",
                     f"Shape: {tuple(mask.shape)}",
                 ]
-                mapping_report = meta.get('mapping_report') if isinstance(meta, dict) else None
+                mapping_report = meta.get("mapping_report") if isinstance(meta, dict) else None
                 if isinstance(mapping_report, dict):
                     report_lines += [
-                        "",
-                        "DICOM SEG mapping report:",
+                        "", "DICOM SEG mapping report:",
                         f"  mapped: {mapping_report.get('mapped')}",
                         f"  mapping_mode: {mapping_report.get('mapping_mode')}",
                         f"  frames_total: {mapping_report.get('frames_total')}",
@@ -5307,35 +7510,39 @@ class SegmentationDialog(QWidget):
                         f"  sop_matches: {mapping_report.get('sop_matches')}",
                         f"  position_matches: {mapping_report.get('position_matches')}",
                     ]
-                    segs = mapping_report.get('segments') or []
-                    if segs:
+                    segment_items = mapping_report.get("segments") or []
+                    if segment_items:
                         report_lines.append("  segments:")
-                        for s in segs[:30]:
-                            if isinstance(s, dict):
-                                report_lines.append(f"    - [{s.get('segment_number')}] {s.get('segment_label')}")
-                    unmapped = mapping_report.get('unmapped_frame_indices') or []
+                        for item in segment_items[:30]:
+                            if isinstance(item, dict):
+                                report_lines.append(
+                                    f"    - [{item.get('segment_number')}] {item.get('segment_label')}"
+                                )
+                    unmapped = mapping_report.get("unmapped_frame_indices") or []
                     if unmapped:
                         report_lines.append(f"  unmapped_frame_indices(sample): {list(unmapped)[:20]}")
-                    for w in (mapping_report.get('warnings') or []):
-                        report_lines.append(f"  warning: {w}")
-                if geom_warnings:
+                    for warning in (mapping_report.get("warnings") or []):
+                        report_lines.append(f"  warning: {warning}")
+                if geometry_warnings:
                     report_lines += ["", "Geometry/orientation warnings:"]
-                    for w in geom_warnings:
-                        report_lines.append(f"  - {w}")
+                    report_lines.extend(f"  - {warning}" for warning in geometry_warnings)
 
                 box = QMessageBox(self)
                 box.setWindowTitle("Import complete")
                 box.setIcon(QMessageBox.Icon.Information)
-                box.setText(f"Imported mask:\n{path}\n\nVoxels: {nvox}\nLabels: {labels}")
-                if geom_warnings or isinstance(mapping_report, dict):
+                box.setText(
+                    f"Imported mask:\n{path}\n\nVoxels: {nvox}\nLabels: {labels_report}"
+                )
+                if geometry_warnings or isinstance(mapping_report, dict):
                     box.setInformativeText(
-                        ("Geometry/orientation warnings were detected. See details." if geom_warnings else "DICOM SEG mapping report available in details.")
+                        "Geometry/orientation warnings were detected. See details."
+                        if geometry_warnings else "DICOM SEG mapping report available in details."
                     )
                     box.setDetailedText("\n".join(report_lines))
                 notifications.attach_copy_button(box)
                 box.exec()
-            except Exception as e:
-                notifications.warning(self, "Import failed", str(e))
+            except Exception as exc:
+                notifications.warning(self, "Import failed", str(exc))
 
         self._run_io_with_progress(
             "Import Mask", f"Importing mask: {p.name}...", work,
@@ -5349,44 +7556,79 @@ class SegmentationDialog(QWidget):
         try:
             from ..ai.volume_export import build_geometry_manifest
             vol = self.volume if self.volume is not None else np.zeros((1,1,1), dtype=np.uint8)
-            return build_geometry_manifest(list(self.images or []), vol, getattr(self, 'geometry', None))
+            source_images = list(getattr(self, "_source_images", None) or self.images or [])
+            return build_geometry_manifest(source_images, vol, getattr(self, 'geometry', None))
         except Exception:
             return {}
 
-    def _write_export_sidecar(self, export_path: str, *, kind: str, extra: dict | None = None) -> str | None:
+    def _segment_sidecar_metadata(self) -> dict[int, dict]:
+        """Return small immutable segment descriptors for async export callbacks."""
+        result = {}
+        try:
+            for label, segment in (getattr(self.seg_model, "segments", {}) or {}).items():
+                result[int(label)] = {
+                    "name": str(getattr(segment, "name", f"Segment {label}")),
+                    "color": getattr(segment, "color", None),
+                    "visible": bool(getattr(segment, "visible", True)),
+                    "locked": bool(getattr(segment, "locked", False)),
+                }
+        except Exception:
+            return {}
+        return result
+
+    def _write_export_sidecar(
+        self,
+        export_path: str,
+        *,
+        kind: str,
+        extra: dict | None = None,
+        label_counts: list[tuple[int, int]] | None = None,
+        segment_metadata: dict[int, dict] | None = None,
+    ) -> str | None:
         try:
             from datetime import datetime
             p = Path(export_path)
-            labels = None
-            if self.seg_model is not None:
-                try:
-                    labels = np.asarray(self.seg_model.labels)
-                except Exception:
-                    labels = None
-            if labels is None and self.mask is not None:
-                labels = np.where(np.asarray(self.mask) > 0, 1, 0).astype(np.uint8)
+            if label_counts is None:
+                # The sidecar is written from a GUI-thread completion callback;
+                # never fall back to scanning a full-volume label array here.
+                logging.getLogger("medview.segmentation").warning(
+                    "Skipping export sidecar for %s because worker label counts were not supplied",
+                    p,
+                )
+                return None
             per_label = []
             total = 0
-            if labels is not None:
-                try:
-                    unique, counts = np.unique(labels, return_counts=True)
-                    for v, c in zip(unique.tolist(), counts.tolist(), strict=True):
-                        vi = int(v); ci = int(c)
-                        if vi == 0:
-                            continue
-                        total += ci
-                        seg = self.seg_model.segments.get(vi) if (self.seg_model is not None and hasattr(self.seg_model, 'segments')) else None
-                        entry = {
-                            "label": vi,
-                            "name": getattr(seg, 'name', f'Segment {vi}') if seg is not None else f'Segment {vi}',
-                            "color": getattr(seg, 'color', None) if seg is not None else None,
-                            "visible": bool(getattr(seg, 'visible', True)) if seg is not None else True,
-                            "locked": bool(getattr(seg, 'locked', False)) if seg is not None else False,
-                            "voxel_count": ci,
-                        }
-                        per_label.append(entry)
-                except Exception:
-                    pass
+            for vi, ci in label_counts:
+                vi, ci = int(vi), int(ci)
+                if vi == 0:
+                    continue
+                total += ci
+                if segment_metadata is not None:
+                    segment = segment_metadata.get(vi)
+                    segment = segment if isinstance(segment, dict) else {}
+                    name = segment.get("name", f"Segment {vi}")
+                    color = segment.get("color")
+                    visible = bool(segment.get("visible", True))
+                    locked = bool(segment.get("locked", False))
+                else:
+                    segment = (
+                        self.seg_model.segments.get(vi)
+                        if self.seg_model is not None and hasattr(self.seg_model, "segments")
+                        else None
+                    )
+                    name = getattr(segment, "name", f"Segment {vi}") if segment is not None else f"Segment {vi}"
+                    color = getattr(segment, "color", None) if segment is not None else None
+                    visible = bool(getattr(segment, "visible", True)) if segment is not None else True
+                    locked = bool(getattr(segment, "locked", False)) if segment is not None else False
+                entry = {
+                    "label": vi,
+                    "name": name,
+                    "color": color,
+                    "visible": visible,
+                    "locked": locked,
+                    "voxel_count": ci,
+                }
+                per_label.append(entry)
             geom = {}
             try:
                 geom = self._geometry_manifest_dict() or {}
@@ -5513,89 +7755,167 @@ class SegmentationDialog(QWidget):
     def _smooth_mask(self):
         if self.mask is None or not _SKIMAGE_OK:
             return
-        self._push_history()
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
         try:
             from scipy import ndimage as _ndi
-            m = self.mask.astype(np.float32)
-            m = _ndi.gaussian_filter(m, sigma=1.0)
-            self.mask = (m > 0.5).astype(np.uint8)
-            self._mark_segment_tool('Smooth mask', family='AdaptiveFiltering')
+        except Exception as exc:
+            self.status.setText(f"Smooth failed: {exc}")
+            return
+
+        def transform(arrays, progress=None):
+            if progress:
+                progress(0, 0, "Smoothing segmentation mask...")
+            smoothed = _ndi.gaussian_filter(arrays["mask"].astype(np.float32), sigma=1.0)
+            result = (smoothed > 0.5).astype(np.uint8)
+            if progress:
+                progress(1, 1, "Smoothed mask ready.")
+            return result
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool("Smooth mask", family="AdaptiveFiltering")
             self.status.setText("Mask smoothed.")
-        except Exception as e:
-            self.status.setText(f"Smooth failed: {e}")
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            {"mask": self.mask}, transform, apply_result,
+            operation="Smooth mask", history_snapshot=history_snapshot,
+        )
 
     def _propagate_slices_n(self):
-        # Propagate the current axial slice's active-label mask to N slices above/below (with preview/confirmation).
+        """Preview and propagate the active slice using worker-side array work."""
         if self.volume is None:
             notifications.information(self, "No volume", "Load a volume first.")
             return
         if self.mask is None:
             notifications.information(self, "No mask", "No mask to propagate.")
             return
-        n = int(self.propagate_n_spin.value()) if hasattr(self, 'propagate_n_spin') else 1
-        z = int(self.axial.slider.value()) if hasattr(self, 'axial') else 0
-        zdim = int(self.volume.shape[0])
+        n = int(self.propagate_n_spin.value()) if hasattr(self, "propagate_n_spin") else 1
+        z = int(self.axial.slider.value()) if hasattr(self, "axial") else 0
+        model_ref = self.seg_model
+        volume_ref = self.volume
+        mask_ref = self.mask
+        zdim = int(volume_ref.shape[0])
         if z < 0 or z >= zdim:
             return
-        # Source slice: use active label when available, else any nonzero.
         active_label = 1
-        if self.seg_model is not None:
+        if model_ref is not None:
             try:
-                active_label = int(getattr(self.seg_model, 'active_label', 1) or 1)
+                active_label = int(getattr(model_ref, "active_label", 1) or 1)
             except Exception:
                 active_label = 1
-        # Prefer the full labels volume as source of truth.
         source_labels = None
         try:
-            if self.seg_model is not None:
-                full = self.seg_model.labels
-                if full is not None and full.shape == self.volume.shape:
-                    source_labels = np.asarray(full)
+            if (model_ref is not None and model_ref.labels is not None
+                    and model_ref.labels.shape == volume_ref.shape):
+                source_labels = np.asarray(model_ref.labels)
         except Exception:
             source_labels = None
-        if source_labels is None:
-            source_labels = np.where(np.asarray(self.mask) > 0, active_label, 0).astype(np.int32)
-
-        src2d = (source_labels[z] == active_label)
-        src_count = int(src2d.sum())
-        if src_count <= 0:
-            notifications.information(self, "Nothing to propagate", f"Current axial slice (z={z}) has no voxels for active label {active_label}.")
-            return
-
+        labels_ref = source_labels
+        source_mask = mask_ref
+        revision = self._segmentation_revision
         targets = [i for i in range(max(0, z - n), min(zdim, z + n + 1)) if i != z]
         if not targets:
             notifications.information(self, "No target slices", "No slices in range to propagate to.")
             return
+        protect = bool(
+            getattr(self, "protect_other_labels_chk", None) is not None
+            and self.protect_other_labels_chk.isChecked()
+        )
 
-        protect = bool(getattr(self, 'chk_protect_other_labels', None) is not None and self.chk_protect_other_labels.isChecked())
-        # Preview summary.
-        will_fill = 0
-        will_overwrite_other = 0
-        will_keep = 0
-        already_same = 0
-        per_slice = []
-        for zi in targets:
-            tgt = source_labels[zi]
-            can_fill = src2d & (tgt == 0)
-            same = src2d & (tgt == active_label)
-            other = src2d & (tgt != 0) & (tgt != active_label)
-            if protect:
-                write = can_fill
-                blocked = other
+        def preview_work(progress=None):
+            if source_labels is not None:
+                source_slice = lambda index: source_labels[index]
+                src2d = np.asarray(source_slice(z) == active_label, dtype=bool).copy()
             else:
-                write = src2d & (tgt != active_label)
-                blocked = np.zeros_like(src2d, dtype=bool)
-            will_fill += int(write.sum())
-            will_overwrite_other += int((other & (~blocked)).sum())
-            will_keep += int(blocked.sum())
-            already_same += int(same.sum())
-            per_slice.append((zi, int(write.sum()), int(blocked.sum())))
+                source_slice = lambda index: source_mask[index]
+                src2d = np.asarray(source_slice(z) > 0, dtype=bool).copy()
+            src_count = int(np.count_nonzero(src2d))
+            if src_count <= 0:
+                return {"src2d": src2d, "src_count": 0, "will_fill": 0,
+                        "will_overwrite_other": 0, "will_keep": 0,
+                        "already_same": 0, "per_slice": []}
+            will_fill = will_overwrite_other = will_keep = already_same = 0
+            per_slice = []
+            for index, zi in enumerate(targets, start=1):
+                tgt_raw = source_slice(zi)
+                if source_labels is None:
+                    tgt_active = np.asarray(tgt_raw) > 0
+                    can_fill = src2d & (~tgt_active)
+                    same = src2d & tgt_active
+                    other = np.zeros_like(src2d, dtype=bool)
+                else:
+                    tgt = np.asarray(tgt_raw)
+                    can_fill = src2d & (tgt == 0)
+                    same = src2d & (tgt == active_label)
+                    other = src2d & (tgt != 0) & (tgt != active_label)
+                if protect:
+                    write = can_fill
+                    blocked = other
+                else:
+                    write = src2d & (~same)
+                    blocked = np.zeros_like(src2d, dtype=bool)
+                write_count = int(np.count_nonzero(write))
+                blocked_count = int(np.count_nonzero(blocked))
+                will_fill += write_count
+                will_overwrite_other += int(np.count_nonzero(other & (~blocked)))
+                will_keep += blocked_count
+                already_same += int(np.count_nonzero(same))
+                per_slice.append((zi, write_count, blocked_count))
+                if progress:
+                    progress(index, len(targets), f"Previewing propagation to slice {index}/{len(targets)}...")
+            return {
+                "src2d": src2d, "src_count": src_count,
+                "will_fill": will_fill, "will_overwrite_other": will_overwrite_other,
+                "will_keep": will_keep, "already_same": already_same,
+                "per_slice": per_slice,
+            }
 
-        # Build compact preview text.
-        changed_slices = [(zi, w, b) for (zi, w, b) in per_slice if w > 0 or b > 0]
+        try:
+            preview = self._run_array_task_sync(
+                "Preview Slice Propagation",
+                "Calculating propagation preview off the UI thread...",
+                preview_work,
+                cancellable=True,
+            )
+        except Exception as exc:
+            self.status.setText(f"Propagation preview failed: {exc}")
+            return
+        if preview is None:
+            self.status.setText("Propagation preview cancelled.")
+            return
+
+        def preview_is_current():
+            return (
+                self._segmentation_revision == revision
+                and self.seg_model is model_ref
+                and self.volume is volume_ref
+                and self.mask is mask_ref
+                and (model_ref is None or model_ref.labels is labels_ref)
+            )
+
+        if not preview_is_current():
+            self.status.setText("Segmentation changed during propagation preview; please retry.")
+            return
+        if preview["src_count"] <= 0:
+            notifications.information(
+                self, "Nothing to propagate",
+                f"Current axial slice (z={z}) has no voxels for active label {active_label}.",
+            )
+            return
+        will_fill = preview["will_fill"]
+        will_overwrite_other = preview["will_overwrite_other"]
+        will_keep = preview["will_keep"]
+        already_same = preview["already_same"]
+        per_slice = preview["per_slice"]
+        src2d = preview["src2d"]
+        changed_slices = [(zi, written, blocked) for zi, written, blocked in per_slice
+                          if written > 0 or blocked > 0]
         lines = [
-            f"Source: axial slice z={z} (label {active_label}, {src_count} voxels)",
+            f"Source: axial slice z={z} (label {active_label}, {preview['src_count']} voxels)",
             f"Range: z={max(0, z-n)}..{min(zdim-1, z+n)} (N={n}, {len(targets)} target slices)",
             f"Protect other labels: {'ON' if protect else 'OFF'}",
             "",
@@ -5606,21 +7926,16 @@ class SegmentationDialog(QWidget):
             "",
             "Per-slice (changed only):",
         ]
-        # show up to 20 slices
-        shown = 0
-        for zi, w, b in changed_slices:
-            if shown >= 20:
-                lines.append(f"  ... ({len(changed_slices)-shown} more slices)")
-                break
-            note = f"z={zi}: write {w}"
-            if b:
-                note += f", blocked {b}"
+        for shown, (zi, written, blocked) in enumerate(changed_slices[:20]):
+            note = f"z={zi}: write {written}"
+            if blocked:
+                note += f", blocked {blocked}"
             lines.append("  " + note)
-            shown += 1
+        if len(changed_slices) > 20:
+            lines.append(f"  ... ({len(changed_slices) - 20} more slices)")
         if not changed_slices:
             lines.append("  (no changes needed)")
-        lines.append("")
-        lines.append("Apply propagation?")
+        lines.extend(("", "Apply propagation?"))
 
         msg = QMessageBox(self)
         msg.setWindowTitle("Propagate preview")
@@ -5629,123 +7944,193 @@ class SegmentationDialog(QWidget):
         msg.setDetailedText("\n".join(lines))
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
-        # also put summary in informative text (short)
         msg.setInformativeText(
-            f"Will write {will_fill} voxels across {len([x for x in changed_slices if x[1]>0])} slices. "
+            f"Will write {will_fill} voxels across {len([item for item in changed_slices if item[1] > 0])} slices. "
             f"Blocked by protection: {will_keep}. Overwrites other labels: {will_overwrite_other}."
         )
         notifications.attach_copy_button(msg)
         if msg.exec() != QMessageBox.StandardButton.Yes:
             self.status.setText("Propagation cancelled.")
             return
+        if not preview_is_current():
+            self.status.setText("Segmentation changed during confirmation; propagation was not started.")
+            return
         if will_fill <= 0:
             self.status.setText("Propagation: nothing to write (all target voxels already set or protected).")
             return
 
-        self._push_history(full=True)
-        try:
-            # Work on full label volume when available.
-            if self.seg_model is not None:
-                labels = np.asarray(self.seg_model.labels).copy()
-                if labels.shape != self.volume.shape:
-                    raise ValueError("Segmentation model labels shape mismatch.")
-            else:
-                labels = np.where(np.asarray(self.mask) > 0, active_label, 0).astype(np.int32)
+        history_snapshot = self._capture_edit_history(full=source_labels is not None)
+        if history_snapshot is None or history_snapshot.get("_revision") != revision:
+            self.status.setText("Segmentation changed while preparing undo; propagation was not started.")
+            return
+        use_model_labels = source_labels is not None
+        source_arrays = {"labels": source_labels} if use_model_labels else {"mask": source_mask}
 
+        def transform(arrays, progress=None):
+            if use_model_labels:
+                labels = arrays["labels"]
+            else:
+                labels = _labels_from_mask_background(
+                    arrays["mask"], active_label, progress, description="propagation label volume"
+                )
             written = 0
-            for zi in targets:
-                tgt = labels[zi]
+            for index, zi in enumerate(targets, start=1):
+                target = labels[zi]
                 if protect:
-                    write_mask = src2d & (tgt == 0)
+                    write_mask = src2d & (target == 0)
                 else:
-                    write_mask = src2d & (tgt != active_label)
+                    write_mask = src2d & (target != active_label)
                 if np.any(write_mask):
-                    slice_copy = tgt.copy()
-                    slice_copy[write_mask] = active_label
-                    labels[zi] = slice_copy
-                    written += int(write_mask.sum())
+                    target[write_mask] = active_label
+                    written += int(np.count_nonzero(write_mask))
+                if progress:
+                    progress(index, len(targets), f"Propagating slice {index}/{len(targets)}...")
+            active_mask = _label_mask_background(labels, active_label, progress)
+            return labels, active_mask, written
 
-            # Commit back.
-            if self.seg_model is not None:
-                self.seg_model.set_labels(labels)
-                self._mask_from_model_labels(active_label=active_label)
-            else:
-                self.mask = (labels == active_label).astype(np.uint8)
+        def apply_result(result):
+            labels_result, active_mask, written = result
+            if use_model_labels and self.seg_model is model_ref:
+                model_ref.set_labels(labels_result, copy_data=False)
+                model_ref.active_label = active_label
+            self.mask = active_mask
             self._update_stats(); self._refresh_all(); self._sync_segment_table()
-            try:
-                self.maskChanged.emit(self.mask)
-            except Exception:
-                pass
-            self._mark_segment_tool('Slice propagation', family='MorphologicalOperations',
-                                    parameters={'from_z': int(z), 'n_slices': int(n), 'label': int(active_label)})
-            self.status.setText(f"Propagated label {active_label} from z={z} to ±{n} slices ({written} voxels written).")
-        except Exception as e:
-            notifications.warning(self, "Propagation failed", str(e))
+            self.maskChanged.emit(self.mask)
+            self._mark_segment_tool(
+                "Slice propagation", family="MorphologicalOperations",
+                parameters={"from_z": int(z), "n_slices": int(n), "label": int(active_label)},
+            )
+            self.status.setText(
+                f"Propagated label {active_label} from z={z} to ±{n} slices ({written} voxels written)."
+            )
+            return True
+
+        self._run_segmentation_array_transform(
+            source_arrays, transform, apply_result,
+            operation="Propagate slices", history_snapshot=history_snapshot,
+            expected_revision=revision, current_check=preview_is_current,
+        )
 
     def _interpolate_slices(self):
-        # Interpolate label mask between segmented slices. Uses N as max gap size; shows preview before applying.
-        if self.mask is None or not _SKIMAGE_OK:
+        """Preview and interpolate active-label slices using worker computations."""
+        if self.mask is None or not _SKIMAGE_OK or self.volume is None:
             return
-        if self.volume is None:
-            return
-        nmax = int(self.propagate_n_spin.value()) if hasattr(self, 'propagate_n_spin') else 9999
+        nmax = int(self.propagate_n_spin.value()) if hasattr(self, "propagate_n_spin") else 9999
+        model_ref = self.seg_model
+        volume_ref = self.volume
+        mask_ref = self.mask
         active_label = 1
-        if self.seg_model is not None:
+        if model_ref is not None:
             try:
-                active_label = int(getattr(self.seg_model, 'active_label', 1) or 1)
+                active_label = int(getattr(model_ref, "active_label", 1) or 1)
             except Exception:
                 active_label = 1
-
-        # Source labels (prefer model)
         source_labels = None
         try:
-            if self.seg_model is not None:
-                full = self.seg_model.labels
-                if full is not None and full.shape == self.volume.shape:
-                    source_labels = np.asarray(full)
+            if (model_ref is not None and model_ref.labels is not None
+                    and model_ref.labels.shape == volume_ref.shape):
+                source_labels = np.asarray(model_ref.labels)
         except Exception:
             source_labels = None
-        if source_labels is None:
-            source_labels = np.where(np.asarray(self.mask) > 0, active_label, 0).astype(np.int32)
+        labels_ref = source_labels
+        source_mask = mask_ref
+        revision = self._segmentation_revision
+        protect = bool(
+            getattr(self, "protect_other_labels_chk", None) is not None
+            and self.protect_other_labels_chk.isChecked()
+        )
 
-        m = (source_labels == active_label)
-        z_indices = [i for i in range(m.shape[0]) if m[i].any()]
+        def preview_work(progress=None):
+            def active_slice(index):
+                if source_labels is not None:
+                    return np.asarray(source_labels[index] == active_label)
+                return np.asarray(source_mask[index]) > 0
+
+            z_indices = []
+            zdim = int(volume_ref.shape[0])
+            for index in range(zdim):
+                if np.any(active_slice(index)):
+                    z_indices.append(index)
+                if progress and (index % 4 == 0 or index + 1 == zdim):
+                    progress(index + 1, max(1, zdim), f"Finding segmented slices ({index + 1}/{zdim})...")
+            if len(z_indices) < 2:
+                return {"z_indices": z_indices, "gaps": [], "total_fill": 0}
+
+            gaps = []
+            total_fill = 0
+            eligible_gaps = list(zip(z_indices[:-1], z_indices[1:], strict=True))
+            work_slices = sum(max(0, b - a - 1) for a, b in eligible_gaps if b - a - 1 <= nmax)
+            completed = 0
+            for a, b in eligible_gaps:
+                gap = b - a - 1
+                if gap <= 0:
+                    continue
+                if gap > nmax:
+                    gaps.append((a, b, gap, 0, 0, True))
+                    continue
+                da = np.asarray(active_slice(a), dtype=np.float32)
+                db = np.asarray(active_slice(b), dtype=np.float32)
+                fill_count = 0
+                blocked_count = 0
+                for z_index in range(a + 1, b):
+                    t = (z_index - a) / float(b - a)
+                    interp = ((1.0 - t) * da + t * db) > 0.5
+                    if source_labels is not None:
+                        target = np.asarray(source_labels[z_index])
+                        if protect:
+                            write = interp & (target == 0)
+                            blocked = interp & (target != 0) & (target != active_label)
+                        else:
+                            write = interp & (target != active_label)
+                            blocked = np.zeros_like(interp, dtype=bool)
+                    else:
+                        target_active = np.asarray(source_mask[z_index]) > 0
+                        write = interp & (~target_active)
+                        blocked = np.zeros_like(interp, dtype=bool)
+                    fill_count += int(np.count_nonzero(write))
+                    blocked_count += int(np.count_nonzero(blocked))
+                    completed += 1
+                    if progress:
+                        progress(completed, max(1, work_slices),
+                                 f"Previewing interpolation slice {completed}/{work_slices}...")
+                gaps.append((a, b, gap, fill_count, blocked_count, False))
+                total_fill += fill_count
+            return {"z_indices": z_indices, "gaps": gaps, "total_fill": total_fill}
+
+        try:
+            preview = self._run_array_task_sync(
+                "Preview Slice Interpolation",
+                "Calculating interpolation preview off the UI thread...",
+                preview_work,
+                cancellable=True,
+            )
+        except Exception as exc:
+            self.status.setText(f"Interpolation preview failed: {exc}")
+            return
+        if preview is None:
+            self.status.setText("Interpolation preview cancelled.")
+            return
+
+        def preview_is_current():
+            return (
+                self._segmentation_revision == revision
+                and self.seg_model is model_ref
+                and self.volume is volume_ref
+                and self.mask is mask_ref
+                and (model_ref is None or model_ref.labels is labels_ref)
+            )
+
+        if not preview_is_current():
+            self.status.setText("Segmentation changed during interpolation preview; please retry.")
+            return
+        z_indices = preview["z_indices"]
         if len(z_indices) < 2:
             self.status.setText("Interpolation needs at least 2 segmented slices for the active label.")
             return
-
-        # Preview: compute which gaps/slices would be filled.
-        gaps = []
-        total_fill_vox = 0
-        protect = bool(getattr(self, 'chk_protect_other_labels', None) is not None and self.chk_protect_other_labels.isChecked())
-        # dry run
-        for a, b in zip(z_indices[:-1], z_indices[1:], strict=True):
-            gap = b - a - 1
-            if gap <= 0:
-                continue
-            if gap > nmax:
-                gaps.append((a, b, gap, 0, 0, True))
-                continue
-            fill_count = 0
-            blocked = 0
-            for z in range(a + 1, b):
-                t = (z - a) / float(b - a)
-                da = m[a].astype(np.float32)
-                db = m[b].astype(np.float32)
-                blend = (1 - t) * da + t * db
-                interp = blend > 0.5
-                tgt = source_labels[z]
-                if protect:
-                    write = interp & (tgt == 0)
-                    blocked += int((interp & (tgt != 0) & (tgt != active_label)).sum())
-                else:
-                    write = interp & (tgt != active_label)
-                fill_count += int(write.sum())
-            gaps.append((a, b, gap, fill_count, blocked, False))
-            total_fill_vox += fill_count
-
-        eligible = [g for g in gaps if not g[5] and (g[3] > 0 or g[4] > 0)]
-        skipped = [g for g in gaps if g[5]]
+        gaps = preview["gaps"]
+        total_fill_vox = int(preview["total_fill"])
+        eligible = [gap for gap in gaps if not gap[5] and (gap[3] > 0 or gap[4] > 0)]
+        skipped = [gap for gap in gaps if gap[5]]
         lines = [
             f"Active label: {active_label}",
             f"Segmented slices (label): {len(z_indices)}  (range z={z_indices[0]}..{z_indices[-1]})",
@@ -5758,16 +8143,12 @@ class SegmentationDialog(QWidget):
             "",
             "Gap preview (a -> b : gap slices, voxels to write, blocked):",
         ]
-        shown = 0
-        for a, b, gap, fill_count, blocked, too_big in gaps:
-            if shown >= 25:
-                lines.append(f"  ... ({len(gaps)-shown} more gaps)")
-                break
+        for shown, (a, b, gap, fill_count, blocked, too_big) in enumerate(gaps[:25]):
             tag = "SKIP>N" if too_big else "ok"
             lines.append(f"  z={a} -> z={b}  gap={gap}  write={fill_count}  blocked={blocked}  [{tag}]")
-            shown += 1
-        lines.append("")
-        lines.append("Apply interpolation?")
+        if len(gaps) > 25:
+            lines.append(f"  ... ({len(gaps) - 25} more gaps)")
+        lines.extend(("", "Apply interpolation?"))
 
         msg = QMessageBox(self)
         msg.setWindowTitle("Interpolate preview")
@@ -5784,59 +8165,80 @@ class SegmentationDialog(QWidget):
         if msg.exec() != QMessageBox.StandardButton.Yes:
             self.status.setText("Interpolation cancelled.")
             return
-        if total_fill_vox <= 0 and not any(g[3] == 0 and not g[5] for g in gaps):
-            # still allow apply if it fills something; but if nothing to write, report
-            pass
-        if len(eligible) == 0:
+        if not preview_is_current():
+            self.status.setText("Segmentation changed during confirmation; interpolation was not started.")
+            return
+        if not eligible:
             self.status.setText("Interpolation: no eligible gaps to fill.")
             return
 
-        self._push_history(full=True)
-        try:
-            if self.seg_model is not None:
-                labels = np.asarray(self.seg_model.labels).copy()
-                if labels.shape != self.volume.shape:
-                    raise ValueError("Segmentation model labels shape mismatch.")
-            else:
-                labels = np.where(np.asarray(self.mask) > 0, active_label, 0).astype(np.int32)
+        history_snapshot = self._capture_edit_history(full=source_labels is not None)
+        if history_snapshot is None or history_snapshot.get("_revision") != revision:
+            self.status.setText("Segmentation changed while preparing undo; interpolation was not started.")
+            return
+        use_model_labels = source_labels is not None
+        source_arrays = {"labels": source_labels} if use_model_labels else {"mask": source_mask}
 
+        def transform(arrays, progress=None):
+            if use_model_labels:
+                labels = arrays["labels"]
+            else:
+                labels = _labels_from_mask_background(
+                    arrays["mask"], active_label, progress, description="interpolation label volume"
+                )
             written = 0
+            total_slices = sum(
+                max(0, b - a - 1)
+                for a, b, gap, _fill, _blocked, too_big in gaps
+                if not too_big and gap > 0
+            )
+            completed = 0
             for a, b, gap, _fill_count, _blocked, too_big in gaps:
                 if too_big or gap <= 0:
                     continue
-                for z in range(a + 1, b):
-                    t = (z - a) / float(b - a)
-                    da = m[a].astype(np.float32)
-                    db = m[b].astype(np.float32)
-                    blend = (1 - t) * da + t * db
-                    interp = blend > 0.5
-                    tgt = labels[z]
+                da = (labels[a] == active_label).astype(np.float32)
+                db = (labels[b] == active_label).astype(np.float32)
+                for z_index in range(a + 1, b):
+                    t = (z_index - a) / float(b - a)
+                    interp = ((1.0 - t) * da + t * db) > 0.5
+                    target = labels[z_index]
                     if protect:
-                        write_mask = interp & (tgt == 0)
+                        write_mask = interp & (target == 0)
                     else:
-                        write_mask = interp & (tgt != active_label)
+                        write_mask = interp & (target != active_label)
                     if np.any(write_mask):
-                        sl = tgt.copy()
-                        sl[write_mask] = active_label
-                        labels[z] = sl
-                        written += int(write_mask.sum())
+                        target[write_mask] = active_label
+                        written += int(np.count_nonzero(write_mask))
+                    completed += 1
+                    if progress:
+                        progress(completed, max(1, total_slices),
+                                 f"Interpolating slice {completed}/{total_slices}...")
+            active_mask = _label_mask_background(labels, active_label, progress)
+            return labels, active_mask, written
 
-            # Commit back.
-            if self.seg_model is not None:
-                self.seg_model.set_labels(labels)
-                self._mask_from_model_labels(active_label=active_label)
-            else:
-                self.mask = (labels == active_label).astype(np.uint8)
+        def apply_result(result):
+            labels_result, active_mask, written = result
+            if use_model_labels and self.seg_model is model_ref:
+                model_ref.set_labels(labels_result, copy_data=False)
+                model_ref.active_label = active_label
+            self.mask = active_mask
             self._update_stats(); self._refresh_all(); self._sync_segment_table()
-            try:
-                self.maskChanged.emit(self.mask)
-            except Exception:
-                pass
-            self._mark_segment_tool('Slice interpolation', family='MorphologicalOperations',
-                                    parameters={'label': int(active_label), 'gaps_filled': int(len(eligible))})
-            self.status.setText(f"Interpolation applied for label {active_label}: {written} voxels written across {len(eligible)} gap(s) (Nmax={nmax}).")
-        except Exception as e:
-            self.status.setText(f"Interpolation failed: {e}")
+            self.maskChanged.emit(self.mask)
+            self._mark_segment_tool(
+                "Slice interpolation", family="MorphologicalOperations",
+                parameters={"label": int(active_label), "gaps_filled": int(len(eligible))},
+            )
+            self.status.setText(
+                f"Interpolation applied for label {active_label}: {written} voxels written "
+                f"across {len(eligible)} gap(s) (Nmax={nmax})."
+            )
+            return True
+
+        self._run_segmentation_array_transform(
+            source_arrays, transform, apply_result,
+            operation="Interpolate slices", history_snapshot=history_snapshot,
+            expected_revision=revision, current_check=preview_is_current,
+        )
 
     def _apply_watershed(self):
         if self.volume is None or self._seed is None:
@@ -5848,75 +8250,130 @@ class SegmentationDialog(QWidget):
         try:
             from skimage.segmentation import watershed
             from skimage.filters import sobel
-            self._push_history()
-            z, y, x = self._seed
-            r = 60
-            z0, z1 = max(0, z - r), min(self.volume.shape[0], z + r + 1)
-            y0, y1 = max(0, y - r), min(self.volume.shape[1], y + r + 1)
-            x0, x1 = max(0, x - r), min(self.volume.shape[2], x + r + 1)
-            sub = self.volume[z0:z1, y0:y1, x0:x1].astype(np.float32)
-            grad = sobel(sub)
+        except Exception as exc:
+            notifications.warning(self, "Missing dependency", str(exc))
+            return
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+        z, y, x = tuple(int(value) for value in self._seed)
+        volume_ref = self.volume
+        mask_ref = self.mask
+        radius = 60
+        z0, z1 = max(0, z - radius), min(volume_ref.shape[0], z + radius + 1)
+        y0, y1 = max(0, y - radius), min(volume_ref.shape[1], y + radius + 1)
+        x0, x1 = max(0, x - radius), min(volume_ref.shape[2], x + radius + 1)
+        roi_ref = volume_ref[z0:z1, y0:y1, x0:x1]
+        inputs = {"volume_roi": roi_ref}
+        if mask_ref is not None:
+            inputs["mask"] = mask_ref
+        shape = tuple(volume_ref.shape)
+
+        def transform(arrays, progress=None):
+            sub = arrays["volume_roi"].astype(np.float32, copy=False)
+            if progress:
+                progress(0, 0, "Calculating watershed gradients...")
+            gradient = sobel(sub)
             markers = np.zeros(sub.shape, dtype=np.int32)
             sz, sy, sx = z - z0, y - y0, x - x0
             markers[max(0, sz - 2):sz + 3, max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3] = 1
             markers[0, :, :] = 2; markers[-1, :, :] = 2
             markers[:, 0, :] = 2; markers[:, -1, :] = 2
             markers[:, :, 0] = 2; markers[:, :, -1] = 2
-            ws = watershed(grad, markers=markers)
-            region = (ws == 1)
-            if self.mask is None:
-                self.mask = np.zeros_like(self.volume, dtype=np.uint8)
-            local = self.mask[z0:z1, y0:y1, x0:x1]
-            local[region] = 1
-            self.mask[z0:z1, y0:y1, x0:x1] = local
-            self._mark_segment_tool('Watershed', family='ClusterAnalysis',
-                                    parameters={'seed_zyx': [int(z), int(y), int(x)], 'roi_radius': int(r)})
+            if progress:
+                progress(0, 0, "Running watershed segmentation...")
+            watershed_labels = watershed(gradient, markers=markers)
+            region = watershed_labels == 1
+            if "mask" in arrays:
+                result = arrays["mask"]
+            else:
+                result = np.zeros(shape, dtype=np.uint8)
+            result[z0:z1, y0:y1, x0:x1][region] = 1
+            if progress:
+                progress(1, 1, "Watershed mask ready.")
+            return result
+
+        def apply_result(mask):
+            self.mask = mask
+            self._mark_segment_tool(
+                "Watershed", family="ClusterAnalysis",
+                parameters={"seed_zyx": [z, y, x], "roi_radius": radius},
+            )
             self.status.setText("Watershed segmentation applied (local ROI).")
-        except Exception as e:
-            notifications.warning(self, "Watershed failed", str(e))
-            return
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            inputs, transform, apply_result,
+            operation="Watershed", history_snapshot=history_snapshot,
+        )
 
     def _apply_connected_components(self):
         if self.volume is None:
             return
-        if self.mask is None:
-            self._apply_threshold()
-            if self.mask is None:
-                return
         if not _SKIMAGE_OK:
             notifications.warning(self, "Missing dependency", "scipy is required for connected components.")
             return
-        try:
-            from scipy import ndimage as _ndi
-            labeled, n = _ndi.label(self.mask)
-            if n == 0:
-                self.status.setText("No components found.")
-                return
-            if self._seed is not None:
-                z, y, x = self._seed
-                lbl = int(labeled[z, y, x])
-                if lbl > 0:
-                    self._push_history()
-                    self.mask = (labeled == lbl).astype(np.uint8)
-                    self._mark_segment_tool('Connected component (seed)', family='ClusterAnalysis')
-                    self.status.setText(f"Kept connected component {lbl}/{n} at seed.")
-                    self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
-                    return
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+        mask_ref = self.mask
+        volume_ref = self.volume
+        inputs = {"mask": mask_ref} if mask_ref is not None else {"volume": volume_ref}
+        lo = int(self.thr_min.value())
+        hi = int(self.thr_max.value())
+        seed = tuple(int(value) for value in self._seed) if self._seed is not None else None
+
+        def transform(arrays, progress=None):
+            if "mask" in arrays:
+                source_mask = arrays["mask"]
+            else:
+                source = arrays["volume"]
+                source_mask = np.empty(source.shape, dtype=np.uint8)
+                elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+                total = max(1, (int(source.size) + elements - 1) // elements)
+                for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                    stop = min(int(source.size), start + elements)
+                    block = source.flat[start:stop]
+                    source_mask.flat[start:stop] = (block >= lo) & (block <= hi)
+                    if progress:
+                        progress(index, total, f"Preparing threshold components ({index}/{total})...")
+            if progress:
+                progress(0, 0, "Finding connected components...")
+            labeled, count = ndi.label(source_mask)
+            if count == 0:
+                return None
+            if seed is not None:
+                seed_label = int(labeled[seed])
+                if seed_label > 0:
+                    return (labeled == seed_label).astype(np.uint8), seed_label, count, True
             counts = np.bincount(labeled.ravel())
             counts[0] = 0
             largest = int(np.argmax(counts))
-            self._push_history()
-            self.mask = (labeled == largest).astype(np.uint8)
-            self._mark_segment_tool('Connected component (largest)', family='ClusterAnalysis')
-            self.status.setText(f"Kept largest connected component ({largest}/{n}).")
-        except Exception as e:
-            notifications.warning(self, "Connected components failed", str(e))
-            return
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return (labeled == largest).astype(np.uint8), largest, count, False
+
+        def apply_result(result):
+            if result is None:
+                self.status.setText("No components found.")
+                return False
+            mask, selected_label, count, used_seed = result
+            self.mask = mask
+            if used_seed:
+                self._mark_segment_tool("Connected component (seed)", family="ClusterAnalysis")
+                self.status.setText(f"Kept connected component {selected_label}/{count} at seed.")
+            else:
+                self._mark_segment_tool("Connected component (largest)", family="ClusterAnalysis")
+                self.status.setText(f"Kept largest connected component ({selected_label}/{count}).")
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            inputs, transform, apply_result,
+            operation="Connected components", history_snapshot=history_snapshot,
+        )
 
     def _apply_active_contour(self):
-        # Slice-wise active contour (morphological_chan_vese) around seed/ROI.
+        """Run the slice-wise active contour off the GUI thread."""
         if self.volume is None:
             notifications.information(self, "No volume", "Load a volume first.")
             return
@@ -5925,45 +8382,92 @@ class SegmentationDialog(QWidget):
             return
         try:
             from skimage.segmentation import morphological_chan_vese
-            z = int(self.axial.slider.value())
-            img = self.volume[z].astype(np.float32)
-            vmin, vmax = float(np.min(img)), float(np.max(img))
-            if vmax - vmin < 1e-6:
-                return
-            img_n = (img - vmin) / (vmax - vmin)
-            init_ls = np.zeros(img.shape, dtype=np.uint8)
-            if self._seed is not None and int(self._seed[0]) == z:
-                _, sy, sx = self._seed
-                yy, xx = np.ogrid[0:img.shape[0], 0:img.shape[1]]
-                r = max(10, int(self.brush_size_spin.value()) * 3)
-                init_ls[((yy - sy) ** 2 + (xx - sx) ** 2) <= r * r] = 1
-            elif self.mask is not None and np.any(self.mask[z]):
-                init_ls = (self.mask[z] > 0).astype(np.uint8)
-            else:
-                cy, cx = img.shape[0] // 2, img.shape[1] // 2
-                yy, xx = np.ogrid[0:img.shape[0], 0:img.shape[1]]
-                r = min(img.shape) // 6
-                init_ls[((yy - cy) ** 2 + (xx - cx) ** 2) <= r * r] = 1
-            self._push_history()
-            ls = morphological_chan_vese(img_n, num_iter=40, init_level_set=init_ls, smoothing=2)
-            if self.mask is None:
-                self.mask = np.zeros_like(self.volume, dtype=np.uint8)
-            self.mask[z] = (ls > 0).astype(np.uint8)
-            self._mark_segment_tool('Active contour', family='DeformableModels',
-                                    parameters={'slice_z': int(z), 'iterations': 40})
-            self.status.setText(f"Active contour applied on axial slice {z + 1}.")
-        except Exception as e:
-            notifications.warning(self, "Active contour failed", str(e))
+        except Exception as exc:
+            notifications.warning(self, "Missing dependency", str(exc))
             return
-        self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+        volume_ref = self.volume
+        mask_ref = self.mask
+        z = int(self.axial.slider.value())
+        image_ref = volume_ref[z]
+        history_snapshot = self._capture_edit_history()
+        if history_snapshot is None:
+            return
+        seed = tuple(int(value) for value in self._seed) if self._seed is not None else None
+        brush_radius = max(10, int(self.brush_size_spin.value()) * 3)
+        inputs = {"image": image_ref}
+        if mask_ref is not None:
+            inputs["mask"] = mask_ref
+        shape = tuple(volume_ref.shape)
+
+        def transform(arrays, progress=None):
+            image = arrays["image"].astype(np.float32, copy=False)
+            vmin, vmax = float(np.min(image)), float(np.max(image))
+            if vmax - vmin < 1e-6:
+                return None
+            image_norm = (image - vmin) / (vmax - vmin)
+            init_level = np.zeros(image.shape, dtype=np.uint8)
+            if seed is not None and seed[0] == z:
+                _, seed_y, seed_x = seed
+                yy, xx = np.ogrid[0:image.shape[0], 0:image.shape[1]]
+                init_level[((yy - seed_y) ** 2 + (xx - seed_x) ** 2) <= brush_radius ** 2] = 1
+            elif "mask" in arrays and np.any(arrays["mask"][z]):
+                init_level = (arrays["mask"][z] > 0).astype(np.uint8)
+            else:
+                cy, cx = image.shape[0] // 2, image.shape[1] // 2
+                yy, xx = np.ogrid[0:image.shape[0], 0:image.shape[1]]
+                radius = min(image.shape) // 6
+                init_level[((yy - cy) ** 2 + (xx - cx) ** 2) <= radius * radius] = 1
+            if progress:
+                progress(0, 0, "Optimizing active contour...")
+            level_set = morphological_chan_vese(
+                image_norm, num_iter=40, init_level_set=init_level, smoothing=2
+            )
+            result = arrays.get("mask")
+            if result is None:
+                result = np.zeros(shape, dtype=np.uint8)
+            result[z] = level_set > 0
+            if progress:
+                progress(1, 1, "Active contour mask ready.")
+            return result
+
+        def apply_result(mask):
+            if mask is None:
+                self.status.setText("Active contour skipped: selected slice has no intensity range.")
+                return False
+            self.mask = mask
+            self._mark_segment_tool(
+                "Active contour", family="DeformableModels",
+                parameters={"slice_z": z, "iterations": 40},
+            )
+            self.status.setText(f"Active contour applied on axial slice {z + 1}.")
+            self._update_stats(); self._refresh_all(); self.maskChanged.emit(self.mask)
+            return True
+
+        self._run_segmentation_array_transform(
+            inputs, transform, apply_result,
+            operation="Active contour", history_snapshot=history_snapshot,
+        )
 
     def _preview_3d(self):
         if self.mask is None or self.volume is None:
             notifications.information(self, "No mask", "Create a segmentation mask first.")
             return
-        # Open a 3D slicer window with the mask overlay
+        existing = getattr(self, "_preview_window", None)
+        if existing is not None:
+            try:
+                existing.shutdown_background()
+                existing.close()
+                existing.deleteLater()
+            except Exception:
+                pass
+        # Open a 3D slicer window with the mask overlay.
         from .slicer3d_window import Slicer3DWindow
-        w = Slicer3DWindow(self.images, mask_volume=self.mask, parent=self)
+        w = Slicer3DWindow(
+            self.images,
+            mask_volume=self.mask,
+            parent=self,
+            prepared_volume=self._prepared_volume,
+        )
         try:
             w.apply_theme(getattr(self, '_theme', 'light'))
         except Exception:
@@ -6097,11 +8601,40 @@ class SegmentationDialog(QWidget):
         edge = center & (~eroded)
         return edge
 
+    def _display_render_options(self, axis: str | None = None, index: int | None = None) -> dict:
+        images = list(getattr(self, "_volume_images", None) or self.images or [])
+        if not images:
+            return {"invert": bool(getattr(self, "_invert", False))}
+        if axis == "axial" and index is not None and 0 <= int(index) < len(images):
+            image = images[int(index)]
+        else:
+            image = images[len(images) // 2]
+        dataset = getattr(image, "dataset", None)
+        default_wc = float(getattr(image, "window_center", self._wc))
+        default_ww = float(getattr(image, "window_width", self._ww))
+        use_voi_lut = bool(
+            getattr(dataset, "VOILUTSequence", None)
+            and abs(float(self._wc) - default_wc) <= 0.5
+            and abs(float(self._ww) - default_ww) <= 0.5
+        )
+        return {
+            "photometric": str(getattr(image, "photometric", "MONOCHROME2")),
+            "invert": bool(getattr(self, "_invert", False)),
+            "voi_lut_function": str(getattr(image, "voi_lut_function", "LINEAR")),
+            "dataset": dataset,
+            "use_voi_lut": use_voi_lut,
+        }
+
     def _compose_multi(self, base_slice: np.ndarray, index: int, axis: str, alpha: float) -> QImage:
         # Compose base image and all visible segment masks for the given slice.
-        gray = _normalize_to_u8(base_slice, self._wc, self._ww)
-        if bool(getattr(self, '_invert', False)):
-            gray = (255 - gray).astype(np.uint8)
+        try:
+            display_options = self._display_render_options(axis, index)
+        except AttributeError:
+            # Lightweight render harnesses used by plugins/tests may bind this
+            # method without the dialog's metadata helper; preserve their
+            # legacy MONOCHROME2 + explicit-invert behavior.
+            display_options = {"invert": bool(getattr(self, "_invert", False))}
+        gray = _normalize_to_u8(base_slice, self._wc, self._ww, **display_options)
         h, w = gray.shape
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         rgba[..., 0] = gray; rgba[..., 1] = gray; rgba[..., 2] = gray; rgba[..., 3] = 255
@@ -6222,6 +8755,8 @@ class SegmentationDialog(QWidget):
         return self._ai_client
 
     def _ai_on_service_stopped(self, code: int):
+        # Invalidate any queued health response from this service generation.
+        self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
         # If the process exits while we're waiting for readiness, stop polling and show the error.
         if hasattr(self, '_ai_ready_timer') and self._ai_ready_timer.isActive():
             self._ai_ready_timer.stop()
@@ -6231,145 +8766,63 @@ class SegmentationDialog(QWidget):
             self._ai_log_msg("Try starting manually: .venv-ai\\Scripts\\activate  then  python scripts/ai/start_ai_service.py --host 127.0.0.1 --port 8765")
 
     def _run_io_with_progress(self, title: str, label: str, fn, on_done=None, on_error=None, max_value: int = 0):
-        """Run an import/export task in a background thread with a progress dialog.
+        """Run import/export I/O in a progress dialog without blocking the UI.
 
-        `fn` may accept a keyword argument `progress` (callable: progress(value:int, maximum:int, text:str)).
+        A task's optional ``progress(value, maximum, text)`` callback is
+        inspected before invocation. This avoids accidentally retrying an
+        export if its own body raises TypeError.
         """
-        progress = QProgressDialog(label, "Cancel", 0, max_value, self)
-        progress.setWindowTitle(title)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
-        progress.show()
-        QApplication.processEvents()
+        from ..qt_tasks import run_background_task
 
-        class _IOWorker(QObject):
-            finished = Signal(object)
-            failed = Signal(str)
-            progress = Signal(int, int, str)
-
-        class _Bridge(QObject):
-            done = Signal(object)
-            fail = Signal(str)
-            prog = Signal(int, int, str)
-
-        thread = QThread(self)
-        worker = _IOWorker()
-        bridge = _Bridge(self)
-
-        # store refs
         if not hasattr(self, '_io_jobs'):
             self._io_jobs = []
-        job = {'thread': thread, 'worker': worker, 'bridge': bridge, 'progress': progress}
-        self._io_jobs.append(job)
+        job_ref = {}
 
-        cancelled = {'flag': False}
-
-        def on_cancel():
-            cancelled['flag'] = True
-
-        progress.canceled.connect(on_cancel)
-
-        def run():
-            try:
-                def progress_cb(value=0, maximum=0, text=''):
-                    try:
-                        worker.progress.emit(int(value), int(maximum), str(text))
-                    except Exception:
-                        pass
-                    if cancelled['flag']:
-                        raise RuntimeError('Cancelled by user.')
-
+        def forget_job():
+            job = job_ref.get('job')
+            if job is not None:
                 try:
-                    result = fn(progress=progress_cb)
-                except TypeError:
-                    # fn doesn't accept progress kwarg
-                    result = fn()
-                if not isinstance(result, dict):
-                    result = {'result': result}
-                worker.finished.emit(result)
-            except Exception as e:
-                worker.failed.emit(str(e))
-
-        worker.run = run  # type: ignore[attr-defined]
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-
-        def cleanup():
-            try:
-                thread.quit()
-            except Exception:
-                pass
-            try:
-                if job in self._io_jobs:
                     self._io_jobs.remove(job)
-            except Exception:
-                pass
-
-        def handle_prog(value, maximum, text):
-            try:
-                if maximum != progress.maximum():
-                    progress.setMaximum(int(maximum))
-                progress.setValue(int(value))
-                if text:
-                    progress.setLabelText(str(text))
-                QApplication.processEvents()
-            except Exception:
-                pass
+                except (ValueError, RuntimeError):
+                    pass
 
         def handle_done(result):
-            cleanup()
-            try:
-                progress.setMaximum(max(progress.maximum(), 1))
-                progress.setValue(progress.maximum())
-            except Exception:
-                pass
-            try:
-                progress.close()
-            except Exception:
-                pass
-            try:
-                if on_done:
-                    on_done(result)
-            finally:
-                try:
-                    worker.deleteLater()
-                except Exception:
-                    pass
+            forget_job()
+            if not isinstance(result, dict):
+                result = {'result': result}
+            if on_done:
+                on_done(result)
 
-        def handle_failed(msg):
-            cleanup()
+        def handle_failed(message):
+            forget_job()
+            if on_error:
+                on_error(message)
+            else:
+                notifications.warning(self, "Operation failed", str(message))
+
+        def handle_cancelled():
+            forget_job()
             try:
-                progress.close()
+                self.status.setText(f"Cancelled: {title}")
             except Exception:
                 pass
-            try:
-                if on_error:
-                    on_error(msg)
-                else:
-                    notifications.warning(self, "Operation failed", str(msg))
-            finally:
-                try:
-                    worker.deleteLater()
-                except Exception:
-                    pass
 
-        worker.finished.connect(bridge.done)
-        worker.failed.connect(bridge.fail)
-        worker.progress.connect(bridge.prog)
-        # Quit the thread even if the dialog (and bridge) is destroyed first.
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        bridge.done.connect(handle_done)
-        bridge.fail.connect(handle_failed)
-        bridge.prog.connect(handle_prog)
-        thread._medview_keepalive = worker  # worker must outlive the dialog
-        from ..background import retain_thread
-        retain_thread(thread)  # keep the QThread referenced if the dialog closes first
-        thread.start()
+        handle = run_background_task(
+            self,
+            title=title,
+            label=label,
+            fn=fn,
+            on_done=handle_done,
+            on_error=handle_failed,
+            on_cancel=handle_cancelled,
+            maximum=max_value,
+            cancellable=True,
+            modal=True,
+        )
+        job = {'thread': handle.thread, 'worker': handle.worker, 'handle': handle}
+        job_ref['job'] = job
+        self._io_jobs.append(job)
+        return handle
 
     def _run_ai_call(self, fn, on_done=None, on_error=None):
         # Run blocking HTTP/service calls in a background thread.
@@ -6450,25 +8903,76 @@ class SegmentationDialog(QWidget):
 
     def shutdown_background(self, timeout_ms: int = 3000) -> None:
         """Stop or detach background threads before the dialog is destroyed."""
+        if self._closing:
+            return
+        self._closing = True
+        self._volume_prepare_generation += 1
+        self._quick_stats_generation += 1
+        self._segment_report_generation += 1
+        try:
+            self._quick_stats_timer.stop()
+        except Exception:
+            pass
+        self._pending_quick_stats = None
+        from ..background import stop_thread
+        for handle_name in ("_quick_stats_task", "_segment_report_task"):
+            handle = getattr(self, handle_name, None)
+            if handle is not None:
+                try:
+                    handle.cancel()
+                    stop_thread(handle.thread, timeout_ms=0)
+                except Exception:
+                    pass
+                setattr(self, handle_name, None)
+        preview = getattr(self, "_preview_window", None)
+        if preview is not None:
+            try:
+                preview.shutdown_background()
+                preview.close()
+            except Exception:
+                pass
+            self._preview_window = None
+        volume_task = getattr(self, '_volume_prepare_task', None)
+        if volume_task is not None:
+            try:
+                volume_task.cancel()
+                from ..background import stop_thread
+                stop_thread(volume_task.thread, timeout_ms=0)
+            except Exception:
+                pass
+            self._volume_prepare_task = None
         try:
             self.stop_all_cine()
         except Exception:
             pass
-        from ..background import stop_thread
         t = getattr(self, '_ai_thread', None)
         if t is not None:
-            stop_thread(t, timeout_ms=timeout_ms)
+            # Detach immediately on close; a bounded wait here freezes the GUI
+            # while a network request or file operation finishes.
+            stop_thread(t, timeout_ms=0)
             self._ai_thread = None
         for job in list(getattr(self, '_io_jobs', []) or []):
             try:
-                stop_thread(job.get('thread'), timeout_ms=timeout_ms)
+                handle = job.get('handle')
+                if handle is not None:
+                    handle.cancel()
+                stop_thread(job.get('thread'), timeout_ms=0)
             except Exception:
                 pass
         try:
             self._io_jobs = []
         except Exception:
             pass
+        # Catch helper-managed operations not represented by the explicit
+        # volume/statistics/I/O fields above before this QWidget is destroyed.
+        for handle in tuple(getattr(self, '_background_tasks', ()) or ()):
+            try:
+                handle.cancel()
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
         try:
+            self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
             if hasattr(self, '_ai_ready_timer') and self._ai_ready_timer.isActive():
                 self._ai_ready_timer.stop()
         except Exception:
@@ -6496,20 +9000,19 @@ class SegmentationDialog(QWidget):
             self._ai_ensure_client()
             ok = self._ai_service_manager.start_service()
             if ok:
-                # Service may already be reachable (started manually / already running).
-                if self._ai_service_manager._is_service_reachable():
-                    self._ai_log_msg("AI service is reachable. Refreshing status/models...")
-                    self._ai_refresh()
-                else:
-                    self._ai_log_msg("AI service start requested. Waiting for service to become ready...")
-                    self.ai_status_label.setText("Service: starting...")
-                    self._ai_start_readiness_poll()
+                # Use the same asynchronous readiness path for a newly launched
+                # service and one that was already running; avoid a second
+                # blocking health probe on the GUI thread.
+                self._ai_log_msg("AI service start requested. Waiting for service to become ready...")
+                self.ai_status_label.setText("Service: starting...")
+                self._ai_start_readiness_poll()
         except Exception as e:
             self._ai_log_msg(f"Failed to start AI service: {e}")
 
     def _ai_start_readiness_poll(self):
         # Poll health endpoint until ready (service may take a few seconds to start).
         self._ai_ready_attempts = 0
+        self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
         if not hasattr(self, '_ai_ready_timer'):
             self._ai_ready_timer = QTimer(self)
             self._ai_ready_timer.setInterval(1000)
@@ -6517,10 +9020,15 @@ class SegmentationDialog(QWidget):
         self._ai_ready_timer.start()
 
     def _ai_poll_readiness(self):
+        # A health request has a 3-second timeout while this timer fires once a
+        # second. Do not launch another request until the prior one resolves.
+        if getattr(self, '_ai_ready_inflight', False):
+            return
         self._ai_ready_attempts = getattr(self, '_ai_ready_attempts', 0) + 1
         if self._ai_ready_attempts > 30:
             if hasattr(self, '_ai_ready_timer'):
                 self._ai_ready_timer.stop()
+            self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
             self._ai_log_msg("AI service did not become ready within 30 seconds. Check the log above for errors.")
             self.ai_status_label.setText("Service: not ready (timeout). Check logs / start manually.")
             return
@@ -6529,16 +9037,30 @@ class SegmentationDialog(QWidget):
         except Exception:
             return
 
+        generation = getattr(self, '_ai_ready_generation', 0)
+        self._ai_ready_inflight = True
+
+        def finish_request() -> bool:
+            self._ai_ready_inflight = False
+            return (
+                generation == getattr(self, '_ai_ready_generation', 0)
+                and hasattr(self, '_ai_ready_timer')
+                and self._ai_ready_timer.isActive()
+            )
+
         def work():
             return client.health()
 
         def done(_result):
-            if hasattr(self, '_ai_ready_timer'):
-                self._ai_ready_timer.stop()
+            if not finish_request():
+                return
+            self._ai_ready_timer.stop()
             self._ai_log_msg("AI service is ready.")
             self._ai_refresh()
 
         def failed(_msg):
+            if not finish_request():
+                return
             # keep polling
             if self._ai_ready_attempts % 5 == 0:
                 self._ai_log_msg(f"Waiting for AI service... ({self._ai_ready_attempts}s)")
@@ -6547,6 +9069,7 @@ class SegmentationDialog(QWidget):
 
     def _ai_stop_service(self):
         try:
+            self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
             if hasattr(self, '_ai_ready_timer'):
                 self._ai_ready_timer.stop()
             if self._ai_service_manager is None:
@@ -6575,6 +9098,40 @@ class SegmentationDialog(QWidget):
                     self.ai_job_label.setText(f"Model selected: {new_model or '-'} (no active job)")
                 except Exception:
                     pass
+        self._ai_update_model_controls(new_model)
+
+    def _ai_update_model_controls(self, model_id: str | None = None):
+        """Keep backend-specific AI controls in sync with the selected registry entry."""
+        try:
+            info = self.ai_model_combo.currentData(Qt.ItemDataRole.UserRole + 1)
+        except Exception:
+            info = None
+        if not isinstance(info, dict):
+            info = {}
+        selected_id = str(model_id or info.get("id") or "")
+        is_totalsegmentator = info.get("backend") == "totalsegmentator" or selected_id.startswith("totalsegmentator_")
+        try:
+            self.ai_fast_checkbox.setEnabled(is_totalsegmentator)
+            if not is_totalsegmentator:
+                self.ai_fast_checkbox.setChecked(False)
+        except Exception:
+            pass
+        try:
+            bundle_id = info.get("bundle_id")
+            installed = bool(info.get("installed", False))
+            self.btn_ai_install.setEnabled(bool(bundle_id and not installed))
+            self.btn_ai_load_selected.setEnabled(installed)
+            if is_totalsegmentator:
+                self.btn_ai_install.setToolTip(
+                    "TotalSegmentator is an optional AI-environment package, not a MONAI bundle. "
+                    "Use the AI Service Guide to install it; weights download on first inference."
+                )
+            else:
+                self.btn_ai_install.setToolTip(
+                    "Download the selected registered MONAI bundle into the AI service models directory."
+                )
+        except Exception:
+            pass
 
     def _ai_refresh(self):
         try:
@@ -6597,10 +9154,12 @@ class SegmentationDialog(QWidget):
             py = system.get("python_executable", "")
             torch_v = system.get("torch_version", "")
             monai_v = system.get("monai_version", "")
+            total_segmentator_v = system.get("totalsegmentator_version", "")
             engine_v = system.get("engine_version", "")
             status = (
                 f"Service: {health.get('status', 'ok')} | device={gpu.get('selected_device')} | "
-                f"cuda={gpu.get('cuda_available')} | torch={torch_v or 'no'} | monai={monai_v or 'no'} | models={len(models)}"
+                f"cuda={gpu.get('cuda_available')} | torch={torch_v or 'no'} | monai={monai_v or 'no'} | "
+                f"TotalSegmentator={total_segmentator_v or 'no'} | models={len(models)}"
             )
             self.ai_status_label.setText(status)
             self.ai_model_combo.clear()
@@ -6611,6 +9170,12 @@ class SegmentationDialog(QWidget):
                 if m.get('loaded', False):
                     label += " (loaded)"
                 self.ai_model_combo.addItem(label, m.get('id'))
+                self.ai_model_combo.setItemData(
+                    self.ai_model_combo.count() - 1,
+                    m,
+                    Qt.ItemDataRole.UserRole + 1,
+                )
+            self._ai_update_model_controls(self.ai_model_combo.currentData())
             self._ai_log_msg(status)
             if py:
                 self._ai_log_msg(f"AI service Python: {py}")
@@ -6656,6 +9221,16 @@ class SegmentationDialog(QWidget):
         if not model_id:
             self._ai_log_msg("No model selected.")
             return
+        model_info = self.ai_model_combo.currentData(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(model_info, dict) and model_info.get("backend") == "totalsegmentator":
+            self._ai_log_msg(
+                "TotalSegmentator is installed separately in the AI-service environment; "
+                "see docs/AI_SERVICE.md. Its task weights download on first inference."
+            )
+            return
+        if not isinstance(model_info, dict) or not model_info.get("bundle_id"):
+            self._ai_log_msg("The selected model does not have a downloadable MONAI bundle.")
+            return
         try:
             client = self._ai_ensure_client()
         except Exception as e:
@@ -6675,11 +9250,26 @@ class SegmentationDialog(QWidget):
         if self.volume is None:
             notifications.information(self, "No volume", "Load a multi-slice series before running AI segmentation.")
             return
+        volume_snapshot = np.asarray(self.volume)
+        if volume_snapshot.ndim != 3 or volume_snapshot.shape[0] < 2:
+            notifications.information(self, "3D volume required", "AI segmentation requires a volume with at least two slices.")
+            return
         model_id = self.ai_model_combo.currentData()
+        model_info = self.ai_model_combo.currentData(Qt.ItemDataRole.UserRole + 1)
         if not model_id:
             # allow pipeline test fallback
             model_id = "pipeline_test_threshold"
+        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator"} and not model_info.get("installed", False):
+            if model_info.get("backend") == "totalsegmentator":
+                detail = "Install TotalSegmentator in the AI-service environment, then restart the service."
+            else:
+                detail = f"Install the MONAI bundle '{model_info.get('bundle_id')}' first."
+            notifications.information(self, "Model not installed", detail)
+            return
         device = self.ai_device_combo.currentText() if hasattr(self, 'ai_device_combo') else "auto"
+        parameters = {}
+        if str(model_id).startswith("totalsegmentator_"):
+            parameters["fast"] = bool(self.ai_fast_checkbox.isChecked())
 
         try:
             client = self._ai_ensure_client()
@@ -6687,9 +9277,11 @@ class SegmentationDialog(QWidget):
             notifications.warning(self, "AI service", str(e))
             return
 
-        # Snapshot data on GUI thread; do export+submit in background worker.
-        volume = np.asarray(self.volume)
-        images = list(self.images) if self.images is not None else []
+        # Snapshot data on the GUI thread; use the exact filtered/sorted image
+        # sequence that produced the volume so its manifest provenance is aligned.
+        volume = volume_snapshot
+        volume_images = getattr(self, '_source_images', None) or self.images
+        images = list(volume_images) if volume_images is not None else []
         geometry = getattr(self, 'geometry', None)
 
         self._ai_log_msg(f"Preparing volume for AI (model={model_id})...")
@@ -6711,7 +9303,7 @@ class SegmentationDialog(QWidget):
                     "input_path": export["input_path"],
                     "geometry": export["geometry"],
                     "device": device,
-                    "parameters": {},
+                    "parameters": parameters,
                 }
                 result = client.submit_job(payload)
             except Exception:
@@ -6850,7 +9442,7 @@ class SegmentationDialog(QWidget):
         self._run_ai_call(work, on_done=done, on_error=failed)
 
     def _ai_import_result(self):
-        result = getattr(self, '_ai_last_result', None)
+        result = getattr(self, "_ai_last_result", None)
         if not result:
             notifications.information(self, "No AI result", "No AI result to import yet.")
             return
@@ -6858,150 +9450,342 @@ class SegmentationDialog(QWidget):
         if not mask_path or not Path(mask_path).exists():
             notifications.warning(self, "Missing mask", f"Mask file not found:\n{mask_path}")
             return
-        try:
-            # Load mask (npz/nii)
-            p = Path(mask_path)
-            if p.suffix.lower() == ".npz":
-                # allow_pickle=False: the AI service writes plain numeric arrays;
-                # object arrays would be a pickle carrier and are not expected.
+
+        path = Path(mask_path)
+        model_ref = self.seg_model
+        volume_ref = self.volume
+        mask_ref = self.mask
+        labels_ref = model_ref.labels if model_ref is not None else None
+        revision = self._segmentation_revision
+        expected_shape = tuple(volume_ref.shape) if volume_ref is not None else None
+
+        def load_and_validate(progress=None):
+            if progress:
+                progress(0, 0, "Loading AI mask and validating labels...")
+            if path.suffix.lower() == ".npz":
                 try:
-                    data = np.load(str(p), allow_pickle=False)
-                except ValueError as e:
+                    with np.load(str(path), allow_pickle=False) as data:
+                        if not data.files:
+                            raise ValueError("NPZ archive contains no arrays")
+                        key = "volume" if "volume" in data.files else data.files[0]
+                        source = np.asarray(data[key])
+                except ValueError as exc:
                     raise ValueError(
-                        f"Mask file {p.name} contains pickled/object data and was refused for safety: {e}"
-                    ) from e
-                mask = np.asarray(data["volume"] if "volume" in data else data[data.files[0]])
+                        f"Mask file {path.name} contains invalid or pickled/object data "
+                        f"and was refused for safety: {exc}"
+                    ) from exc
             else:
-                # try SimpleITK or nibabel
-                mask = None
+                source = None
                 try:
                     import SimpleITK as sitk
-                    mask = sitk.GetArrayFromImage(sitk.ReadImage(str(p)))
+                    source = sitk.GetArrayFromImage(sitk.ReadImage(str(path)))
                 except Exception:
                     pass
-                if mask is None:
+                if source is None:
                     try:
                         import nibabel as nib
-                        arr = np.asarray(nib.load(str(p)).get_fdata())
-                        mask = np.transpose(arr, (2,1,0)) if arr.ndim == 3 else arr
-                    except Exception as e:
-                        raise RuntimeError(f"Cannot load mask file: {e}") from e
-            mask = np.asarray(mask)
-            if mask.ndim != 3:
-                raise ValueError(f"Expected 3D mask, got {mask.shape}")
-            if self.volume is not None and mask.shape != self.volume.shape:
-                raise ValueError(f"Mask shape {mask.shape} does not match volume shape {self.volume.shape}.")
-            # Confirm import (do not silently overwrite)
-            existing = int((self.mask > 0).sum()) if self.mask is not None else 0
-            result_model = getattr(self, '_ai_last_result_model_id', None) or result.get('model_id') or ''
-            result_job = getattr(self, '_ai_last_result_job_id', None) or ''
-            msg = "Import AI mask into the current segmentation mask?"
-            if result_model:
-                msg = f"Import AI mask from model '{result_model}' into the current segmentation mask?"
-            if existing > 0:
-                msg += f"\n\nCurrent mask has {existing} labeled voxels. Replace it with the AI result?"
-            if result_job:
-                msg += f"\n\nJob: {result_job}"
-            res = notifications.question(self, "Import AI mask", msg,
-                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                       QMessageBox.StandardButton.No)
-            if res != QMessageBox.StandardButton.Yes:
-                return
-            self._push_history()
-            # Preserve label values (multi-organ AI outputs); fall back to binary.
-            labels = np.unique(mask)
-            labels = labels[labels != 0]
-            if len(labels) == 0:
-                self.mask = np.zeros_like(mask, dtype=np.uint8)
-            elif len(labels) == 1 and int(labels[0]) == 1:
-                self.mask = (mask > 0).astype(np.uint8)
-            else:
-                # Keep label ids (cap to uint8 for current model)
-                self.mask = np.clip(np.rint(mask), 0, 255).astype(np.uint8)
-            # sync to model (handle multi-label properly)
-            try:
-                unique_nonzero = [int(v) for v in np.unique(self.mask) if int(v) != 0]
-                if self.seg_model is not None and len(unique_nonzero) > 1:
-                    self.seg_model.labels[:] = self.mask.astype(self.seg_model.labels.dtype)
-                    for vi in unique_nonzero:
-                        if vi not in self.seg_model.segments:
-                            from ..segmentation_model import SegmentDef
-                            palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                                       '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                            color = palette[(vi - 1) % len(palette)]
-                            self.seg_model.segments[vi] = SegmentDef(label=vi, name=f"Segment {vi}", color=color)
-                    self.seg_model.active_label = unique_nonzero[0]
-                    try:
-                        self._sync_segment_combo()
-                        self._sync_segment_style_fields()
-                    except Exception:
-                        pass
-                    self.mask = self.seg_model.active_mask().astype(np.uint8)
-                elif self.seg_model is not None and len(unique_nonzero) == 1:
-                    val = unique_nonzero[0]
-                    if val != 1 and val not in self.seg_model.segments:
-                        from ..segmentation_model import SegmentDef
-                        palette = ['#00ff66', '#ff4444', '#44aaff', '#ffcc00', '#ff66ff', '#00ffff', '#ffaa44', '#88ff00',
-                                   '#ff8844', '#99ddff', '#cc88ff', '#66ffcc']
-                        color = palette[(val - 1) % len(palette)]
-                        self.seg_model.segments[val] = SegmentDef(label=val, name=f"Segment {val}", color=color)
-                    if val != 1:
-                        self.seg_model.active_label = val
-                        try:
-                            self._sync_segment_combo()
-                            self._sync_segment_style_fields()
-                        except Exception:
-                            pass
-                    self.mask = (self.mask > 0).astype(np.uint8)
-                    self._sync_mask_to_model()
-                else:
-                    self._sync_mask_to_model()
-            except Exception:
-                try:
-                    self._sync_mask_to_model()
-                except Exception:
-                    pass
-            # Record provenance: imported AI masks are AUTOMATIC output from the
-            # named model/job (exported as such in DICOM SEG, never as MANUAL).
-            try:
-                self._mark_all_present_segments_ai(
-                    job_id=str(result_job or result.get('job_id') or ''),
-                    model_id=str(result_model or ''),
-                    model_hash=str(result.get('model_hash') or ''),
+                        array = np.asarray(nib.load(str(path)).get_fdata())
+                        source = np.transpose(array, (2, 1, 0)) if array.ndim == 3 else array
+                    except Exception as exc:
+                        raise RuntimeError(f"Cannot load mask file: {exc}") from exc
+            source = np.asarray(source)
+            if source.ndim != 3:
+                raise ValueError(f"Expected 3D mask, got shape {source.shape}")
+            if expected_shape is not None and source.shape != expected_shape:
+                raise ValueError(
+                    f"Mask shape {source.shape} does not match volume shape {expected_shape}."
                 )
-            except Exception:
-                pass
-            # Make overlay visible.
+            if source.size == 0 or source.dtype.kind not in "biuf":
+                raise ValueError(
+                    f"AI result must be a non-empty real numeric label mask, got dtype={source.dtype}"
+                )
+
+            canonical = np.empty(source.shape, dtype=np.uint8)
+            elements = max(1, (8 * 1024 * 1024) // max(1, int(source.dtype.itemsize)))
+            total = max(1, (int(source.size) + elements - 1) // elements)
+            present = set()
+            for index, start in enumerate(range(0, int(source.size), elements), start=1):
+                stop = min(int(source.size), start + elements)
+                values = source.flat[start:stop]
+                if source.dtype.kind == "f":
+                    if not np.isfinite(values).all():
+                        raise ValueError("AI result contains non-finite mask values")
+                    rounded = np.rint(values)
+                    if not np.allclose(values, rounded, rtol=0.0, atol=1e-4):
+                        raise ValueError(
+                            "AI result contains non-integer labels; refusing to round a continuous mask"
+                        )
+                    values = rounded
+                if values.size:
+                    min_label, max_label = int(np.min(values)), int(np.max(values))
+                    if min_label < 0 or max_label > 255:
+                        raise ValueError(
+                            f"AI label IDs must be within the supported range 0–255 "
+                            f"(got {min_label}–{max_label})"
+                        )
+                block = np.asarray(values, dtype=np.uint8)
+                canonical.flat[start:stop] = block
+                present.update(int(value) for value in np.unique(block) if int(value) != 0)
+                if progress:
+                    progress(index, total, f"Validating AI label slice data ({index}/{total})...")
+            existing = 0
+            if mask_ref is not None:
+                elements_current = max(
+                    1, (8 * 1024 * 1024) // max(1, int(mask_ref.dtype.itemsize))
+                )
+                for start in range(0, int(mask_ref.size), elements_current):
+                    stop = min(int(mask_ref.size), start + elements_current)
+                    existing += int(np.count_nonzero(mask_ref.flat[start:stop]))
+            return {
+                "mask": canonical,
+                "source_label_ids": tuple(sorted(present)),
+                "existing": existing,
+            }
+
+        try:
+            loaded = self._run_array_task_sync(
+                "Load AI Mask", "Reading and validating AI segmentation off the UI thread...",
+                load_and_validate, cancellable=True,
+            )
+        except Exception as exc:
+            notifications.warning(self, "Import failed", str(exc))
+            self._ai_log_msg(f"Import failed: {exc}")
+            return
+        if loaded is None:
+            self.status.setText("AI mask loading cancelled.")
+            return
+
+        def state_is_current():
+            return (
+                self._segmentation_revision == revision
+                and self.seg_model is model_ref
+                and self.volume is volume_ref
+                and self.mask is mask_ref
+                and (model_ref is None or model_ref.labels is labels_ref)
+            )
+
+        if not state_is_current():
+            self.status.setText("Segmentation changed while loading the AI mask; please retry.")
+            return
+        source_label_ids = list(loaded["source_label_ids"])
+        existing = int(loaded["existing"])
+        result_model = getattr(self, "_ai_last_result_model_id", None) or result.get("model_id") or ""
+        result_job = getattr(self, "_ai_last_result_job_id", None) or ""
+        message = "Import AI mask into the current segmentation mask?"
+        if result_model:
+            message = f"Import AI mask from model '{result_model}' into the current segmentation mask?"
+        if existing > 0:
+            message += f"\n\nCurrent mask has {existing} labeled voxels. Replace it with the AI result?"
+        if result_job:
+            message += f"\n\nJob: {result_job}"
+        confirmed = notifications.question(
+            self, "Import AI mask", message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmed != QMessageBox.StandardButton.Yes:
+            return
+        if not state_is_current():
+            self.status.setText("Segmentation changed during AI import confirmation; please retry.")
+            return
+        history_snapshot = self._capture_edit_history(full=True)
+        if history_snapshot is None or history_snapshot.get("_revision") != revision:
+            self.status.setText("Segmentation changed while preparing undo; AI import was not started.")
+            return
+
+        model_dtype = labels_ref.dtype if labels_ref is not None else np.dtype(np.uint8)
+        active_before = int(getattr(model_ref, "active_label", 1)) if model_ref is not None else 1
+        source_mask = loaded["mask"]
+
+        def prepare_result(progress=None):
+            labels_full = source_mask
+            label_ids = tuple(source_label_ids)
+            model_labels = None
+            if model_ref is not None and len(label_ids) > 1:
+                model_labels = labels_full.astype(model_dtype, copy=False)
+                active = int(label_ids[0])
+                display_mask = _label_mask_background(
+                    model_labels, active, progress, description="AI active segment"
+                )
+            elif model_ref is not None:
+                active = int(label_ids[0]) if label_ids and label_ids[0] != 1 else active_before
+                if not label_ids:
+                    display_mask = np.zeros(labels_full.shape, dtype=np.uint8)
+                else:
+                    display_mask = (labels_full > 0).astype(np.uint8)
+            elif not label_ids:
+                active = 1
+                display_mask = np.zeros(labels_full.shape, dtype=np.uint8)
+            elif len(label_ids) == 1 and label_ids[0] == 1:
+                active = 1
+                display_mask = (labels_full > 0).astype(np.uint8)
+            else:
+                active = 1
+                display_mask = labels_full
+            if progress:
+                progress(1, 1, "AI mask ready to install.")
+            return {
+                "display_mask": display_mask,
+                "model_labels": model_labels,
+                "active": active,
+            }
+
+        try:
+            prepared = self._run_array_task_sync(
+                "Prepare AI Import", "Preparing AI segmentation off the UI thread...",
+                prepare_result, cancellable=True,
+            )
+        except Exception as exc:
+            notifications.warning(self, "Import failed", str(exc))
+            return
+        if prepared is None:
+            self.status.setText("AI mask import cancelled.")
+            return
+        if not state_is_current():
+            self.status.setText("Segmentation changed during AI import; no data was installed.")
+            return
+
+        try:
+            self.mask = prepared["display_mask"]
+            if model_ref is not None:
+                if prepared["model_labels"] is not None:
+                    model_ref.set_labels(prepared["model_labels"], copy_data=False)
+                if len(source_label_ids) > 1:
+                    model_ref.active_label = int(prepared["active"])
+                elif len(source_label_ids) == 1 and source_label_ids[0] != 1:
+                    model_ref.active_label = int(source_label_ids[0])
+                if len(source_label_ids) > 1:
+                    from ..segmentation_model import SegmentDef
+                    palette = [
+                        "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                        "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                    ]
+                    for value in source_label_ids:
+                        if value not in model_ref.segments:
+                            model_ref.segments[value] = SegmentDef(
+                                label=value, name=f"Segment {value}",
+                                color=palette[(value - 1) % len(palette)],
+                            )
+                elif len(source_label_ids) == 1 and source_label_ids[0] != 1:
+                    from ..segmentation_model import SegmentDef
+                    value = int(source_label_ids[0])
+                    if value not in model_ref.segments:
+                        palette = [
+                            "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                            "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                        ]
+                        model_ref.segments[value] = SegmentDef(
+                            label=value, name=f"Segment {value}",
+                            color=palette[(value - 1) % len(palette)],
+                        )
+                if prepared["model_labels"] is None:
+                    if not self._sync_mask_to_model():
+                        raise RuntimeError("Could not synchronize the imported mask to the segment labelmap.")
+                else:
+                    self._sync_segment_combo()
+                    self._sync_segment_style_fields()
+                    self._sync_segment_table()
+
+            label_names = {}
+            for key, value in (result.get("labels") or {}).items():
+                try:
+                    label_id = int(key)
+                    if label_id > 0 and str(value).strip():
+                        label_names[label_id] = str(value).strip()
+                except (TypeError, ValueError):
+                    continue
+            affected_ids = []
+            if len(source_label_ids) > 1:
+                affected_ids = list(source_label_ids)
+            elif source_label_ids and model_ref is not None:
+                source_id = int(source_label_ids[0])
+                affected_ids = [int(model_ref.active_label) if source_id == 1 else source_id]
+            if (model_ref is not None and len(source_label_ids) == 1
+                    and source_label_ids[0] == 1 and int(model_ref.active_label) != 1
+                    and 1 in label_names):
+                label_names[int(model_ref.active_label)] = label_names.pop(1)
+            if model_ref is not None and label_names:
+                from ..segmentation_model import SegmentDef
+                palette = [
+                    "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
+                    "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
+                ]
+                for label_id in affected_ids:
+                    name = label_names.get(label_id)
+                    if not name:
+                        continue
+                    segment = model_ref.segments.get(label_id)
+                    if segment is None:
+                        model_ref.segments[label_id] = SegmentDef(
+                            label=label_id, name=name,
+                            color=palette[(label_id - 1) % len(palette)],
+                        )
+                    elif not segment.name or segment.name.startswith("Segment "):
+                        segment.name = name
+                self._sync_segment_combo()
+
+            if len(source_label_ids) > 1:
+                ai_segment_ids = source_label_ids
+            elif source_label_ids and model_ref is not None:
+                source_id = int(source_label_ids[0])
+                ai_segment_ids = [int(model_ref.active_label) if source_id == 1 else source_id]
+            else:
+                ai_segment_ids = []
             try:
-                if hasattr(self, 'opacity_slider') and self.opacity_slider.value() < 15:
+                if hasattr(self, "opacity_slider") and self.opacity_slider.value() < 15:
                     self.opacity_slider.setValue(35)
             except Exception:
                 pass
-            # Jump to a slice that contains the imported mask.
-            try:
-                nvox = int((self.mask > 0).sum())
-                if nvox > 0:
-                    zs, ys, xs = np.where(self.mask > 0)
-                    zc, yc, xc = int(np.median(zs)), int(np.median(ys)), int(np.median(xs))
-                    self.axial.slider.setValue(zc)
-                    self.coronal.slider.setValue(yc)
-                    self.sagittal.slider.setValue(xc)
-            except Exception:
-                pass
+
             self._refresh_all()
             self._update_stats()
             self.maskChanged.emit(self.mask)
-            nvox = int((self.mask > 0).sum())
+            self._record_history_snapshot(history_snapshot)
+            summary = self._run_array_task_sync(
+                "Summarize AI Mask", "Summarizing imported segmentation off the UI thread...",
+                lambda progress=None: _summarize_label_volume_background(self.mask, progress),
+            )
+            if summary is None:
+                summary = {"count": 0, "labels": (), "centroid_zyx": None}
+            nvox = int(summary["count"])
+            lbls = list(summary["labels"])
+            centroid = summary["centroid_zyx"]
+            if model_ref is not None:
+                if prepared["model_labels"] is not None:
+                    present_for_provenance = source_label_ids
+                elif nvox > 0:
+                    present_for_provenance = [int(model_ref.active_label)]
+                else:
+                    present_for_provenance = []
+                self._mark_segments_ai(
+                    ai_segment_ids,
+                    job_id=str(result_job or result.get("job_id") or ""),
+                    model_id=str(result_model or ""),
+                    model_hash=str(result.get("model_hash") or ""),
+                    present_labels=present_for_provenance,
+                )
+            if nvox > 0 and centroid is not None:
+                zc, yc, xc = centroid
+                self.axial.slider.setValue(zc)
+                self.coronal.slider.setValue(yc)
+                self.sagittal.slider.setValue(xc)
             if nvox == 0:
                 self._ai_log_msg("AI mask imported but it is EMPTY (0 voxels). Check model/output/logs.")
-                notifications.warning(self, "Empty mask", "The AI result was imported but contains 0 labeled voxels. No overlay will be visible.\n\nPossible causes: wrong model for this image, model not installed/loaded, or the inference failed to produce a segmentation.")
+                notifications.warning(
+                    self, "Empty mask",
+                    "The AI result was imported but contains 0 labeled voxels. No overlay will be visible.\n\n"
+                    "Possible causes: wrong model for this image, model not installed/loaded, or the inference failed to produce a segmentation.",
+                )
             else:
-                lbls = [int(v) for v in np.unique(self.mask) if int(v) != 0]
-                self._ai_log_msg(f"AI mask imported ({nvox} voxels, labels={lbls}). View jumped to mask centroid. You can edit/refine it manually.")
+                self._ai_log_msg(
+                    f"AI mask imported ({nvox} voxels, labels={lbls}). "
+                    "View jumped to mask centroid. You can edit/refine it manually."
+                )
                 self.status.setText(f"AI mask imported: {nvox} voxels (labels {lbls})")
-        except Exception as e:
-            notifications.warning(self, "Import failed", str(e))
-            self._ai_log_msg(f"Import failed: {e}")
+            self._refresh_hover_tooltips()
+        except Exception as exc:
+            notifications.warning(self, "Import failed", str(exc))
+            self._ai_log_msg(f"Import failed: {exc}")
 
     def _active_overlay_rgb(self) -> tuple[int, int, int]:
         # Default cyan
@@ -7020,7 +9804,11 @@ class SegmentationDialog(QWidget):
         return r, g, b
 
     def _compose(self, base_slice: np.ndarray, mask_slice: Optional[np.ndarray], alpha: float) -> QImage:
-        gray = _normalize_to_u8(base_slice, self._wc, self._ww)
+        try:
+            display_options = self._display_render_options()
+        except AttributeError:
+            display_options = {"invert": bool(getattr(self, "_invert", False))}
+        gray = _normalize_to_u8(base_slice, self._wc, self._ww, **display_options)
         h, w = gray.shape
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         rgba[..., 0] = gray

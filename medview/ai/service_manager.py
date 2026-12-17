@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Optional
 import os
 import sys
+import threading
 
-from PySide6.QtCore import QObject, QProcess, Signal
+from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 
 @dataclass
@@ -32,11 +33,15 @@ class AIServiceManager(QObject):
     errorReceived = Signal(str)
     started = Signal()
     stopped = Signal(int)
+    _reachabilityChecked = Signal(int, bool)
 
     def __init__(self, config: AIServiceConfig | None = None, parent=None):
         super().__init__(parent)
         self.config = config or AIServiceConfig()
         self._process: Optional[QProcess] = None
+        self._start_pending = False
+        self._start_generation = 0
+        self._reachabilityChecked.connect(self._on_reachability_checked)
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
@@ -71,11 +76,43 @@ class AIServiceManager(QObject):
         if self.is_running():
             self.statusChanged.emit("AI service already running")
             return True
-        if self._is_service_reachable():
-            self.statusChanged.emit(f"AI service is already reachable at {self.config.base_url}")
-            self.started.emit()
+        if self._start_pending:
+            self.statusChanged.emit("AI service start is already being checked")
             return True
 
+        # Both the health probe and process startup can take seconds. The probe
+        # runs off the GUI thread; QProcess itself is launched asynchronously.
+        self._start_pending = True
+        self._start_generation += 1
+        generation = self._start_generation
+        self.statusChanged.emit(f"Checking whether an AI service is already reachable at {self.config.base_url}...")
+        threading.Thread(
+            target=self._probe_service_reachability,
+            args=(generation,),
+            name="medview-ai-service-probe",
+            daemon=True,
+        ).start()
+        return True
+
+    def _probe_service_reachability(self, generation: int) -> None:
+        reachable = self._is_service_reachable()
+        try:
+            self._reachabilityChecked.emit(generation, reachable)
+        except RuntimeError:
+            # The owning window may have been closed while the short probe ran.
+            pass
+
+    def _on_reachability_checked(self, generation: int, reachable: bool) -> None:
+        if not self._start_pending or generation != self._start_generation:
+            return
+        if reachable:
+            self._start_pending = False
+            self.statusChanged.emit(f"AI service is already reachable at {self.config.base_url}")
+            self.started.emit()
+            return
+        self._launch_service_process()
+
+    def _launch_service_process(self) -> None:
         project_root = self.config.project_root or self._default_project_root()
         python_exe = self._resolve_python_executable(project_root)
 
@@ -88,16 +125,13 @@ class AIServiceManager(QObject):
             proc.setArguments(["-u", "-m", "ai_service.main"])
         proc.setWorkingDirectory(project_root)
 
-        # inherit system env
         from PySide6.QtCore import QProcessEnvironment
         penv = QProcessEnvironment.systemEnvironment()
         penv.insert("MEDVIEW_AI_HOST", self.config.host)
         penv.insert("MEDVIEW_AI_PORT", str(self.config.port))
-        # Pass through optional auth token for local-service hardening.
         token = os.environ.get("MEDVIEW_AI_TOKEN", "").strip()
         if token:
             penv.insert("MEDVIEW_AI_TOKEN", token)
-        # Ensure project root is importable
         existing_pp = penv.value("PYTHONPATH")
         penv.insert("PYTHONPATH", project_root + (os.pathsep + existing_pp if existing_pp else ""))
         proc.setProcessEnvironment(penv)
@@ -105,32 +139,42 @@ class AIServiceManager(QObject):
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(self._on_output)
         proc.readyReadStandardError.connect(self._on_error)
+        proc.started.connect(self._on_process_started)
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error_occurred)
 
         self._process = proc
         self.statusChanged.emit(f"Starting AI service on {self.config.host}:{self.config.port} (python: {python_exe})...")
         proc.start()
-        started = proc.waitForStarted(5000)
-        if not started:
-            self.statusChanged.emit("Failed to start AI service process")
-            return False
+
+    def _on_process_started(self) -> None:
+        self._start_pending = False
         self.statusChanged.emit("AI service process started")
         self.started.emit()
-        return True
 
     def stop_service(self) -> None:
+        if self._start_pending and not self.is_running():
+            self._start_pending = False
+            self._start_generation += 1  # invalidate any outstanding health-probe result
+            self.statusChanged.emit("AI service start cancelled")
+            return
         if not self._process:
             self.statusChanged.emit("AI service is not running")
             return
         if self._process.state() == QProcess.ProcessState.NotRunning:
             self.statusChanged.emit("AI service is not running")
             return
+        proc = self._process
         self.statusChanged.emit("Stopping AI service...")
-        self._process.terminate()
-        if not self._process.waitForFinished(3000):
-            self._process.kill()
-            self._process.waitForFinished(2000)
+        proc.terminate()
+        QTimer.singleShot(3000, lambda process=proc: self._kill_if_running(process))
+
+    def _kill_if_running(self, process: QProcess) -> None:
+        try:
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.kill()
+        except RuntimeError:
+            pass
 
     def _default_project_root(self) -> str:
         # medview/medview/ai/service_manager.py -> project root is .../medview
@@ -151,9 +195,15 @@ class AIServiceManager(QObject):
             self.errorReceived.emit(data.rstrip())
 
     def _on_finished(self, code: int, _status) -> None:
+        self._start_pending = False
         self.statusChanged.emit(f"AI service exited (code {code})")
         self.stopped.emit(code)
 
     def _on_error_occurred(self, err) -> None:
+        if self._process is None or self._process.state() == QProcess.ProcessState.NotRunning:
+            was_starting = self._start_pending
+            self._start_pending = False
+            if was_starting:
+                self.stopped.emit(-1)
         self.errorReceived.emit(f"AI service process error: {err}")
         self.statusChanged.emit("AI service process error")

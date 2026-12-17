@@ -228,10 +228,7 @@ scikit-image (installed), VTK 9.x (installed — wire it into 3D), pynetdicom 3.
 - `pytest-qt` — UI tests; `hypothesis` — fuzz the DICOM parser (a crash on a malformed file is both a bug
   and a security issue).
 
-**AI stack (when you go there):** the `ai_service` is already designed around MONAI bundles + PyTorch on a
-separate process. For deployment-friendly inference consider **ONNX Runtime** (smaller footprint, fewer
-GPU issues). Whatever you pick: pin model weights by **SHA-256**, log model id + hash + version with every
-result, and keep the "candidate mask, not a diagnosis" framing until there is a clinical evaluation file.
+**AI stack (experimental, not clinically validated):** `ai_service` now has the existing MONAI bundle path and an optional TotalSegmentator backend (CT `total`, MR `total_mr`) in a separate process. The TotalSegmentator runner uses a cancellable child process, reads labels from upstream task metadata, and disables anonymous usage statistics by default; weights can still download from upstream on first use. Remaining work: real-model accuracy/geometry validation on target hardware, pinned/checksummed weights, multi-sequence MR input support, and a clinical evaluation file before any clinical claim.
 
 **Packaging & release:** the Nuitka script exists. Add: code signing (Windows Authenticode / Linux GPG),
 reproducible builds, an SBOM (CycloneDX), installer, and an update/version manifest. Record the full

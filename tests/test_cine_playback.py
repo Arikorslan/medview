@@ -308,7 +308,10 @@ def failing_ensure(image):
 w._ensure_pixels = failing_ensure
 
 # Outside cine the warning dialog is still shown (behaviour unchanged).
-w.slice_slider.setValue(1); app.processEvents()
+w.slice_slider.setValue(1)
+deadline = time.time() + 2.0
+while not modal_calls and time.time() < deadline:
+    app.processEvents(); time.sleep(0.005)
 assert len(modal_calls) == 1 and modal_calls[0][0] == "Pixel load error", modal_calls
 
 # During cine: no modal dialog at all, and playback stops after 3 bad slices

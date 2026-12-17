@@ -8,6 +8,19 @@ from shared.ai_protocol.schemas import (
 from ...engine.inference_engine import InferenceEngine
 
 router = APIRouter()
+_DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _max_input_bytes() -> int:
+    """Read the optional upload guard without disabling it on a bad env value."""
+    import os
+
+    raw = os.environ.get("MEDVIEW_AI_MAX_INPUT_BYTES", str(_DEFAULT_MAX_INPUT_BYTES))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_INPUT_BYTES
+    return value if value > 0 else _DEFAULT_MAX_INPUT_BYTES
 
 
 @router.post("/jobs", response_model=JobSubmitResponse)
@@ -20,6 +33,18 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
     model = reg.get(req.model_id)
     if not model:
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model_id}")
+    if model.backend not in {"threshold", "monai_bundle", "totalsegmentator"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported model backend: {model.backend}")
+    if model.backend == "monai_bundle" and not model.installed:
+        raise HTTPException(status_code=400, detail=f"Model bundle '{model.bundle_id}' is not installed.")
+    if model.backend == "totalsegmentator" and not model.installed:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "TotalSegmentator is not installed in the AI-service Python environment. "
+                "Install it there, then restart the service."
+            ),
+        )
 
     # Validate input
     input_path = Path(req.input_path).expanduser()
@@ -68,7 +93,7 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
     # Basic size guard (prevents accidental huge loads).
     try:
         size = resolved.stat().st_size
-        max_bytes = int(_os.environ.get("MEDVIEW_AI_MAX_INPUT_BYTES", str(2 * 1024 * 1024 * 1024)))
+        max_bytes = _max_input_bytes()
         if size > max_bytes:
             raise HTTPException(status_code=400, detail="Input file is too large")
     except HTTPException:
@@ -91,7 +116,7 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
         engine = InferenceEngine(cfg.models_dir)
         job_out = out_dir / job_obj.job_id
         job_out.mkdir(parents=True, exist_ok=True)
-        if req.model_id == "pipeline_test_threshold" or model.bundle_id is None:
+        if model.backend == "threshold":
             result = engine.run_test_threshold(
                 model_id=req.model_id,
                 input_path=str(resolved),
@@ -101,7 +126,22 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
                 progress=progress,
                 is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),
             )
+        elif model.backend == "totalsegmentator":
+            result = engine.run_totalsegmentator(
+                model_id=req.model_id,
+                task_name=model.task_id,
+                modality=model.modality,
+                input_path=str(resolved),
+                output_dir=str(job_out),
+                geometry=req.geometry.model_dump(),
+                device=req.device or cfg.default_device,
+                parameters=req.parameters,
+                progress=progress,
+                is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),
+            )
         else:
+            if not model.bundle_id:
+                raise RuntimeError(f"MONAI bundle model '{model.id}' is missing its bundle_id")
             result = engine.run_bundle(
                 model_id=req.model_id,
                 bundle_id=model.bundle_id,

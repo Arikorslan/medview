@@ -10,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QSize, QTimer, QObject, Signal, QThread
+from PySide6.QtCore import Qt, QSize, QTimer, QObject, Signal, QThread, QSettings
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -42,8 +42,15 @@ from .widgets import StudyBrowser, MetadataPanel, WindowLevelPanel
 from .widgets.mpr_workstation import MPRWorkstation
 from .widgets.pacs_dialog import PacsDialog
 from .widgets.tools_panel import ToolsPanel
-from .widgets.segmentation_dialog import SegmentationDialog
+from .widgets.segmentation_dialog import (
+    ROTATION_BEHAVIOR_ASK,
+    ROTATION_BEHAVIOR_KEEP,
+    ROTATION_BEHAVIOR_PHYSICAL,
+    SegmentationDialog,
+)
 from .widgets.body_localizer import BodyLocalizerWidget
+from .volume_preparation import PreparedVolume, prepare_series_volume
+from .qt_tasks import run_background_task
 from . import icons as app_icons
 
 
@@ -158,6 +165,20 @@ class MainWindow(QMainWindow):
         self.resize(1500, 920)
         self.setMinimumSize(1100, 700)
         self.setAcceptDrops(True)
+        self._settings_store = QSettings("MedView", "MedView")
+        stored_rotation_behavior = self._settings_store.value(
+            "segmentation/rotation_behavior", ROTATION_BEHAVIOR_ASK
+        )
+        stored_rotation_behavior = str(stored_rotation_behavior or ROTATION_BEHAVIOR_ASK)
+        self._rotation_behavior = (
+            stored_rotation_behavior
+            if stored_rotation_behavior in (
+                ROTATION_BEHAVIOR_ASK,
+                ROTATION_BEHAVIOR_KEEP,
+                ROTATION_BEHAVIOR_PHYSICAL,
+            )
+            else ROTATION_BEHAVIOR_ASK
+        )
         # Window icon
         try:
             icon_path = Path(__file__).resolve().parent / "resources" / "app_icon.png"
@@ -187,6 +208,7 @@ class MainWindow(QMainWindow):
         # stops once this many fail in a row so a bad file cannot loop forever.
         self._cine_decode_failures = 0
         self._cine_max_failures = 3
+        self._cine_session_generation = 0
         # Background decoder that keeps the next slices ready for cine.
         self._cine_prefetch = _PrefetchWorker()
 
@@ -198,13 +220,42 @@ class MainWindow(QMainWindow):
         self._pending_load_paths: set[str] = set()
         self._pending_errors: list[tuple[str, str]] = []
         self._last_loaded_image: Optional[DicomImage] = None
+        self._path_discovery_task = None
+        self._path_discovery_generation = 0
+        self._load_task = None
+        self._load_commit_generation = 0
+        self._display_generation = 0
+        self._display_decode_task = None
+        self._display_decode_request = None
+        self._display_decode_generation = 0
+        self._closing = False
+
+        # The full prepared volume is shared by inline MPR, the MPR workspace,
+        # and Segmentation so opening a second view does not decode/stack again.
+        self._prepared_volume_cache: tuple[SeriesNode, PreparedVolume] | None = None
+        self._mpr2d_volume = None
+        self._mpr2d_volume_series_id = None
+        self._mpr2d_volume_task = None
+        self._mpr2d_generation = 0
+        self._mpr2d_refresh_task = None
+        self._mpr2d_pending_request = None
+        self._mpr2d_refresh_generation = 0
+        self._mpr2d_refresh_timer = QTimer(self)
+        self._mpr2d_refresh_timer.setSingleShot(True)
+        self._mpr2d_refresh_timer.setInterval(25)
+        self._mpr2d_refresh_timer.timeout.connect(self._start_pending_mpr2d_refresh)
 
         # MPR window
         self._mpr_dialog: Optional[MPRWorkstation] = None
+        self._mpr_tab_series_id = None
         self._pacs_dialog: Optional[PacsDialog] = None
         self._slicer3d_window = None
         self._segmentation_window: Optional[SegmentationDialog] = None
+        self._segmentation_window_series_id = None
+        self._seg_tab_widget = None
+        self._seg_tab_series_id = None
         self._segmentation_mask = None
+        self._segmentation_mask_series_id = None
 
         # Pixel LRU cache (lazy loading for large series)
         self._pixel_cache: OrderedDict[str, DicomImage] = OrderedDict()
@@ -853,6 +904,40 @@ class MainWindow(QMainWindow):
         form.addRow("", hint)
         layout.addWidget(theme_group)
 
+        segmentation_group = QGroupBox("Segmentation Views")
+        segmentation_form = QFormLayout(segmentation_group)
+        segmentation_form.setContentsMargins(10, 12, 10, 10)
+        segmentation_form.setSpacing(8)
+
+        self.rotation_behavior_combo = QComboBox()
+        self.rotation_behavior_combo.addItem("Ask on every rotation", ROTATION_BEHAVIOR_ASK)
+        self.rotation_behavior_combo.addItem("Keep current sizing", ROTATION_BEHAVIOR_KEEP)
+        self.rotation_behavior_combo.addItem(
+            "Preserve physical scale", ROTATION_BEHAVIOR_PHYSICAL
+        )
+        rotation_index = self.rotation_behavior_combo.findData(
+            getattr(self, "_rotation_behavior", ROTATION_BEHAVIOR_ASK)
+        )
+        self.rotation_behavior_combo.setCurrentIndex(max(0, rotation_index))
+        self.rotation_behavior_combo.setToolTip(
+            "Choose whether segmentation views ask, keep their current sizing, "
+            "or preserve physical scale when rotated."
+        )
+        self.rotation_behavior_combo.currentIndexChanged.connect(
+            self._on_rotation_behavior_changed
+        )
+        segmentation_form.addRow("Rotation behavior:", self.rotation_behavior_combo)
+
+        rotation_hint = QLabel(
+            "When asked, Yes keeps the current view sizing; No adjusts for voxel "
+            "spacing at the same displayed scale. Flips retain scale. Independent "
+            "width/height changes remain available through Adjust Size."
+        )
+        rotation_hint.setWordWrap(True)
+        rotation_hint.setStyleSheet("color: #888; font-size: 11px;")
+        segmentation_form.addRow("", rotation_hint)
+        layout.addWidget(segmentation_group)
+
         layout.addStretch(1)
         return w
 
@@ -882,6 +967,32 @@ class MainWindow(QMainWindow):
             theme = "light"
         self._theme = theme
         self._apply_style()
+
+    def _on_rotation_behavior_changed(self, _index: int = 0) -> None:
+        try:
+            behavior = self.rotation_behavior_combo.currentData()
+        except Exception:
+            behavior = ROTATION_BEHAVIOR_ASK
+        if behavior not in (
+            ROTATION_BEHAVIOR_ASK,
+            ROTATION_BEHAVIOR_KEEP,
+            ROTATION_BEHAVIOR_PHYSICAL,
+        ):
+            behavior = ROTATION_BEHAVIOR_ASK
+        self._rotation_behavior = behavior
+        self._settings_store.setValue("segmentation/rotation_behavior", behavior)
+        self._settings_store.sync()
+
+        # Apply the preference immediately to an open standalone or embedded
+        # segmentation workspace; newly opened workspaces receive it as well.
+        for name in ("_segmentation_window", "_seg_tab_widget"):
+            dialog = getattr(self, name, None)
+            if dialog is None:
+                continue
+            try:
+                dialog.set_rotation_behavior(behavior)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ Style
     def _apply_style(self) -> None:
@@ -1314,6 +1425,65 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _prepared_volume_for_series(self, series: SeriesNode) -> PreparedVolume | None:
+        cached = self._prepared_volume_cache
+        if cached is not None and cached[0] is series:
+            return cached[1]
+        return None
+
+    def _remember_prepared_volume(
+        self, prepared: PreparedVolume, source_series: SeriesNode
+    ) -> None:
+        """Cache one current-series volume and share it with workspaces still loading."""
+        if (
+            self._closing
+            or source_series is not self._current_series
+            or not isinstance(prepared, PreparedVolume)
+        ):
+            return
+        cached = self._prepared_volume_cache
+        if cached is not None and cached[0] is source_series and cached[1] is prepared:
+            return
+        self._prepared_volume_cache = (source_series, prepared)
+        series_id = id(source_series)
+        if (
+            self._mpr2d_volume is None
+            or self._mpr2d_volume_series_id != series_id
+        ):
+            if self._mpr2d_volume_task is not None:
+                self._cancel_mpr2d_preparation()
+            self._adopt_mpr2d_prepared_volume(prepared, series_id)
+            if hasattr(self, "_mpr2d_panel"):
+                self._refresh_mpr2d_views()
+
+        # If two workspaces were opened together, the first one to finish can
+        # cancel the other one's duplicate decode/stack job and install this
+        # same array instead.
+        candidates = (
+            (getattr(self, "_mpr_dialog", None), getattr(self, "_mpr_tab_series_id", None)),
+            (getattr(self, "_seg_tab_widget", None), getattr(self, "_seg_tab_series_id", None)),
+            (
+                getattr(self, "_segmentation_window", None),
+                getattr(self, "_segmentation_window_series_id", None),
+            ),
+        )
+        for widget, candidate_series_id in candidates:
+            if widget is None or candidate_series_id != series_id:
+                continue
+            needs_volume = (
+                hasattr(widget, "engine") and getattr(widget, "engine", None) is None
+            ) or (
+                hasattr(widget, "volume") and getattr(widget, "volume", None) is None
+            )
+            if not needs_volume:
+                continue
+            adopter = getattr(widget, "use_prepared_volume", None)
+            if adopter is not None:
+                try:
+                    adopter(prepared)
+                except Exception:
+                    pass
+
     # ------------------------------------------------------------------ Inline 2D MPR panel
     def _update_mpr2d_visibility(self):
         try:
@@ -1325,71 +1495,174 @@ class MainWindow(QMainWindow):
             self._mpr2d_axial_wrap.setVisible(show_ax)
             any_on = show_cor or show_sag or show_ax
             self._mpr2d_panel.setVisible(any_on)
-            if any_on:
-                self._refresh_mpr2d_views()
+            self._refresh_mpr2d_views()
         except Exception:
             pass
 
+    def _adopt_mpr2d_prepared_volume(
+        self, prepared: PreparedVolume, series_id: int
+    ) -> None:
+        self._mpr2d_volume = prepared.volume
+        self._mpr2d_volume_series_id = series_id
+        self._mpr2d_ref_imgs = prepared.images
+        self._mpr2d_spacing_row = prepared.spacing_row
+        self._mpr2d_spacing_col = prepared.spacing_col
+        self._mpr2d_slice_spacing = prepared.spacing_slice
+
     def _ensure_mpr2d_volume(self):
-        import numpy as np
+        """Return a cached inline-MPR volume or start cancellable preparation."""
         series = self._current_series
         if series is None or len(series.images) < 2:
+            self._cancel_mpr2d_preparation()
             self._mpr2d_volume = None
             self._mpr2d_volume_series_id = None
             return None
         sid = id(series)
         if self._mpr2d_volume is not None and self._mpr2d_volume_series_id == sid:
             return self._mpr2d_volume
-        # Build volume (ensure pixels loaded)
-        imgs = series.images
-        # verify same dimensions
-        first = imgs[0]
-        try:
-            self._ensure_pixels(first)
-        except Exception:
-            return None
-        rows, cols = first.rows, first.cols
-        vol_slices = []
-        ref_imgs = []
-        for im in imgs:
-            if im.rows != rows or im.cols != cols:
-                continue
+        prepared = self._prepared_volume_for_series(series)
+        if prepared is not None:
+            if self._mpr2d_volume_task is not None:
+                self._cancel_mpr2d_preparation()
+            self._adopt_mpr2d_prepared_volume(prepared, sid)
+            return self._mpr2d_volume
+        handle = self._mpr2d_volume_task
+        if handle is not None and handle.is_running():
+            if getattr(self, '_mpr2d_requested_series_id', None) == sid:
+                return None
+            self._cancel_mpr2d_preparation()
+        self._start_mpr2d_preparation(series)
+        return None
+
+    def _start_mpr2d_preparation(self, series: SeriesNode) -> None:
+        sid = id(series)
+        if self._closing:
+            return
+        from .qt_tasks import run_background_task
+
+        self._mpr2d_generation += 1
+        generation = self._mpr2d_generation
+        self._mpr2d_requested_series_id = sid
+        images = list(series.images)
+
+        def work(progress=None):
+            return prepare_series_volume(
+                images,
+                progress=progress,
+                decode_missing=True,
+                min_slices=2,
+            )
+
+        def is_current() -> bool:
+            return (
+                not self._closing
+                and generation == self._mpr2d_generation
+                and self._current_series is series
+            )
+
+        def ready(prepared):
+            if not is_current():
+                return
+            self._mpr2d_volume_task = None
+            self._adopt_mpr2d_prepared_volume(prepared, sid)
+            self._remember_prepared_volume(prepared, series)
+            if prepared.decode_errors:
+                self._mpr2d_info.setText(
+                    f"MPR ready; {len(prepared.decode_errors)} slice(s) could not be decoded."
+                )
+            self._refresh_mpr2d_views()
+
+        def failed(message):
+            if not is_current():
+                return
+            self._mpr2d_volume_task = None
+            self._mpr2d_info.setText(f"MPR unavailable: {message}")
+
+        def cancelled():
+            if not is_current():
+                return
+            self._mpr2d_volume_task = None
+            self._mpr2d_info.setText("MPR preparation cancelled.")
+
+        self._mpr2d_info.setText("Preparing inline MPR volume in the background...")
+        self._mpr2d_volume_task = run_background_task(
+            self,
+            title="Prepare Inline MPR",
+            label="Decoding slices and preparing coronal/sagittal views...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=len(images),
+            cancellable=True,
+            modal=False,
+        )
+
+    def _cancel_mpr2d_preparation(self) -> None:
+        self._mpr2d_generation += 1
+        handle = self._mpr2d_volume_task
+        if handle is not None:
             try:
-                self._ensure_pixels(im)
+                handle.cancel()
             except Exception:
-                continue
-            if im.modality_pixels is None:
-                continue
-            vol_slices.append(np.asarray(im.modality_pixels, dtype=np.float32))
-            ref_imgs.append(im)
-        if len(vol_slices) < 2:
-            self._mpr2d_volume = None
-            self._mpr2d_volume_series_id = None
-            return None
-        vol = np.stack(vol_slices, axis=0)
-        self._mpr2d_volume = vol
-        self._mpr2d_volume_series_id = sid
-        self._mpr2d_ref_imgs = ref_imgs
-        # spacing info
-        mid = ref_imgs[len(ref_imgs)//2]
-        sp = getattr(mid, 'pixel_spacing', None)
-        self._mpr2d_spacing_row = float(sp[0]) if sp else 1.0
-        self._mpr2d_spacing_col = float(sp[1]) if sp else 1.0
-        # estimate slice spacing
+                pass
+        self._mpr2d_volume_task = None
+        self._mpr2d_requested_series_id = None
+        self._cancel_mpr2d_refresh()
+
+    def _cancel_mpr2d_refresh(self) -> None:
+        self._mpr2d_refresh_generation += 1
+        self._mpr2d_pending_request = None
         try:
-            from .widgets.mpr_dialog import _estimate_slice_spacing
-            sl = _estimate_slice_spacing(ref_imgs)
+            self._mpr2d_refresh_timer.stop()
         except Exception:
-            sl = None
-        self._mpr2d_slice_spacing = float(sl) if sl and sl > 0 else 1.0
-        return self._mpr2d_volume
+            pass
+        handle = self._mpr2d_refresh_task
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _mpr2d_make_qimage(arr2d, spacing_y=1.0, spacing_x=1.0, target_h=260, wc=None, ww=None):
+        """Normalize and scale one MPR plane using worker-safe QImage APIs."""
+        import numpy as np
+        from PySide6.QtGui import QImage
+
+        array = np.asarray(arr2d)
+        if wc is None or ww is None or float(ww) <= 0:
+            amin, amax = float(np.min(array)), float(np.max(array))
+            ww = max(1.0, amax - amin)
+            wc = amin + ww / 2.0
+        lo = float(wc) - float(ww) / 2.0
+        hi = float(wc) + float(ww) / 2.0
+        if hi <= lo:
+            hi = lo + 1.0
+        pixels = np.clip((array - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
+        height, width = pixels.shape
+        image = QImage(
+            pixels.data, width, height, width, QImage.Format.Format_Grayscale8
+        ).copy()
+        sx = max(0.1, float(spacing_x))
+        sy = max(0.1, float(spacing_y))
+        display_h = max(60, int(target_h))
+        display_w = max(60, int(round(display_h * (width * sx) / max(1e-6, height * sy))))
+        if display_w > 700:
+            scale = 700 / display_w
+            display_w = 700
+            display_h = max(60, int(display_h * scale))
+        return image.scaled(
+            display_w,
+            display_h,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
 
     def _mpr2d_make_qpixmap(self, arr2d, spacing_y=1.0, spacing_x=1.0, target_h=260):
-        # arr2d is float32/16
-        import numpy as np
-        from PySide6.QtGui import QImage, QPixmap
-        a = np.asarray(arr2d)
-        # normalize using current viewport window/level when available
+        """Compatibility helper for callers that need a GUI-thread QPixmap."""
+        from PySide6.QtGui import QPixmap
+
         wc = ww = None
         try:
             if self.viewport.image is not None:
@@ -1397,85 +1670,196 @@ class MainWindow(QMainWindow):
                 ww = float(self.viewport._state.window_width)
         except Exception:
             wc = ww = None
-        if wc is None or ww is None or ww <= 0:
-            amin, amax = float(np.min(a)), float(np.max(a))
-            ww = max(1.0, amax - amin)
-            wc = amin + ww / 2.0
-        lo = wc - ww / 2.0
-        hi = wc + ww / 2.0
-        if hi <= lo:
-            hi = lo + 1.0
-        u8 = np.clip((a - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
-        h, w = u8.shape
-        qimg = QImage(u8.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
-        pm = QPixmap.fromImage(qimg)
-        # scale for aspect ratio
-        sx = max(0.1, float(spacing_x))
-        sy = max(0.1, float(spacing_y))
-        # target width/height respecting physical spacing
-        disp_h = max(60, int(target_h))
-        disp_w = max(60, int(round(disp_h * (w * sx) / max(1e-6, (h * sy)))))
-        # limit to reasonable size
-        if disp_w > 700:
-            scale = 700 / disp_w
-            disp_w = 700
-            disp_h = max(60, int(disp_h * scale))
-        return pm.scaled(disp_w, disp_h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        image = self._mpr2d_make_qimage(
+            arr2d, spacing_y, spacing_x, target_h, wc=wc, ww=ww
+        )
+        return QPixmap.fromImage(image)
 
     def _refresh_mpr2d_views(self):
+        """Queue a coalesced inline-MPR render; projections never run on Qt's GUI thread."""
         try:
-            if not hasattr(self, '_mpr2d_panel'):
+            if not hasattr(self, "_mpr2d_panel"):
                 return
             show_cor = self.chk_mpr2d_coronal.isChecked()
             show_sag = self.chk_mpr2d_sagittal.isChecked()
             show_ax = self.chk_mpr2d_axial.isChecked()
             if not (show_cor or show_sag or show_ax):
+                self._cancel_mpr2d_refresh()
                 return
+
             series = self._current_series
             if series is None or len(series.images) < 2:
+                self._cancel_mpr2d_refresh()
                 self._mpr2d_info.setText("Load a multi-slice series")
-                for lbl in (self._mpr2d_coronal_img, self._mpr2d_sagittal_img, self._mpr2d_axial_img):
-                    lbl.clear()
-                    lbl.setText("No multi-slice series")
+                for label in (
+                    self._mpr2d_coronal_img,
+                    self._mpr2d_sagittal_img,
+                    self._mpr2d_axial_img,
+                ):
+                    label.clear()
+                    label.setText("No multi-slice series")
                 return
-            vol = self._ensure_mpr2d_volume()
-            if vol is None:
-                self._mpr2d_info.setText("MPR unavailable for this series")
+
+            volume = self._ensure_mpr2d_volume()
+            if volume is None:
+                handle = getattr(self, "_mpr2d_volume_task", None)
+                if handle is None or not handle.is_running():
+                    self._mpr2d_info.setText("Preparing inline MPR volume...")
                 return
-            zcount, rows, cols = vol.shape
-            zi = max(0, min(zcount - 1, self._current_index))
-            # pick y/x from center (or from last known crosshair? keep simple: center)
-            yi = rows // 2
-            xi = cols // 2
-            # if we have stored mpr2d crosshair, use it
-            yi = max(0, min(rows - 1, int(getattr(self, '_mpr2d_y', yi))))
-            xi = max(0, min(cols - 1, int(getattr(self, '_mpr2d_x', xi))))
 
-            sr = getattr(self, '_mpr2d_spacing_row', 1.0)
-            sc = getattr(self, '_mpr2d_spacing_col', 1.0)
-            ss = getattr(self, '_mpr2d_slice_spacing', 1.0)
-
-            if show_cor:
-                cor = vol[:, yi, :]  # (z, x)
-                pm = self._mpr2d_make_qpixmap(cor, spacing_y=ss, spacing_x=sc, target_h=260)
-                self._mpr2d_coronal_img.setPixmap(pm)
-                self._mpr2d_coronal_title.setText(f"Coronal (Y={yi+1}/{rows})")
-            if show_sag:
-                sag = vol[:, :, xi]  # (z, y)
-                pm = self._mpr2d_make_qpixmap(sag, spacing_y=ss, spacing_x=sr, target_h=260)
-                self._mpr2d_sagittal_img.setPixmap(pm)
-                self._mpr2d_sagittal_title.setText(f"Sagittal (X={xi+1}/{cols})")
-            if show_ax:
-                ax = vol[zi, :, :]  # (y, x)
-                pm = self._mpr2d_make_qpixmap(ax, spacing_y=sr, spacing_x=sc, target_h=260)
-                self._mpr2d_axial_img.setPixmap(pm)
-                self._mpr2d_axial_title.setText(f"Axial (Z={zi+1}/{zcount})")
-            self._mpr2d_info.setText(f"Vol {zcount}x{rows}x{cols} | slice {zi+1}/{zcount}")
-        except Exception as e:
+            z_count, rows, cols = volume.shape
+            zi = max(0, min(z_count - 1, int(self._current_index)))
+            yi = max(0, min(rows - 1, int(getattr(self, "_mpr2d_y", rows // 2))))
+            xi = max(0, min(cols - 1, int(getattr(self, "_mpr2d_x", cols // 2))))
+            wc = ww = None
             try:
-                self._mpr2d_info.setText(f"MPR error: {e}")
+                if self.viewport.image is not None:
+                    wc = float(self.viewport._state.window_center)
+                    ww = float(self.viewport._state.window_width)
+            except Exception:
+                wc = ww = None
+
+            self._mpr2d_refresh_generation += 1
+            self._mpr2d_pending_request = {
+                "generation": self._mpr2d_refresh_generation,
+                "series": series,
+                "volume": volume,
+                "indices": (zi, yi, xi),
+                "shape": (z_count, rows, cols),
+                "visible": (show_cor, show_sag, show_ax),
+                "spacing": (
+                    float(getattr(self, "_mpr2d_spacing_row", 1.0)),
+                    float(getattr(self, "_mpr2d_spacing_col", 1.0)),
+                    float(getattr(self, "_mpr2d_slice_spacing", 1.0)),
+                ),
+                "window": (wc, ww),
+            }
+            self._mpr2d_refresh_timer.start()
+        except Exception as exc:
+            try:
+                self._mpr2d_info.setText(f"MPR error: {exc}")
             except Exception:
                 pass
+
+    def _start_pending_mpr2d_refresh(self) -> None:
+        request = self._mpr2d_pending_request
+        if request is None or self._closing:
+            return
+        if self._mpr2d_refresh_task is not None:
+            try:
+                self._mpr2d_refresh_task.cancel()
+            except Exception:
+                pass
+            return
+
+        self._mpr2d_pending_request = None
+        generation = request["generation"]
+        series = request["series"]
+        volume = request["volume"]
+        zi, yi, xi = request["indices"]
+        z_count, rows, cols = request["shape"]
+        show_cor, show_sag, show_ax = request["visible"]
+        spacing_row, spacing_col, slice_spacing = request["spacing"]
+        wc, ww = request["window"]
+        make_qimage = self._mpr2d_make_qimage
+        handle_ref = {}
+
+        def clear_handle() -> None:
+            handle = handle_ref.get("handle")
+            if self._mpr2d_refresh_task is handle:
+                self._mpr2d_refresh_task = None
+
+        def is_current() -> bool:
+            return (
+                not self._closing
+                and generation == self._mpr2d_refresh_generation
+                and self._current_series is series
+            )
+
+        def work(progress=None):
+            total = int(show_cor) + int(show_sag) + int(show_ax)
+            completed = 0
+            images = {}
+
+            def prepare(key, plane, spacing_y, spacing_x, text):
+                nonlocal completed
+                if progress:
+                    progress(completed, total, text)
+                images[key] = make_qimage(
+                    plane,
+                    spacing_y=spacing_y,
+                    spacing_x=spacing_x,
+                    target_h=260,
+                    wc=wc,
+                    ww=ww,
+                )
+                completed += 1
+                if progress:
+                    progress(completed, total, text)
+
+            if show_cor:
+                prepare("coronal", volume[:, yi, :], slice_spacing, spacing_col,
+                        "Rendering coronal MPR...")
+            if show_sag:
+                prepare("sagittal", volume[:, :, xi], slice_spacing, spacing_row,
+                        "Rendering sagittal MPR...")
+            if show_ax:
+                prepare("axial", volume[zi, :, :], spacing_row, spacing_col,
+                        "Rendering axial MPR...")
+            return images
+
+        def ready(images) -> None:
+            clear_handle()
+            if is_current():
+                try:
+                    from PySide6.QtGui import QPixmap
+
+                    labels = {
+                        "coronal": (self._mpr2d_coronal_img, self._mpr2d_coronal_title,
+                                    f"Coronal (Y={yi + 1}/{rows})"),
+                        "sagittal": (self._mpr2d_sagittal_img, self._mpr2d_sagittal_title,
+                                     f"Sagittal (X={xi + 1}/{cols})"),
+                        "axial": (self._mpr2d_axial_img, self._mpr2d_axial_title,
+                                  f"Axial (Z={zi + 1}/{z_count})"),
+                    }
+                    for key, image in images.items():
+                        image_label, title_label, title = labels[key]
+                        image_label.setPixmap(QPixmap.fromImage(image))
+                        title_label.setText(title)
+                    self._mpr2d_info.setText(
+                        f"Vol {z_count}x{rows}x{cols} | slice {zi + 1}/{z_count}"
+                    )
+                except Exception as exc:
+                    self._mpr2d_info.setText(f"MPR display update failed: {exc}")
+            if self._mpr2d_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr2d_refresh)
+
+        def failed(message: str) -> None:
+            clear_handle()
+            if is_current():
+                self._mpr2d_info.setText(f"MPR error: {message}")
+            if self._mpr2d_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr2d_refresh)
+
+        def cancelled() -> None:
+            clear_handle()
+            if self._mpr2d_pending_request is not None:
+                QTimer.singleShot(0, self._start_pending_mpr2d_refresh)
+
+        self._mpr2d_refresh_task = run_background_task(
+            self,
+            title="Refresh Inline MPR",
+            label="Rendering orthogonal MPR planes...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=int(show_cor) + int(show_sag) + int(show_ax),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=900,
+        )
+        handle_ref["handle"] = self._mpr2d_refresh_task
 
     # ------------------------------------------------------------------ Recent files / close
     def _rebuild_recent_menu(self) -> None:
@@ -1514,11 +1898,100 @@ class MainWindow(QMainWindow):
             return
         self._rebuild_recent_menu()
 
+    def _cancel_path_discovery(self) -> None:
+        self._path_discovery_generation += 1
+        handle = self._path_discovery_task
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        self._path_discovery_task = None
+
+    def _discover_paths_async(
+        self,
+        roots: list[tuple[Path, str]],
+        *,
+        direct_paths: list[Path] | None = None,
+    ) -> None:
+        """Scan folders/archives off-thread, then asynchronously load results."""
+        roots = [(Path(path), str(kind)) for path, kind in roots]
+        direct_paths = [Path(path) for path in (direct_paths or [])]
+        if not roots and not direct_paths:
+            return
+        self._cancel_path_discovery()
+        generation = self._path_discovery_generation
+        from .qt_tasks import run_background_task
+
+        def work(progress=None):
+            found = list(direct_paths)
+            for index, (root, _kind) in enumerate(roots, start=1):
+                if progress:
+                    progress(index - 1, max(1, len(roots)), f"Scanning {root.name or root}...")
+                found.extend(
+                    collect_dicom_files(
+                        root,
+                        progress=(
+                            (lambda value, maximum, text: progress(0, 0, text))
+                            if progress else None
+                        ),
+                    )
+                )
+                if progress:
+                    progress(index, max(1, len(roots)), f"Scanned {root.name or root}")
+            return found
+
+        def is_current() -> bool:
+            return not self._closing and generation == self._path_discovery_generation
+
+        def ready(paths):
+            if not is_current():
+                return
+            self._path_discovery_task = None
+            unique = list(dict.fromkeys(Path(path) for path in paths))
+            if not unique:
+                label = roots[0][0] if roots else "the selected items"
+                notifications.information(
+                    self,
+                    "No DICOM files found",
+                    f"No readable DICOM files were found in:\n{label}",
+                )
+                return
+            for root, kind in roots:
+                self._remember_recent(root, kind)
+            self.load_paths(unique)
+
+        def failed(message):
+            if not is_current():
+                return
+            self._path_discovery_task = None
+            self.status_left.setText(f"DICOM scan failed: {message}")
+            notifications.warning(self, "DICOM scan failed", str(message))
+
+        def cancelled():
+            if not is_current():
+                return
+            self._path_discovery_task = None
+            self.status_left.setText("DICOM scan cancelled.")
+
+        self.status_left.setText("Scanning for DICOM files...")
+        self._path_discovery_task = run_background_task(
+            self,
+            title="Find DICOM Files",
+            label="Scanning folders and archives for DICOM files...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=max(1, len(roots)),
+            cancellable=True,
+            modal=False,
+        )
+
     def open_recent_item(self, path: str, item_type: str) -> None:
         p = Path(path)
         if not p.exists():
             notifications.information(self, "Not found", f"This recent item no longer exists:\n{path}")
-            # Remove missing entry
             store = getattr(self, "_recent_store", None)
             if store is not None:
                 try:
@@ -1528,22 +2001,11 @@ class MainWindow(QMainWindow):
             self._rebuild_recent_menu()
             return
         if str(item_type).lower() == "folder" or p.is_dir():
-            paths = collect_dicom_files(p)
-            if not paths:
-                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
-                return
-            self._remember_recent(p, "folder")
-            self.load_paths(paths)
+            self._discover_paths_async([(p, "folder")])
             return
-        # file
         name = p.name.lower()
         if name.endswith(".zip") or name == "dicomdir":
-            paths = collect_dicom_files(p)
-            if not paths:
-                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
-                return
-            self._remember_recent(p, "file")
-            self.load_paths(paths)
+            self._discover_paths_async([(p, "file")])
             return
         self._remember_recent(p, "file")
         self.load_paths([p])
@@ -1568,24 +2030,28 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Cancel/ignore any in-flight loader
-        try:
-            self._load_generation = int(getattr(self, "_load_generation", 0)) + 1
-        except Exception:
-            self._load_generation = getattr(self, "_load_generation", 0) + 1
-        try:
-            if self._loader_worker is not None:
-                self._loader_worker.cancel()
-        except Exception:
-            pass
-        try:
-            if self._loader_thread is not None and self._loader_thread.isRunning():
-                self._loader_thread.quit()
-                self._loader_thread.wait(1500)
-        except Exception:
-            pass
+        # Cancel in-flight workers without waiting on the GUI thread. Their
+        # generation tokens make any late results harmless.
+        self._cancel_path_discovery()
+        self._load_generation += 1
+        load_task = getattr(self, '_load_task', None)
+        if load_task is not None:
+            try:
+                load_task.cancel()
+            except Exception:
+                pass
+        self._load_task = None
         self._loader_thread = None
         self._loader_worker = None
+        self._display_generation += 1
+        self._display_decode_request = None
+        display_task = getattr(self, '_display_decode_task', None)
+        if display_task is not None:
+            try:
+                display_task.cancel()
+            except Exception:
+                pass
+        self._cancel_mpr2d_preparation()
         self._pending_load_count = 0
         self._pending_errors = []
         self._last_loaded_image = None
@@ -1602,7 +2068,23 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._current_series = None
+        self._prepared_volume_cache = None
         self._current_index = 0
+        self._segmentation_mask = None
+        self._segmentation_mask_series_id = None
+        try:
+            self._invalidate_mpr_tab()
+        except Exception:
+            pass
+        standalone_seg = getattr(self, '_segmentation_window', None)
+        if standalone_seg is not None:
+            try:
+                standalone_seg.shutdown_background()
+                standalone_seg.close()
+            except Exception:
+                pass
+            self._segmentation_window = None
+            self._segmentation_window_series_id = None
         try:
             self._pixel_cache.clear()
         except Exception:
@@ -1641,7 +2123,8 @@ class MainWindow(QMainWindow):
             pass
         try:
             self._mpr2d_volume = None
-            self._mpr2d_series_uid = None
+            self._mpr2d_volume_series_id = None
+            self._mpr2d_ref_imgs = []
         except Exception:
             pass
         # Keep recent store intact (user asked for recent files feature).
@@ -1654,30 +2137,22 @@ class MainWindow(QMainWindow):
             str(Path.home()),
             "DICOM Files (*.dcm *.dicom DICOMDIR *.zip);;ZIP Archives (*.zip);;All Files (*)",
         )
-        if path:
-            p = Path(path)
-            name = p.name.lower()
-            if name.endswith(".zip") or name == "dicomdir":
-                paths = collect_dicom_files(p)
-                if not paths:
-                    notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{p}")
-                    return
-                self._remember_recent(p, "file")
-                self.load_paths(paths)
-            else:
-                self._remember_recent(p, "file")
-                self.load_paths([p])
+        if not path:
+            return
+        selected = Path(path)
+        name = selected.name.lower()
+        if name.endswith(".zip") or name == "dicomdir":
+            self._discover_paths_async([(selected, "file")])
+        else:
+            self._remember_recent(selected, "file")
+            self.load_paths([selected])
 
     def open_folder_dialog(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Open Folder Containing DICOM Files", str(Path.home()))
+        folder = QFileDialog.getExistingDirectory(
+            self, "Open Folder Containing DICOM Files", str(Path.home())
+        )
         if folder:
-            p = Path(folder)
-            paths = collect_dicom_files(p)
-            if not paths:
-                notifications.information(self, "No DICOM files found", f"No readable DICOM files were found in:\n{folder}")
-                return
-            self._remember_recent(p, "folder")
-            self.load_paths(paths)
+            self._discover_paths_async([(Path(folder), "folder")])
 
     def open_sample(self) -> None:
         sample = Path(__file__).resolve().parent.parent / "sample_data" / "CT-MONO2-16-brain.dcm"
@@ -1736,18 +2211,52 @@ class MainWindow(QMainWindow):
             notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (img.path.stem or "dicom_copy") + "_copy.dcm"
-        path, _ = QFileDialog.getSaveFileName(self, "Export DICOM Copy", str(Path.home() / default_name), "DICOM (*.dcm)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export DICOM Copy", str(Path.home() / default_name), "DICOM (*.dcm)"
+        )
         if not path:
             return
-        try:
+        source = Path(img.path)
+        destination = Path(path)
+
+        def work(progress=None):
+            import os
             import pydicom as _pydicom
-            # Re-read the full file: deferred loading keeps only metadata in
-            # memory, so image.dataset may not carry pixel data.
-            ds_full = _pydicom.dcmread(str(img.path), force=True)
-            ds_full.save_as(path, write_like_original=False)
-            self.status_left.setText(f"Saved DICOM copy to: {path}")
-        except Exception as e:
-            notifications.warning(self, "Export failed", str(e))
+            temporary = destination.with_name(destination.name + ".tmp")
+            try:
+                if progress:
+                    progress(0, 3, "Reading the complete DICOM file...")
+                dataset = _pydicom.dcmread(str(source), force=True)
+                if progress:
+                    progress(1, 3, "Writing DICOM copy...")
+                dataset.save_as(str(temporary), write_like_original=False)
+                if progress:
+                    progress(2, 3, "Finalizing DICOM copy...")
+                os.replace(temporary, destination)
+                return {"path": str(destination)}
+            except BaseException:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+        def done(result):
+            self.status_left.setText(f"Saved DICOM copy to: {result['path']}")
+            notifications.information(self, "DICOM copy saved", f"Saved DICOM copy to:\n{result['path']}")
+
+        run_background_task(
+            self,
+            title="Export DICOM Copy",
+            label="Reading and writing DICOM data...",
+            fn=work,
+            on_done=done,
+            on_error=lambda message: notifications.warning(self, "Export failed", message),
+            on_cancel=lambda: self.status_left.setText("DICOM copy export cancelled."),
+            maximum=3,
+            cancellable=True,
+            modal=False,
+        )
 
     def anonymize_current(self) -> None:
         img = self.viewport.image
@@ -1755,30 +2264,65 @@ class MainWindow(QMainWindow):
             notifications.information(self, "No image", "Load a DICOM image first.")
             return
         default_name = (img.path.stem or "dicom") + "_anon.dcm"
-        path, _ = QFileDialog.getSaveFileName(self, "Anonymize & Export DICOM", str(Path.home() / default_name), "DICOM (*.dcm)")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Anonymize & Export DICOM",
+            str(Path.home() / default_name),
+            "DICOM (*.dcm)",
+        )
         if not path:
             return
-        try:
+        source = Path(img.path)
+        destination = Path(path)
+
+        def work(progress=None):
+            import os
             from .anonymize import anonymize_file
-            anonymize_file(img.path, path)
-            self.status_left.setText(f"Anonymized DICOM saved to: {path}")
-            notifications.information(self, "Anonymized", f"Anonymized DICOM saved to:\n{path}")
-        except Exception as e:
-            notifications.warning(self, "Anonymization failed", str(e))
+            temporary = destination.with_name(destination.name + ".tmp")
+            try:
+                if progress:
+                    progress(0, 2, "Anonymizing DICOM metadata...")
+                anonymize_file(source, temporary)
+                if progress:
+                    progress(1, 2, "Finalizing anonymized DICOM...")
+                os.replace(temporary, destination)
+                return {"path": str(destination)}
+            except BaseException:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+        def done(result):
+            self.status_left.setText(f"Anonymized DICOM saved to: {result['path']}")
+            notifications.information(
+                self, "Anonymized", f"Anonymized DICOM saved to:\n{result['path']}"
+            )
+
+        run_background_task(
+            self,
+            title="Anonymize DICOM",
+            label="Anonymizing and writing DICOM data...",
+            fn=work,
+            on_done=done,
+            on_error=lambda message: notifications.warning(self, "Anonymization failed", message),
+            on_cancel=lambda: self.status_left.setText("Anonymization cancelled."),
+            maximum=2,
+            cancellable=True,
+            modal=False,
+        )
 
     # ------------------------------------------------------------------ Loading
     def load_paths(self, paths: list[Path]) -> None:
-        """Load paths asynchronously (background thread) to keep UI responsive."""
-        if not paths:
+        """Load DICOM metadata asynchronously, including single-file requests."""
+        normalized = [Path(path) for path in paths]
+        if not normalized:
             return
-        logging.getLogger("medview.loading").info("DICOM load requested: %d selected item(s)", len(paths))
-
-        # For a single small load, sync is fine and simpler.
-        if len(paths) == 1:
-            self._load_paths_sync(paths)
-            return
-
-        self._start_async_load(paths)
+        logging.getLogger("medview.loading").info(
+            "DICOM load requested: %d selected item(s)", len(normalized)
+        )
+        self._start_async_load(normalized)
 
     def _load_paths_sync(self, paths: list[Path]) -> None:
         before_dupes = self.manager.duplicates_skipped
@@ -1816,21 +2360,22 @@ class MainWindow(QMainWindow):
                 notifications.warning(self, "Could not load DICOM files", detail)
 
     def _start_async_load(self, paths: list[Path]) -> None:
-        # Cancel any previous load and wait briefly for it to stop.
-        if self._loader_worker is not None:
-            self._loader_worker.cancel()
-        if self._loader_thread is not None and self._loader_thread.isRunning():
-            self._loader_thread.quit()
-            self._loader_thread.wait(2000)
-        # Pending cine prefetch belongs to the series being replaced.
-        try:
-            self._cine_prefetch.cancel()
-        except Exception:
-            pass
+        """Read DICOM metadata off-thread and commit it in bounded GUI batches."""
+        from .qt_tasks import run_background_task
+
+        paths = [Path(path) for path in paths]
+        if not paths or self._closing:
+            return
+        self._cancel_path_discovery()
+        previous = self._load_task
+        if previous is not None:
+            try:
+                previous.cancel()
+            except Exception:
+                pass
 
         self._load_generation += 1
-        gen = self._load_generation
-
+        generation = self._load_generation
         self._pending_load_count = 0
         self._pending_load_paths = set()
         self._pending_errors = []
@@ -1838,27 +2383,137 @@ class MainWindow(QMainWindow):
         self._pending_dupes_before = self.manager.duplicates_skipped
         self.status_left.setText(f"Loading 0 / {len(paths)} files...")
 
-        thread = QThread(self)
-        worker = _LoadWorker(paths)
-        worker._generation = gen  # type: ignore[attr-defined]
-        worker.moveToThread(thread)
-        self._loader_thread = thread
-        self._loader_worker = worker
+        def work(progress=None):
+            images: list[DicomImage] = []
+            errors: list[tuple[Path, str]] = []
+            total = len(paths)
+            for index, path in enumerate(paths, start=1):
+                if progress:
+                    progress(index - 1, total, f"Reading DICOM metadata {index}/{total}: {path.name}")
+                try:
+                    images.extend(load_dicom_frames(path, defer_pixels=True))
+                except Exception as exc:
+                    errors.append((path, str(exc)))
+                if progress:
+                    progress(index, total, f"Read {index}/{total}: {path.name}")
+            return images, errors
 
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_load_progress, Qt.ConnectionType.QueuedConnection)
-        worker.file_loaded.connect(self._on_file_loaded, Qt.ConnectionType.QueuedConnection)
-        worker.error.connect(self._on_load_error, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(self._on_load_finished, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        # Detach from the window and keep referenced: closing the window while a
-        # file is still loading must not destroy a running QThread (Qt aborts).
-        thread._medview_keepalive = (worker, self._loader_worker)
-        from .background import retain_thread
-        retain_thread(thread)
+        def is_current() -> bool:
+            return not self._closing and generation == self._load_generation
 
-        thread.start()
+        def ready(result):
+            if not is_current():
+                return
+            self._load_task = None
+            images, errors = result
+            self._pending_errors = list(errors)
+            self._commit_loaded_images(images, errors, generation)
+
+        def failed(message):
+            if not is_current():
+                return
+            self._load_task = None
+            self._loader_thread = None
+            self._loader_worker = None
+            self.status_left.setText(f"DICOM loading failed: {message}")
+            notifications.warning(self, "Could not load DICOM files", str(message))
+
+        def cancelled():
+            if not is_current():
+                return
+            self._load_task = None
+            self._loader_thread = None
+            self._loader_worker = None
+            self.status_left.setText("DICOM loading cancelled. The current study was left unchanged.")
+
+        handle = run_background_task(
+            self,
+            title="Load DICOM Files",
+            label="Reading DICOM metadata...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=len(paths),
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        self._load_task = handle
+        self._loader_thread = handle.thread  # retained for compatibility/status tests
+        self._loader_worker = handle.worker
+
+    def _commit_loaded_images(
+        self,
+        images: list[DicomImage],
+        errors: list[tuple[Path, str]],
+        generation: int,
+    ) -> None:
+        """Index worker results on the GUI thread without a long event-loop stall."""
+        batch_size = 200
+
+        def commit_batch(offset: int = 0) -> None:
+            if self._closing or generation != self._load_generation:
+                return
+            end = min(len(images), offset + batch_size)
+            for image in images[offset:end]:
+                if self.manager.add_image(image):
+                    self._pending_load_count += 1
+                    self._pending_load_paths.add(str(image.path))
+                    self._last_loaded_image = image
+            if end < len(images):
+                self.status_left.setText(f"Indexing loaded images {end} / {len(images)}...")
+                QTimer.singleShot(0, lambda next_offset=end: commit_batch(next_offset))
+                return
+
+            self.manager.sort_all()
+            self.study_browser.refresh()
+            count = self._pending_load_count
+            dupes = self.manager.duplicates_skipped - getattr(
+                self, "_pending_dupes_before", self.manager.duplicates_skipped
+            )
+            logging.getLogger("medview.loading").info(
+                "DICOM load finished: %d loaded, %d failed, %d duplicates",
+                count, len(errors), dupes,
+            )
+            if count > 0 and self._last_loaded_image is not None:
+                last = self._last_loaded_image
+                series = self._find_series_for_image(last)
+                if series is not None:
+                    self._show_series(
+                        series,
+                        index=series.images.index(last) if last in series.images else 0,
+                    )
+                    self._select_series_in_tree(series)
+                else:
+                    self._on_image_selected(last)
+                n_files = len(self._pending_load_paths)
+                if count > n_files:
+                    msg = f"Loaded {count} images (frames) from {n_files} DICOM file(s)."
+                else:
+                    msg = f"Loaded {count} DICOM file(s)."
+                if dupes:
+                    msg += f"  ({dupes} duplicate(s) skipped.)"
+                if errors:
+                    msg += f"  ({len(errors)} file(s) could not be read.)"
+                self.status_left.setText(msg)
+            else:
+                msg = "No DICOM files could be loaded."
+                if dupes:
+                    msg += f" ({dupes} duplicate(s) skipped.)"
+                self.status_left.setText(msg)
+                if errors:
+                    detail = "\n".join(
+                        f"- {Path(path).name}: {error}" for path, error in errors[:8]
+                    )
+                    if len(errors) > 8:
+                        detail += f"\n... and {len(errors) - 8} more"
+                    notifications.warning(self, "Could not load DICOM files", detail)
+            self._loader_thread = None
+            self._loader_worker = None
+            self._load_task = None
+
+        commit_batch()
 
     def _on_load_progress(self, index: int, total: int, filename: str) -> None:
         sender = self.sender()
@@ -1965,6 +2620,7 @@ class MainWindow(QMainWindow):
             self._show_series(series, index=idx, reset_view=True)
         else:
             self._current_series = None
+            self._prepared_volume_cache = None
             self._current_index = 0
             self._display_image(image, reset_view=True)
             self._update_slice_controls(1, 0)
@@ -1978,6 +2634,15 @@ class MainWindow(QMainWindow):
             self._stop_cine()
         series_changed = series is not self._current_series
         self._current_series = series
+        if series_changed:
+            self._prepared_volume_cache = None
+            self._cancel_mpr2d_preparation()
+            self._mpr2d_volume = None
+            self._mpr2d_volume_series_id = None
+            self._mpr2d_ref_imgs = []
+            if self._segmentation_mask_series_id != id(series):
+                self._segmentation_mask = None
+                self._segmentation_mask_series_id = None
         index = max(0, min(index, len(series.images) - 1))
         self._current_index = index
         self._update_slice_controls(len(series.images), index)
@@ -1986,9 +2651,10 @@ class MainWindow(QMainWindow):
         # Wheel behavior: scroll slices when multi-slice, zoom when single.
         self.viewport.set_wheel_scrolls_slices(len(series.images) > 1)
 
-        # Invalidate embedded MPR for new series
+        # Invalidate embedded MPR for new series and refresh any inline planes.
         if series_changed:
             self._invalidate_mpr_tab()
+        self._refresh_mpr2d_views()
 
     def _ensure_pixels(self, image: DicomImage) -> DicomImage:
         """Ensure pixel data is loaded, using an LRU cache to bound memory."""
@@ -2064,13 +2730,168 @@ class MainWindow(QMainWindow):
         else:
             notifications.warning(self, "Pixel load error", f"Could not decode pixel data for:\n{image.path.name}\n\n{error}")
 
-    def _display_image(self, image: DicomImage, reset_view: bool = True, cine_fast: bool = False, quiet: bool = False) -> None:
-        playback = bool(cine_fast or getattr(self, "_cine_playing", False))
-        try:
-            self._ensure_pixels(image)
-        except Exception as e:
-            self._display_failed(image, e, playback=playback, quiet=quiet, stage="decode")
+    def _display_image(
+        self,
+        image: DicomImage,
+        reset_view: bool = True,
+        cine_fast: bool = False,
+        quiet: bool = False,
+    ) -> None:
+        """Display cached pixels immediately; decode uncached slices off-thread."""
+        if self._closing:
             return
+        self._display_generation += 1
+        generation = self._display_generation
+        if image.pixels_loaded and image.modality_pixels is not None:
+            self._display_decode_request = None
+            handle = self._display_decode_task
+            if handle is not None:
+                try:
+                    handle.cancel()
+                except Exception:
+                    pass
+            try:
+                # Even already-decoded frames must pass through the LRU touch;
+                # this is metadata/cache bookkeeping, not pixel decoding.
+                self._ensure_pixels(image)
+            except Exception as exc:
+                self._display_failed(
+                    image,
+                    exc,
+                    playback=bool(cine_fast or self._cine_playing),
+                    quiet=quiet,
+                    stage="decode",
+                )
+                return
+            self._render_loaded_image(
+                image, reset_view=reset_view, cine_fast=cine_fast, quiet=quiet,
+                generation=generation,
+            )
+            return
+
+        playback_session = (
+            self._cine_session_generation
+            if cine_fast or bool(getattr(self, "_cine_playing", False))
+            else None
+        )
+        self._display_decode_request = (
+            image, reset_view, cine_fast, quiet, generation, playback_session
+        )
+        total = len(self._current_series.images) if self._current_series else 1
+        index = self._current_index if self._current_series else 0
+        self.status_left.setText(f"Decoding slice {index + 1} / {total}: {image.path.name}")
+        handle = self._display_decode_task
+        if handle is not None:
+            try:
+                if handle.is_running():
+                    handle.cancel()
+            except Exception:
+                pass
+            # Completion callback clears the active handle and starts only the
+            # latest queued request, avoiding one thread per slider movement.
+            return
+        self._start_display_decode()
+
+    def _start_display_decode(self) -> None:
+        request = self._display_decode_request
+        if request is None or self._closing or self._display_decode_task is not None:
+            return
+        from .qt_tasks import run_background_task
+
+        image, reset_view, cine_fast, quiet, generation, playback_session = request
+        self._display_decode_request = None
+        handle_ref = {}
+
+        def clear_handle() -> None:
+            handle = handle_ref.get("handle")
+            if self._display_decode_task is handle:
+                self._display_decode_task = None
+                self._display_decode_worker = None
+
+        def is_current() -> bool:
+            return not self._closing and generation == self._display_generation
+
+        def work(progress=None):
+            if progress:
+                progress(0, 0, f"Decoding {image.path.name}...")
+            return ensure_pixels_loaded(image)
+
+        def belongs_to_current_cine() -> bool:
+            return (
+                playback_session is not None
+                and bool(getattr(self, "_cine_playing", False))
+                and playback_session == self._cine_session_generation
+            )
+
+        def ready(decoded_image):
+            clear_handle()
+            current_request = is_current()
+            same_cine = belongs_to_current_cine()
+            if current_request or same_cine:
+                try:
+                    # Decoding has completed on the worker. Cache bookkeeping
+                    # can still complete for a stale slice in the same cine
+                    # session, but only the latest request may render.
+                    self._ensure_pixels(decoded_image)
+                except Exception as exc:
+                    self._display_failed(
+                        image, exc, playback=same_cine,
+                        quiet=quiet, stage="decode",
+                    )
+                else:
+                    if current_request:
+                        self._render_loaded_image(
+                            decoded_image, reset_view=reset_view, cine_fast=cine_fast,
+                            quiet=quiet, generation=generation,
+                        )
+            self._start_display_decode()
+
+        def failed(message):
+            clear_handle()
+            same_cine = belongs_to_current_cine()
+            if is_current() or same_cine:
+                self._display_failed(
+                    image, RuntimeError(message),
+                    playback=same_cine,
+                    quiet=quiet, stage="decode",
+                )
+            self._start_display_decode()
+
+        def cancelled():
+            clear_handle()
+            if is_current() and self._display_decode_request is None:
+                self.status_left.setText(f"Decoding cancelled: {image.path.name}")
+            self._start_display_decode()
+
+        handle = run_background_task(
+            self,
+            title="Decode DICOM Slice",
+            label=f"Decoding {image.path.name}...",
+            fn=work,
+            on_done=ready,
+            on_error=failed,
+            on_cancel=cancelled,
+            maximum=0,
+            cancellable=True,
+            modal=False,
+            minimum_duration_ms=350,
+        )
+        handle_ref["handle"] = handle
+        self._display_decode_task = handle
+        self._display_decode_worker = handle.worker
+
+    def _render_loaded_image(
+        self,
+        image: DicomImage,
+        *,
+        reset_view: bool,
+        cine_fast: bool,
+        quiet: bool,
+        generation: int,
+    ) -> None:
+        if self._closing or generation != self._display_generation:
+            return
+        playback = bool(cine_fast or getattr(self, "_cine_playing", False))
         try:
             self.viewport.set_image(image, reset_view=reset_view)
         except Exception as e:
@@ -2180,6 +3001,7 @@ class MainWindow(QMainWindow):
         self.status_slice.setText(f"Slice: {index + 1} / {len(self._current_series.images)}")
         cine_fast = bool(getattr(self, '_cine_playing', False))
         self._display_image(self._current_series.images[index], reset_view=False, cine_fast=cine_fast)
+        self._refresh_mpr2d_views()
         if cine_fast:
             self._cine_prefetch_ahead()
 
@@ -2235,6 +3057,7 @@ class MainWindow(QMainWindow):
         if not self._current_series or len(self._current_series.images) <= 1:
             self.status_left.setText("Cine requires a multi-slice series.")
             return
+        self._cine_session_generation += 1
         self._cine_playing = True
         self._cine_decode_failures = 0
         # Always start playback from the first slice, not from wherever the
@@ -2253,6 +3076,7 @@ class MainWindow(QMainWindow):
         self.status_left.setText(f"Cine playing ({self._cine_fps} fps). Press Space to pause.")
 
     def _stop_cine(self) -> None:
+        self._cine_session_generation += 1
         self._cine_playing = False
         self._cine_timer.stop()
         try:
@@ -2585,63 +3409,62 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def open_segmentation(self) -> None:
-        if not self._current_series or len(self._current_series.images) < 2:
+        series = self._current_series
+        if not series or len(series.images) < 2:
             notifications.information(
                 self,
                 "Segmentation unavailable",
                 "Segmentation requires a series with at least 2 slices.\n\n"
-                "Load a multi-slice CT/MR series folder to use this feature."
+                "Load a multi-slice CT/MR series folder to use this feature.",
             )
             return
-        from PySide6.QtWidgets import QApplication
-        total = len(self._current_series.images)
-        old_max = self._pixel_cache_max
-        self._pixel_cache_max = max(self._pixel_cache_max, total)
-        try:
-            for i, im in enumerate(self._current_series.images, start=1):
-                if not im.pixels_loaded or im.modality_pixels is None:
-                    self.status_left.setText(f"Loading slice {i}/{total} for segmentation...")
-                    QApplication.processEvents()
-                    try:
-                        self._ensure_pixels(im)
-                    except Exception:
-                        pass
-        finally:
-            self._pixel_cache_max = old_max
-
-        self._segmentation_window = SegmentationDialog(self._current_series.images, parent=self)
-        try:
-            self._segmentation_window.apply_theme(getattr(self, '_theme', 'light'))
-        except Exception:
-            pass
-        # NOTE: the dialog builds its own VolumeGeometry in _build_volume().
-        # Never assign to dialog.geometry from here: `getattr(self, 'geometry')`
-        # on a QMainWindow returns the QWidget.geometry() bound method (always
-        # truthy), which used to overwrite the dialog's VolumeGeometry with a
-        # builtin function — silently degrading every mm-based statistic and
-        # export to 1 mm isotropic spacing.
-        # carry over existing mask if same shape
-        if getattr(self, '_segmentation_mask', None) is not None:
+        series_id = id(series)
+        existing = self._segmentation_window
+        if existing is not None and self._segmentation_window_series_id == series_id:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+        if existing is not None:
             try:
-                m = self._segmentation_mask
-                if self._segmentation_window.volume is not None and m.shape == self._segmentation_window.volume.shape:
-                    self._segmentation_window.mask = m.copy()
-                    self._segmentation_window._update_stats()
-                    self._segmentation_window._refresh_all()
+                existing.shutdown_background()
+                existing.close()
+                existing.deleteLater()
             except Exception:
                 pass
-        # Sync current WL/invert from main viewport
+
+        dialog = SegmentationDialog(
+            series.images,
+            parent=self,
+            standalone=True,
+            defer_volume_build=True,
+            prepared_volume=self._prepared_volume_for_series(series),
+            initial_mask=(
+                self._segmentation_mask
+                if self._segmentation_mask is not None
+                and self._segmentation_mask_series_id == series_id
+                else None
+            ),
+            rotation_behavior=self._rotation_behavior,
+        )
+        self._segmentation_window = dialog
+        self._segmentation_window_series_id = series_id
+        try:
+            dialog.apply_theme(getattr(self, '_theme', 'light'))
+        except Exception:
+            pass
         try:
             state = getattr(self.viewport, '_state', None)
             if state is not None:
-                self._segmentation_window.set_window_level(float(getattr(state, 'window_center', self._segmentation_window._wc)),
-                                                           float(getattr(state, 'window_width', self._segmentation_window._ww)),
-                                                           refresh=False)
-                if hasattr(self._segmentation_window, 'set_invert'):
-                    self._segmentation_window.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
+                dialog.set_window_level(
+                    float(getattr(state, 'window_center', dialog._wc)),
+                    float(getattr(state, 'window_width', dialog._ww)),
+                    refresh=False,
+                )
+                if hasattr(dialog, 'set_invert'):
+                    dialog.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
         except Exception:
             pass
-        # Sync current toolbar tool to the seg window
         try:
             checked = self.tool_group.checkedAction() if hasattr(self, 'tool_group') else None
             tool_map = {
@@ -2654,25 +3477,47 @@ class MainWindow(QMainWindow):
                 getattr(self, 'act_tool_rect', None): "rect",
                 getattr(self, 'act_tool_ellipse', None): "ellipse",
             }
-            tool = tool_map.get(checked, "wl")
-            self._propagate_tool_to_segmentation(tool)
+            self._propagate_tool_to_segmentation(tool_map.get(checked, "wl"))
         except Exception:
             pass
-        self._segmentation_window.maskChanged.connect(self._on_segmentation_mask_changed)
-        self._segmentation_window.show()
-        self._segmentation_window.raise_()
-        self._segmentation_window.activateWindow()
-        self.status_left.setText(f"Segmentation window opened ({len(self._current_series.images)} slices).")
+        dialog.volumeReady.connect(
+            lambda prepared, source_series=series: self._remember_prepared_volume(
+                prepared, source_series
+            )
+        )
+        dialog.maskChanged.connect(
+            lambda mask, source_series=series: self._on_segmentation_mask_changed(
+                mask, source_series=source_series
+            )
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        if dialog.volume is None:
+            self.status_left.setText(
+                f"Preparing segmentation workspace ({len(series.images)} slices)..."
+            )
+            dialog.prepare_volume_async()
+        else:
+            self.status_left.setText(
+                f"Segmentation ready ({len(series.images)} slices). "
+                "Use threshold/region grow and 3D preview."
+            )
 
-    def _on_segmentation_mask_changed(self, mask) -> None:
+    def _on_segmentation_mask_changed(self, mask, source_series: SeriesNode | None = None) -> None:
+        if source_series is not None and source_series is not self._current_series:
+            return
         self._segmentation_mask = mask
-        # Update 3D slicer if open
+        self._segmentation_mask_series_id = (
+            id(source_series) if source_series is not None else
+            (id(self._current_series) if self._current_series is not None else None)
+        )
+        # Update 3D slicer if open; its mesh extraction is handled asynchronously.
         try:
             if self._slicer3d_window is not None and self._slicer3d_window.isVisible() and mask is not None:
                 self._slicer3d_window.set_mask(mask)
         except Exception:
             pass
-        # Update embedded 3D slicer tab
         try:
             if getattr(self, '_slicer_tab_widget', None) is not None and mask is not None:
                 self._slicer_tab_widget.set_mask(mask)
@@ -2699,12 +3544,8 @@ class MainWindow(QMainWindow):
         if not path.exists():
             notifications.warning(self, "Download folder not found", str(path))
             return
-        paths = collect_dicom_files(path)
-        if not paths:
-            notifications.information(self, "No DICOM files", f"No DICOM files found in:\n{path}")
-            return
-        self.status_left.setText(f"Loading retrieved series from {path} ...")
-        self.load_paths(paths)
+        self.status_left.setText(f"Scanning retrieved series from {path} ...")
+        self._discover_paths_async([(path, "folder")])
 
     def store_current_to_pacs(self) -> None:
         img = self.viewport.image
@@ -2789,40 +3630,44 @@ class MainWindow(QMainWindow):
             self._ensure_seg_tab()
 
     def _invalidate_mpr_tab(self) -> None:
-        if getattr(self, '_mpr_dialog', None) is not None:
+        dialog = getattr(self, '_mpr_dialog', None)
+        if dialog is not None:
             try:
-                self._mpr_tab_layout.removeWidget(self._mpr_dialog)
-                self._mpr_dialog.deleteLater()
+                dialog.shutdown_background()
+            except Exception:
+                pass
+            try:
+                self._mpr_tab_layout.removeWidget(dialog)
+                dialog.deleteLater()
             except Exception:
                 pass
             self._mpr_dialog = None
+        self._mpr_tab_series_id = None
         if getattr(self, '_mpr_placeholder', None) is not None:
             self._mpr_placeholder.show()
-        # If user is currently on MPR tab, rebuild
         if hasattr(self, 'center_tabs') and hasattr(self, '_mpr_tab_container'):
             if self.center_tabs.currentWidget() is self._mpr_tab_container:
                 self._ensure_mpr_tab()
-        # Also invalidate 3D slicer tab
         self._invalidate_slicer_tab()
-        # Also invalidate segmentation tab
         self._invalidate_seg_tab()
 
     def _invalidate_slicer_tab(self) -> None:
         return
 
     def _invalidate_seg_tab(self) -> None:
-        if getattr(self, '_seg_tab_widget', None) is not None:
+        dialog = getattr(self, '_seg_tab_widget', None)
+        if dialog is not None:
             try:
-                if hasattr(self._seg_tab_widget, 'shutdown_background'):
-                    self._seg_tab_widget.shutdown_background()
+                dialog.shutdown_background()
             except Exception:
                 pass
             try:
-                self._seg_tab_layout.removeWidget(self._seg_tab_widget)
-                self._seg_tab_widget.deleteLater()
+                self._seg_tab_layout.removeWidget(dialog)
+                dialog.deleteLater()
             except Exception:
                 pass
             self._seg_tab_widget = None
+        self._seg_tab_series_id = None
         if getattr(self, '_seg_placeholder', None) is not None:
             self._seg_placeholder.show()
         if hasattr(self, 'center_tabs') and hasattr(self, '_seg_tab_container'):
@@ -2830,29 +3675,19 @@ class MainWindow(QMainWindow):
                 self._ensure_seg_tab()
 
     def _ensure_mpr_tab(self) -> None:
-        if not self._current_series or len(self._current_series.images) < 2:
+        series = self._current_series
+        if not series or len(series.images) < 2:
             self.status_left.setText("MPR requires a multi-slice series.")
             return
+        series_id = id(series)
+        if self._mpr_dialog is not None and self._mpr_tab_series_id == series_id:
+            if self._mpr_dialog.engine is None:
+                self._mpr_dialog.prepare_volume_async()
+            return
 
-        from PySide6.QtWidgets import QApplication
-        total = len(self._current_series.images)
-        old_max = self._pixel_cache_max
-        self._pixel_cache_max = max(self._pixel_cache_max, total)
-        try:
-            for i, im in enumerate(self._current_series.images, start=1):
-                if not im.pixels_loaded or im.modality_pixels is None:
-                    self.status_left.setText(f"Loading slice {i}/{total} for MPR...")
-                    QApplication.processEvents()
-                    try:
-                        self._ensure_pixels(im)
-                    except Exception:
-                        pass
-        finally:
-            self._pixel_cache_max = old_max
-
-        # Replace existing MPR widget
-        if getattr(self, '_mpr_dialog', None) is not None:
+        if self._mpr_dialog is not None:
             try:
+                self._mpr_dialog.shutdown_background()
                 self._mpr_tab_layout.removeWidget(self._mpr_dialog)
                 self._mpr_dialog.deleteLater()
             except Exception:
@@ -2861,45 +3696,58 @@ class MainWindow(QMainWindow):
         if getattr(self, '_mpr_placeholder', None) is not None:
             self._mpr_placeholder.hide()
 
-        self._mpr_dialog = MPRWorkstation(self._current_series.images, parent=self._mpr_tab_container, standalone=False)
         try:
-            self._mpr_dialog.apply_theme(getattr(self, '_theme', 'light'))
-        except Exception:
-            pass
-        self._mpr_tab_layout.addWidget(self._mpr_dialog)
-        self.status_left.setText(f"MPR ready ({len(self._current_series.images)} slices). Advanced MPR workstation: linked crosshairs, oblique, slab/MIP/MinIP/AIP, CPR, measurements.")
+            dialog = MPRWorkstation(
+                series.images,
+                parent=self._mpr_tab_container,
+                standalone=False,
+                defer_volume_build=True,
+                prepared_volume=self._prepared_volume_for_series(series),
+            )
+            self._mpr_dialog = dialog
+            self._mpr_tab_series_id = series_id
+            dialog.volumeReady.connect(
+                lambda prepared, source_series=series: self._remember_prepared_volume(
+                    prepared, source_series
+                )
+            )
+            try:
+                dialog.apply_theme(getattr(self, '_theme', 'light'))
+            except Exception:
+                pass
+            self._mpr_tab_layout.addWidget(dialog)
+            if dialog.engine is None:
+                self.status_left.setText(
+                    f"Preparing MPR volume ({len(series.images)} slices)..."
+                )
+                dialog.prepare_volume_async()
+            else:
+                self.status_left.setText(f"MPR ready ({len(series.images)} slices).")
+        except Exception as exc:
+            self._mpr_dialog = None
+            self._mpr_tab_series_id = None
+            if getattr(self, '_mpr_placeholder', None) is not None:
+                self._mpr_placeholder.setText(f"MPR could not be initialized:\n{exc}")
+                self._mpr_placeholder.show()
+            self.status_left.setText(f"MPR error: {exc}")
 
     def _ensure_slicer_tab(self) -> None:
         return
 
     def _ensure_seg_tab(self) -> None:
-        if not self._current_series or len(self._current_series.images) < 2:
+        series = self._current_series
+        if not series or len(series.images) < 2:
             self.status_left.setText("Segmentation requires a multi-slice series.")
             return
+        series_id = id(series)
+        if self._seg_tab_widget is not None and self._seg_tab_series_id == series_id:
+            if self._seg_tab_widget.volume is None:
+                self._seg_tab_widget.prepare_volume_async()
+            return
 
-        from PySide6.QtWidgets import QApplication
-        total = len(self._current_series.images)
-        old_max = self._pixel_cache_max
-        self._pixel_cache_max = max(self._pixel_cache_max, total)
-        try:
-            for i, im in enumerate(self._current_series.images, start=1):
-                if not im.pixels_loaded or im.modality_pixels is None:
-                    self.status_left.setText(f"Loading slice {i}/{total} for segmentation...")
-                    QApplication.processEvents()
-                    try:
-                        self._ensure_pixels(im)
-                    except Exception:
-                        pass
-        finally:
-            self._pixel_cache_max = old_max
-
-        if getattr(self, '_seg_tab_widget', None) is not None:
+        if self._seg_tab_widget is not None:
             try:
-                if hasattr(self._seg_tab_widget, 'shutdown_background'):
-                    self._seg_tab_widget.shutdown_background()
-            except Exception:
-                pass
-            try:
+                self._seg_tab_widget.shutdown_background()
                 self._seg_tab_layout.removeWidget(self._seg_tab_widget)
                 self._seg_tab_widget.deleteLater()
             except Exception:
@@ -2909,32 +3757,38 @@ class MainWindow(QMainWindow):
             self._seg_placeholder.hide()
 
         try:
-            self._seg_tab_widget = SegmentationDialog(self._current_series.images, parent=self._seg_tab_container, standalone=False)
+            dialog = SegmentationDialog(
+                series.images,
+                parent=self._seg_tab_container,
+                standalone=False,
+                defer_volume_build=True,
+                prepared_volume=self._prepared_volume_for_series(series),
+                initial_mask=(
+                    self._segmentation_mask
+                    if self._segmentation_mask is not None
+                    and self._segmentation_mask_series_id == series_id
+                    else None
+                ),
+                rotation_behavior=self._rotation_behavior,
+            )
+            self._seg_tab_widget = dialog
+            self._seg_tab_series_id = series_id
             try:
-                self._seg_tab_widget.apply_theme(getattr(self, '_theme', 'light'))
+                dialog.apply_theme(getattr(self, '_theme', 'light'))
             except Exception:
                 pass
-            # The dialog builds its own VolumeGeometry in _build_volume(); do not
-            # overwrite it here (see the note in open_segmentation).
-            # carry over existing mask if same shape
-            if getattr(self, '_segmentation_mask', None) is not None and self._seg_tab_widget.volume is not None:
-                m = self._segmentation_mask
-                if m.shape == self._seg_tab_widget.volume.shape:
-                    self._seg_tab_widget.mask = m.copy()
-                    self._seg_tab_widget._update_stats()
-                    self._seg_tab_widget._refresh_all()
-            # Sync current WL/invert from main viewport
             try:
                 state = getattr(self.viewport, '_state', None)
-                if state is not None and self._seg_tab_widget is not None:
-                    self._seg_tab_widget.set_window_level(float(getattr(state, 'window_center', self._seg_tab_widget._wc)),
-                                                          float(getattr(state, 'window_width', self._seg_tab_widget._ww)),
-                                                          refresh=False)
-                    if hasattr(self._seg_tab_widget, 'set_invert'):
-                        self._seg_tab_widget.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
+                if state is not None:
+                    dialog.set_window_level(
+                        float(getattr(state, 'window_center', dialog._wc)),
+                        float(getattr(state, 'window_width', dialog._ww)),
+                        refresh=False,
+                    )
+                    if hasattr(dialog, 'set_invert'):
+                        dialog.set_invert(bool(getattr(state, 'invert', False)), refresh=False)
             except Exception:
                 pass
-            # Sync current toolbar tool to the seg tab
             try:
                 checked = self.tool_group.checkedAction() if hasattr(self, 'tool_group') else None
                 tool_map = {
@@ -2947,29 +3801,50 @@ class MainWindow(QMainWindow):
                     getattr(self, 'act_tool_rect', None): "rect",
                     getattr(self, 'act_tool_ellipse', None): "ellipse",
                 }
-                tool = tool_map.get(checked, "wl")
-                self._propagate_tool_to_segmentation(tool)
+                self._propagate_tool_to_segmentation(tool_map.get(checked, "wl"))
             except Exception:
                 pass
-            self._seg_tab_widget.maskChanged.connect(self._on_segmentation_mask_changed)
-            self._seg_tab_layout.addWidget(self._seg_tab_widget)
-            # Ensure views render after layout settles (initial refresh may happen before widget has final size).
-            try:
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(0, self._seg_tab_widget._safe_initial_refresh)
-                QTimer.singleShot(120, self._seg_tab_widget._safe_initial_refresh)
-            except Exception:
-                try:
-                    self._seg_tab_widget._refresh_all()
-                except Exception:
-                    pass
-            self.status_left.setText(f"Segmentation ready ({len(self._current_series.images)} slices). Use threshold/region grow and 3D preview.")
-        except Exception as e:
+            dialog.maskChanged.connect(
+                lambda mask, source_series=series: self._on_segmentation_mask_changed(
+                    mask, source_series=source_series
+                )
+            )
+            dialog.volumeReady.connect(
+                lambda prepared, source_series=series: self._remember_prepared_volume(
+                    prepared, source_series
+                )
+            )
+            dialog.volumeReady.connect(
+                lambda _prepared, source_series=series, source_dialog=dialog: (
+                    self.status_left.setText(
+                        f"Segmentation ready ({len(source_series.images)} slices). "
+                        "Use threshold/region grow and 3D preview."
+                    )
+                    if self._current_series is source_series
+                    and self._seg_tab_widget is source_dialog
+                    else None
+                )
+            )
+            self._seg_tab_layout.addWidget(dialog)
+            if dialog.volume is None:
+                self.status_left.setText(
+                    f"Preparing segmentation workspace ({len(series.images)} slices)..."
+                )
+                dialog.prepare_volume_async()
+            else:
+                self.status_left.setText(
+                    f"Segmentation ready ({len(series.images)} slices). "
+                    "Use threshold/region grow and 3D preview."
+                )
+        except Exception as exc:
             self._seg_tab_widget = None
+            self._seg_tab_series_id = None
             if getattr(self, '_seg_placeholder', None) is not None:
-                self._seg_placeholder.setText(f"Segmentation could not be initialized:\n{e}")
+                self._seg_placeholder.setText(
+                    f"Segmentation could not be initialized:\n{exc}"
+                )
                 self._seg_placeholder.show()
-            self.status_left.setText(f"Segmentation error: {e}")
+            self.status_left.setText(f"Segmentation error: {exc}")
 
     # ------------------------------------------------------------------ Drag and drop
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -2982,34 +3857,28 @@ class MainWindow(QMainWindow):
         urls = event.mimeData().urls()
         if not urls:
             return
-        paths: list[Path] = []
+        roots: list[tuple[Path, str]] = []
+        direct_paths: list[Path] = []
         recent_recorded: set[str] = set()
         for url in urls:
-            if url.isLocalFile():
-                p = Path(url.toLocalFile())
-                name = p.name.lower()
-                if p.is_dir():
-                    collected = collect_dicom_files(p)
-                    paths.extend(collected)
-                    key = str(p.resolve())
-                    if collected and key not in recent_recorded:
-                        self._remember_recent(p, "folder")
-                        recent_recorded.add(key)
-                elif name.endswith(".zip") or name == "dicomdir":
-                    collected = collect_dicom_files(p)
-                    paths.extend(collected)
-                    key = str(p.resolve())
-                    if collected and key not in recent_recorded:
-                        self._remember_recent(p, "file")
-                        recent_recorded.add(key)
-                else:
-                    paths.append(p)
-                    key = str(p.resolve())
-                    if key not in recent_recorded:
-                        self._remember_recent(p, "file")
-                        recent_recorded.add(key)
-        if paths:
-            self.load_paths(paths)
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            name = path.name.lower()
+            key = str(path.resolve())
+            if path.is_dir():
+                roots.append((path, "folder"))
+            elif name.endswith(".zip") or name == "dicomdir":
+                roots.append((path, "file"))
+            else:
+                direct_paths.append(path)
+                if key not in recent_recorded:
+                    self._remember_recent(path, "file")
+                    recent_recorded.add(key)
+        if roots:
+            self._discover_paths_async(roots, direct_paths=direct_paths)
+        elif direct_paths:
+            self.load_paths(direct_paths)
         event.acceptProposedAction()
 
     # ------------------------------------------------------------------ Misc
@@ -3029,16 +3898,38 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
-        # Stop background loader politely; detach it if it cannot stop in time.
+        self._closing = True
+        self._load_generation += 1
+        self._display_generation += 1
+        self._display_decode_request = None
+        self._cancel_path_discovery()
+        self._cancel_mpr2d_preparation()
         from .background import stop_thread
-        cancel = None
-        if self._loader_worker is not None:
-            cancel = self._loader_worker.cancel
-        stop_thread(self._loader_thread, cancel=cancel, timeout_ms=2000)
+        for handle in (
+            getattr(self, '_load_task', None),
+            getattr(self, '_display_decode_task', None),
+        ):
+            if handle is not None:
+                try:
+                    handle.cancel()
+                    stop_thread(handle.thread, timeout_ms=0)
+                except Exception:
+                    pass
+        self._load_task = None
         self._loader_thread = None
         self._loader_worker = None
-        # Dialogs with their own background threads.
-        for name in ("_segmentation_window", "_seg_tab_widget", "_pacs_dialog"):
+        self._display_decode_task = None
+        self._display_decode_worker = None
+        # Cancel every task owned by this window (including exports that do not
+        # have a dedicated instance attribute) before its QObject tree closes.
+        for handle in tuple(getattr(self, "_background_tasks", ()) or ()):
+            try:
+                handle.cancel()
+                stop_thread(handle.thread, timeout_ms=0)
+            except Exception:
+                pass
+        # Dialogs/workspaces with their own background threads.
+        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "_pacs_dialog"):
             w = getattr(self, name, None)
             if w is not None and hasattr(w, "shutdown_background"):
                 try:

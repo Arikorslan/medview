@@ -3,7 +3,7 @@ setlocal
 REM Create a dedicated AI virtual environment and install MONAI/PyTorch dependencies.
 REM Run from anywhere:
 REM   scripts\ai\setup_ai_env_windows.cmd
-REM Optional args are passed through to setup_ai_env.py (e.g. --torch cpu)
+REM Optional args are passed through to setup_ai_env.py (e.g. --torch cpu --with-totalsegmentator)
 
 cd /d "%~dp0\..\.."
 echo === MedView AI environment setup ===

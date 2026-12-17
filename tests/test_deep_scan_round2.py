@@ -487,6 +487,9 @@ if dlg is None:
     # fall back: construct the dialog the same way open_segmentation does and
     # confirm the main window no longer touches .geometry
     print("NO_DIALOG"); raise SystemExit(0)
+deadline = time.time() + 8
+while dlg.geometry is None and time.time() < deadline:
+    app.processEvents(); time.sleep(0.003)
 g = dlg.geometry
 assert isinstance(g, VolumeGeometry), type(g)
 assert abs(g.spacing_slice - 2.5) < 1e-6, g.spacing_slice
