@@ -57,7 +57,7 @@ PYTHONPATH=. pytest -q tests/test_async_responsiveness.py
 PYTHONPATH=. pytest -q tests/test_ai_import_regressions.py tests/test_medical_grade_fixes.py
 python -m compileall -q medview shared ai_service tests
 ruff check . --select F
-PYTHONPATH=. pytest -q
+PYTHONPATH=. pytest -q  # latest review run: 150 passed, 28 warnings
 ```
 
 The responsiveness pass has been validated with **140 passing tests**; the remaining 28 warnings are existing Starlette/httpx and pydicom deprecations.

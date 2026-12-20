@@ -4,9 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from inspect import Parameter, signature
 from threading import Event
+from time import monotonic
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QProgressBar, QProgressDialog, QWidget
 from shiboken6 import isValid as _qt_object_is_valid
 
@@ -15,11 +16,15 @@ class TaskCancelled(BaseException):
     """Raised when a cooperative background task observes a cancel request."""
 
 
+_PROGRESS_UPDATE_INTERVAL_SECONDS = 0.05
+
+
 class _TaskWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
     cancelled = Signal()
-    progress = Signal(int, int, str)
+    progress = Signal(int, int, str)  # Coalesced UI updates.
+    progress_detail = Signal(int, int, str)  # Unthrottled worker-side diagnostics.
 
     def __init__(self, fn: Callable[..., Any], cancel_event: Event):
         super().__init__()
@@ -31,10 +36,33 @@ class _TaskWorker(QObject):
             if self.cancel_event.is_set():
                 raise TaskCancelled("Cancelled by user")
 
+            last_progress_emit = 0.0
+            final_progress_emitted = False
+
             def report(value: int = 0, maximum: int = 0, text: str = "") -> None:
+                nonlocal last_progress_emit, final_progress_emitted
                 if self.cancel_event.is_set():
                     raise TaskCancelled("Cancelled by user")
-                self.progress.emit(int(value), int(maximum), str(text))
+                update = (int(value), int(maximum), str(text))
+                self.progress_detail.emit(*update)
+
+                # High-volume workers may report every slice/chunk. Sending each
+                # update through Qt's queued signal can build a large GUI-event
+                # backlog (and make unrelated actions such as opening Segmentation
+                # appear frozen). Keep cancellation polling at call frequency, but
+                # cap UI updates at 20 Hz and always forward a final determinate
+                # update once.
+                now = monotonic()
+                is_final = update[1] > 0 and update[0] >= update[1]
+                should_emit = (
+                    now - last_progress_emit >= _PROGRESS_UPDATE_INTERVAL_SECONDS
+                    or (is_final and not final_progress_emitted)
+                )
+                if should_emit:
+                    self.progress.emit(*update)
+                    last_progress_emit = now
+                    if is_final:
+                        final_progress_emitted = True
 
             progress_mode = _progress_mode(self.fn)
             if progress_mode == "positional":
@@ -110,9 +138,10 @@ def run_background_task(
     """Run ``fn`` in a QThread and marshal progress/results to the GUI thread.
 
     The progress callback accepted by ``fn`` is ``progress(value, maximum,
-    text)``. Cancellation is cooperative: the callback raises
-    :class:`TaskCancelled` when the user cancels. Tasks that cannot check
-    progress still run off-thread and their result is discarded if cancelled.
+    text)``. UI progress signals are coalesced to at most 20 updates per second
+    (with one final determinate update); cancellation is still checked on every
+    callback invocation. Tasks that cannot check progress still run off-thread
+    and their result is discarded if cancelled.
     """
     cancel_event = Event()
     thread = QThread(owner)

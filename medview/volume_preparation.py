@@ -345,7 +345,23 @@ def _resample_to_patient_grid(
     support_low = float(np.min(corner_coordinates) - 0.5 * plane_gaps[0])
     support_high = float(np.max(corner_coordinates) + 0.5 * plane_gaps[-1])
 
-    output = np.zeros((nz, ny, nx), dtype=np.float32)
+    # Resampling is calibrated in modality-value space. Zero is water-like for
+    # CT (and rendered mid-gray under brain windows), so using it as padding
+    # creates conspicuous rectangular/wedge artifacts outside the acquired
+    # source footprint. Fill unsupported samples with the lowest finite source
+    # value instead; for CT this is air/out-of-field and maps to black, while
+    # source voxels inside the support are left untouched.
+    finite_minima = []
+    for record in records:
+        pixels = np.asarray(record["image"].modality_pixels, dtype=np.float32)
+        if pixels.size and np.isfinite(pixels).any():
+            finite_minima.append(float(np.nanmin(pixels)))
+    background_value = min(finite_minima) if finite_minima else 0.0
+    if any(str(getattr(record["image"], "modality", "")).upper() == "CT" for record in records):
+        # Calibrated CT background is air. Use at most -1024 HU even when the
+        # cropped source field happens not to contain air voxels.
+        background_value = min(background_value, -1024.0)
+    output = np.full((nz, ny, nx), background_value, dtype=np.float32)
     x_values = minimum[0] + np.arange(nx, dtype=np.float64) * spacing_x
     all_y_values = minimum[1] + np.arange(ny, dtype=np.float64) * spacing_y
 
@@ -379,7 +395,7 @@ def _resample_to_patient_grid(
             supported = (q >= support_low - 1e-4) & (q <= support_high + 1e-4)
 
             def sample_assigned(indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                sampled = np.zeros(chunk_shape, dtype=np.float32)
+                sampled = np.full(chunk_shape, background_value, dtype=np.float32)
                 valid_output = np.zeros(chunk_shape, dtype=bool)
                 for source_index in np.unique(indices):
                     selection = indices == source_index
@@ -411,10 +427,10 @@ def _resample_to_patient_grid(
             chunk = np.divide(
                 first_sample * first_weight + second_sample * second_weight,
                 total_weight,
-                out=np.zeros(chunk_shape, dtype=np.float32),
+                out=np.full(chunk_shape, background_value, dtype=np.float32),
                 where=total_weight > 1e-8,
             )
-            chunk[~supported] = 0.0
+            chunk[~supported] = background_value
             output[zi, row_start:row_end, :] = chunk
 
     output_geometry = VolumeGeometry(

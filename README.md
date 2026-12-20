@@ -17,6 +17,8 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - [AI Service Guide](docs/AI_SERVICE.md) — local AI sidecar setup, API, safety notes
 - [Feature Status](docs/FEATURE_STATUS.md) — feature/spec status mapping
 - [Medical-Grade Roadmap](docs/MEDICAL_GRADE_ROADMAP.md) — accuracy-critical defects and remediation status
+- [Three.js Architecture](docs/THREEJS_ARCHITECTURE.md) — experimental GLB/WebGL renderer, coordinate contract and diagnostics
+- [Three.js Migration Plan](docs/THREEJS_MIGRATION.md) — staged acceptance gates; VTK remains until real-data validation
 - [Deep-Scan Reports](docs/scan_reports/README.md) — archived audit reports per scan round (findings, evidence, fixes)
 - [Scripts README](scripts/README.md) — build + AI helper scripts
 
@@ -97,7 +99,9 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - Segment management (multi-segment labelmap, visibility/opacity controls)
 - Mask import/export workflows (including NIfTI/NPZ/DICOM SEG paths supported by the codebase)
 - Slice label annotations: right-click to add a label, store in local SQLite DB, optional export to CSV/XLSX, hover tooltip when label display is enabled
-- 3D preview for segmentation results
+- **Multi-segment 3D organ workflow:** open a CT, create/import and review organ masks, then choose **3D Organ View**. The four-panel window shows axial, coronal and sagittal MPR plus the patient-space volume and every non-empty visible segment surface, colored and opacified by its segment settings. The active segment drives the MPR overlay; clicking a rendered segment surface moves the linked crosshairs to that patient LPS location. Only labels already present in the segmentation are rendered—this view does not automatically detect organs or lesions.
+- **3D rendering status:** Segmentation → **3D Organ View** retains the existing VTK-backed patient-space CT and segment workflow; it requires optional VTK (`pip install "vtk>=9.2"`) and a working OpenGL context/driver. The independent **Three.js preview · Experimental** uses Qt WebEngine/WebGL and the optional requirements in `requirements-threejs.txt`; from the segmentation workspace, **Load all 3D** queues every defined non-empty segment sequentially, while individual NIfTI organ masks can also be added. The viewer includes search, inferred anatomy categories, group visibility and category-wide color application, with per-organ colors still editable. Rendering and surface smoothing affect display meshes only, not source segmentation masks; smoothing may alter apparent boundaries/details, so compare with source slices. It does not replace VTK/MPR. The Three.js route has synthetic reconstruction tests, but real-data and Windows/NVIDIA hardware validation are still required before any VTK removal. No CPU/software renderer is silently substituted for a failed WebGL context.
+- AI results remain candidate masks for user review before acceptance. TotalSegmentator is used for anatomical segmentation where appropriate; it is **not** a comprehensive tumour detector. Lesion/pathology analysis is a separate future workflow, and the viewer does not infer treatment or resectability.
 
 ### PACS (DICOM Networking)
 - PACS Query/Retrieve dialog (pynetdicom)
@@ -138,6 +142,8 @@ medview/
     FEATURE_STATUS.md           # Feature/spec status
     DIAGNOSTICS.md              # Diagnostic logs & troubleshooting
     MEDICAL_GRADE_ROADMAP.md    # Accuracy-critical defects & status
+    THREEJS_ARCHITECTURE.md     # Experimental GLB/WebGL architecture and coordinates
+    THREEJS_MIGRATION.md        # Staged validation plan; VTK-removal gates
     scan_reports/               # Archived deep-scan audit reports
       README.md                 #   index of scan rounds
       SCAN_ROUND2_FINDINGS.md   #   round #2 findings + fix table
@@ -187,6 +193,7 @@ medview/
 Optional:
 - `pynetdicom` (for PACS Query/Retrieve)
 - `pylibjpeg` (+ plugins) or `python-gdcm` (for compressed DICOM transfer syntaxes)
+- `requirements-threejs.txt` (NiBabel, SciPy, scikit-image, Trimesh and fast-simplification for the experimental GLB/WebGL organ preview)
 
 ## Quick Start
 
@@ -211,6 +218,9 @@ python -m pip install pynetdicom
 
 # Compressed DICOM transfer syntaxes
 python -m pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
+
+# Experimental Three.js/WebGL organ preview
+python -m pip install -r requirements-threejs.txt
 ```
 
 For full setup details (including AI environments and troubleshooting), see [docs/SETUP_ENVIRONMENT.md](docs/SETUP_ENVIRONMENT.md).

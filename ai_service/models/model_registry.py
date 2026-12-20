@@ -156,6 +156,27 @@ DEFAULT_MODELS: list[ModelRecord] = [
 ]
 
 
+# Catalog entries are downloadable but deliberately not runnable until their
+# bundle-specific input, checkpoint loading, labels and geometry are tested.
+_DOWNLOADABLE_MODELS = (
+    ("multi_organ_segmentation", "Multi-organ abdomen", "CT", "Eight abdominal structures"),
+    ("swin_unetr_btcv_segmentation", "Swin UNETR abdominal organs", "CT", "13 abdominal structures"),
+    ("wholeBody_ct_segmentation", "Whole-body CT", "CT", "104 anatomical structures"),
+    ("pancreas_ct_dints_segmentation", "Pancreas and tumor", "CT", "Pancreas and pancreatic tumors"),
+    ("pediatric_abdominal_ct_segmentation", "Pediatric abdominal organs", "CT", "Liver, spleen and pancreas"),
+    ("vista3d", "VISTA-3D", "CT", "Interactive and automatic anatomy segmentation"),
+    ("brats_mri_segmentation", "BraTS brain tumor", "MR", "Requires four registered MRI sequences"),
+)
+for _id, _name, _modality, _description in _DOWNLOADABLE_MODELS:
+    DEFAULT_MODELS.append(ModelRecord(
+        id=_id, name=f"{_name} (MONAI Bundle)", bundle_id=_id,
+        task=_description, modality=_modality, backend="monai_bundle",
+        description=_description + "; download available, inference adapter not yet implemented.",
+        input_requirements={"modality": _modality, "medview_inference_ready": False},
+        license="See bundle license and data terms", source="MONAI Model Zoo",
+    ))
+
+
 class ModelRegistry:
     def __init__(self, models_dir: Path, registry_path: Path | None = None):
         self.models_dir = Path(models_dir)
@@ -175,6 +196,8 @@ class ModelRegistry:
                     if base:
                         merged = base.to_dict()
                         merged.update(item)
+                        if base.input_requirements.get("medview_inference_ready") is False:
+                            merged["input_requirements"] = dict(base.input_requirements)
                         self._models[item["id"]] = ModelRecord(**merged)
                     else:
                         # only accept minimal known fields

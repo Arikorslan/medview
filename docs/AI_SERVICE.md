@@ -108,3 +108,21 @@ The viewer imports a mask only after user confirmation. Upstream labels are appl
 - MONAI bundle preprocessing, output semantics and licenses are bundle-specific. Do not infer them from the model name.
 - Tests use synthetic volumes and a fake TotalSegmentator CLI to verify routing, geometry, labels, telemetry defaults and cancellation. MONAI, PyTorch, TotalSegmentator and real weights are not installed in the development sandbox, so real-model inference still needs validation in the target AI environment.
 - Full MR multi-sequence bundles (for example, models requiring four aligned MRI channels) are not exposed through the current single-volume UI.
+
+### MONAI catalog download controls
+
+The segmentation AI panel lists additional MONAI Model Zoo bundles and provides
+an activity indicator while the service downloads a selected bundle. MONAI's
+bundle download API does not report byte progress to this UI, so the bar is
+indeterminate, not an estimated percentage. A successful download refreshes the
+model list without restarting the service. Failed downloads are staged in a
+temporary directory and are not installed as complete bundles. The app code
+update itself requires launching the updated app/service once.
+
+Important: the seven newly catalogued bundles are **download only**. The app
+intentionally blocks loading and inference until model-specific adapters for
+input channels, pretrained checkpoint initialization, output labels and spatial
+geometry have been implemented and tested. BraTS in particular needs four
+co-registered MRI sequences; VISTA-3D has additional interaction requirements.
+The spleen bundle remains the existing supported MONAI inference workflow.
+Download availability does not imply that a model is clinically validated.

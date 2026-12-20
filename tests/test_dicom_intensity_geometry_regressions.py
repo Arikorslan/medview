@@ -580,3 +580,25 @@ def test_gantry_tilt_geometry_roundtrip_and_affine_voxel_volume():
     model.labels[:] = 1
     stats = model.stats_for_label(1, geometry=geometry)
     assert np.isclose(stats.volume_mm3, 8 * 1.2)
+
+
+def test_patient_grid_resampling_pads_outside_source_with_air_not_zero():
+    from medview.volume_preparation import prepare_series_volume
+
+    angle = np.deg2rad(8.0)
+    orientation = (float(np.cos(angle)), 0.0, float(-np.sin(angle)), 0.0, 1.0, 0.0)
+    images = [
+        _linear_field_image((0, 0, z), instance=i, shape=(12, 12),
+                            spacing=(1.0, 1.0), orientation=orientation)
+        for i, z in enumerate((0.0, 2.0, 4.0), start=1)
+    ]
+    # CT-like modality values: zero HU is gray in common brain windows, whereas
+    # air is black. Padding beyond the tilted acquired footprint must not become
+    # a conspicuous gray wedge in orthogonal MPR views.
+    for image in images:
+        image.modality = "CT"
+        image.modality_pixels = np.full((12, 12), 40.0, dtype=np.float32)
+    prepared = prepare_series_volume(images, decode_missing=False)
+    assert prepared.resampled
+    assert np.any(prepared.volume == -1024.0)
+    assert np.all(np.isin(prepared.volume, [40.0, -1024.0]))

@@ -1,0 +1,10 @@
+# Optional dependencies for the experimental Three.js/WebGL organ preview.
+# PySide6 supplies Qt WebEngine and Qt WebChannel in the supported desktop builds.
+-r requirements.txt
+
+# NIfTI affine handling, display-only mesh extraction/smoothing and bounded decimation.
+nibabel>=5.3,<6
+scipy>=1.10
+scikit-image>=0.21
+trimesh>=4.4,<6
+fast-simplification>=0.2,<0.3

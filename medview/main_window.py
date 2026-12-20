@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QFrame,
     QToolButton,
+    QMenu,
     QButtonGroup,
     QComboBox,
     QGroupBox,
@@ -50,6 +51,7 @@ from .widgets.segmentation_dialog import (
 )
 from .widgets.body_localizer import BodyLocalizerWidget
 from .volume_preparation import PreparedVolume, prepare_series_volume
+from .nrrd_series import is_nrrd_file, load_nrrd_series
 from .qt_tasks import run_background_task
 from . import icons as app_icons
 
@@ -319,6 +321,8 @@ class MainWindow(QMainWindow):
         # Center tabs: 2D view + MPR/3D + Segmentation
         self.center_tabs = QTabWidget()
         self.center_tabs.setDocumentMode(True)
+        # Navigation remains available from the icon rail; hide duplicate tabs.
+        self.center_tabs.tabBar().hide()
         self.center_tabs.addTab(central, app_icons.icon_series(), "2D View")
 
         self._mpr_tab_container = QWidget()
@@ -340,12 +344,21 @@ class MainWindow(QMainWindow):
         self._seg_tab_layout.addWidget(self._seg_placeholder)
         self.center_tabs.addTab(self._seg_tab_container, app_icons.icon_ellipse_roi(), "Segmentation")
 
+        self._slicer_tab_container = QWidget()
+        self._slicer_tab_layout = QVBoxLayout(self._slicer_tab_container)
+        self._slicer_tab_layout.setContentsMargins(0, 0, 0, 0)
+        self._slicer_placeholder = QLabel("Open a multi-slice study and select a segment to use the 3D workspace.")
+        self._slicer_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._slicer_tab_layout.addWidget(self._slicer_placeholder)
+        self._slicer_tab_widget = None
+        self._slicer_tab_series_id = None
+        self.center_tabs.addTab(self._slicer_tab_container, app_icons.icon_3d(), "3D + Slices")
         self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
 
         # Left navigation rail
         rail = QFrame()
         rail.setObjectName("leftRail")
-        rail.setFixedWidth(58)
+        rail.setFixedWidth(42)
         rail_layout = QVBoxLayout(rail)
         rail_layout.setContentsMargins(4, 8, 4, 8)
         rail_layout.setSpacing(6)
@@ -355,10 +368,11 @@ class MainWindow(QMainWindow):
             b.setText(text)
             b.setIcon(icon)
             b.setToolTip(tip)
+            b.setAccessibleName(tip)
             b.setCheckable(True)
             b.setChecked(checked)
-            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            b.setMinimumSize(48, 48)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            b.setMinimumSize(32, 36)
             b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             rail_layout.addWidget(b)
             return b
@@ -367,6 +381,7 @@ class MainWindow(QMainWindow):
         self.rail_btn_2d = rail_btn("2D", app_icons.icon_series(), "2D View")
         self.rail_btn_mpr = rail_btn("MPR", app_icons.icon_mpr(), "MPR Workstation")
         self.rail_btn_seg = rail_btn("Segment", app_icons.icon_ellipse_roi(), "Segmentation")
+        self.rail_btn_3d = rail_btn("3D", app_icons.icon_3d(), "3D + linked slices")
         self.rail_btn_pacs = rail_btn("PACS", app_icons.icon_open_file(), "PACS Query/Retrieve")
         rail_layout.addStretch(1)
         self.rail_btn_panels = rail_btn("Panels", app_icons.icon_metadata(), "Reset/show side panels")
@@ -376,7 +391,7 @@ class MainWindow(QMainWindow):
         # tab-like ones are exclusive among themselves
         self._rail_tab_group = QButtonGroup(self)
         self._rail_tab_group.setExclusive(True)
-        for b in (self.rail_btn_2d, self.rail_btn_mpr, self.rail_btn_seg):
+        for b in (self.rail_btn_2d, self.rail_btn_mpr, self.rail_btn_seg, self.rail_btn_3d):
             self._rail_tab_group.addButton(b)
         self.rail_btn_2d.setChecked(True)
 
@@ -384,6 +399,7 @@ class MainWindow(QMainWindow):
         self.rail_btn_2d.clicked.connect(lambda: self.center_tabs.setCurrentIndex(0))
         self.rail_btn_mpr.clicked.connect(lambda: self.center_tabs.setCurrentIndex(1))
         self.rail_btn_seg.clicked.connect(lambda: self.center_tabs.setCurrentIndex(2))
+        self.rail_btn_3d.clicked.connect(lambda: self.center_tabs.setCurrentIndex(3))
         self.rail_btn_pacs.clicked.connect(self.open_pacs)
         self.rail_btn_panels.clicked.connect(self._reset_layout)
 
@@ -428,6 +444,9 @@ class MainWindow(QMainWindow):
 
         # Keep rail browse button in sync with dock visibility
         self.browser_dock.visibilityChanged.connect(lambda v: self.rail_btn_browse.setChecked(v))
+        # Start in a slice-focused layout; the Browse rail button restores it.
+        self.browser_dock.hide()
+        self.rail_btn_browse.setChecked(False)
 
         # Initialize inline MPR panel visibility
         try:
@@ -439,7 +458,7 @@ class MainWindow(QMainWindow):
         # ---- File ----
         self.act_open_file = QAction("Open File...", self)
         self.act_open_file.setShortcut(QKeySequence.StandardKey.Open)
-        self.act_open_file.setStatusTip("Open a DICOM file")
+        self.act_open_file.setStatusTip("Open a DICOM series or a 3-D NRRD volume")
         self.act_open_file.triggered.connect(self.open_file_dialog)
 
         self.act_open_folder = QAction("Open Folder...", self)
@@ -755,44 +774,51 @@ class MainWindow(QMainWindow):
         help_menu.addAction(self.act_about)
 
     def _build_toolbar(self) -> None:
-        # Row 1: file/open + navigation/interaction tools + measurements + view actions
+        # One icon-first row leaves more vertical space for image slices.
         tb = QToolBar("Main Toolbar")
         tb.setObjectName("main_toolbar")
-        tb.setIconSize(QSize(16, 16))
+        tb.setIconSize(QSize(20, 20))
         tb.setMovable(False)
-        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        tb.setStyleSheet("QToolBar { padding: 1px 3px; spacing: 2px; } "
+                         "QToolBar QToolButton { padding: 2px 4px; }")
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
-
-        tb.addAction(self.act_open_file)
-        tb.addAction(self.act_open_folder)
+        self.application_menu_button = QToolButton(self)
+        self.application_menu_button.setToolTip("Application menus")
+        self.application_menu_button.setAccessibleName("Application menus")
+        self.application_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        application_menu = QMenu(self.application_menu_button)
+        for action in self.menuBar().actions():
+            if action.menu() is not None:
+                application_menu.addMenu(action.menu())
+        self.application_menu_button.setMenu(application_menu)
+        tb.addWidget(self.application_menu_button)
+        self.menuBar().hide()
+        for action in (self.act_open_file, self.act_open_folder):
+            tb.addAction(action)
         tb.addSeparator()
-        tb.addAction(self.act_tool_select)
-        tb.addAction(self.act_tool_wl)
-        tb.addAction(self.act_tool_pan)
-        tb.addAction(self.act_tool_zoom)
-        tb.addSeparator()
-        tb.addAction(self.act_tool_length)
-        tb.addAction(self.act_tool_angle)
-        tb.addAction(self.act_tool_rect)
-        tb.addAction(self.act_tool_ellipse)
-        tb.addSeparator()
-        tb.addAction(self.act_invert)
-        tb.addAction(self.act_reset)
-        tb.addAction(self.act_fit)
+        for action in (self.act_tool_select, self.act_tool_wl, self.act_tool_pan, self.act_tool_zoom):
+            tb.addAction(action)
 
-        # Row 2: advanced tools + presets + settings (reduces congestion)
-        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
-        tb2 = QToolBar("Tools / View")
-        tb2.setObjectName("secondary_toolbar")
-        tb2.setIconSize(QSize(16, 16))
-        tb2.setMovable(False)
-        tb2.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb2)
-
-        tb2.addAction(self.act_cine_toggle)
-        tb2.addAction(self.act_mpr)
-        tb2.addAction(self.act_segmentation)
-        tb2.addSeparator()
+        # Reuse the existing actions so shortcuts, checked state and signals
+        # remain identical regardless of whether the menu or main menu is used.
+        self.measure_menu_button = QToolButton(self)
+        self.measure_menu_button.setObjectName("measure_menu_button")
+        self.measure_menu_button.setToolTip("Measurement tools")
+        self.measure_menu_button.setAccessibleName("Measurement tools")
+        self.measure_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        measure_menu = QMenu(self.measure_menu_button)
+        for action in (self.act_tool_length, self.act_tool_angle, self.act_tool_rect, self.act_tool_ellipse):
+            measure_menu.addAction(action)
+        self.measure_menu_button.setMenu(measure_menu)
+        tb.addWidget(self.measure_menu_button)
+        for action in (self.act_invert, self.act_reset, self.act_fit):
+            tb.addAction(action)
+        tb.addSeparator()
+        for action in (self.act_cine_toggle, self.act_mpr, self.act_segmentation):
+            tb.addAction(action)
+        tb.addSeparator()
+        tb2 = tb
 
         wl_label = QLabel(" W/L: ")
         wl_label.setObjectName("toolbarWlLabel")
@@ -1379,11 +1405,17 @@ class MainWindow(QMainWindow):
                     self.act_settings.setIcon(app_icons.icon_info())
             if hasattr(self, 'act_about'): self.act_about.setIcon(app_icons.icon_info())
 
+            if hasattr(self, "application_menu_button"):
+                self.application_menu_button.setIcon(app_icons.icon_menu())
+            if hasattr(self, "measure_menu_button"):
+                self.measure_menu_button.setIcon(app_icons.icon_length())
+
             # Rail buttons
             if hasattr(self, 'rail_btn_browse'): self.rail_btn_browse.setIcon(app_icons.icon_open_folder())
             if hasattr(self, 'rail_btn_2d'): self.rail_btn_2d.setIcon(app_icons.icon_series())
             if hasattr(self, 'rail_btn_mpr'): self.rail_btn_mpr.setIcon(app_icons.icon_mpr())
             if hasattr(self, 'rail_btn_seg'): self.rail_btn_seg.setIcon(app_icons.icon_ellipse_roi())
+            if hasattr(self, 'rail_btn_3d'): self.rail_btn_3d.setIcon(app_icons.icon_3d())
             if hasattr(self, 'rail_btn_pacs'): self.rail_btn_pacs.setIcon(app_icons.icon_open_file())
             if hasattr(self, 'rail_btn_panels'): self.rail_btn_panels.setIcon(app_icons.icon_metadata())
 
@@ -1407,6 +1439,7 @@ class MainWindow(QMainWindow):
                 if ct.count() > 0: ct.setTabIcon(0, app_icons.icon_series())
                 if ct.count() > 1: ct.setTabIcon(1, app_icons.icon_mpr())
                 if ct.count() > 2: ct.setTabIcon(2, app_icons.icon_ellipse_roi())
+                if ct.count() > 3: ct.setTabIcon(3, app_icons.icon_3d())
         except Exception:
             pass
 
@@ -2133,19 +2166,38 @@ class MainWindow(QMainWindow):
     def open_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Open DICOM File / ZIP / DICOMDIR",
+            "Open Medical Image Volume / DICOM",
             str(Path.home()),
-            "DICOM Files (*.dcm *.dicom DICOMDIR *.zip);;ZIP Archives (*.zip);;All Files (*)",
+            "Medical volumes (*.nrrd *.nhdr);;DICOM Files (*.dcm *.dicom DICOMDIR *.zip);;ZIP Archives (*.zip);;All Files (*)",
         )
         if not path:
             return
         selected = Path(path)
         name = selected.name.lower()
+        if name.endswith((".nrrd", ".nhdr")) or is_nrrd_file(selected):
+            self._open_nrrd_volume(selected)
+            return
         if name.endswith(".zip") or name == "dicomdir":
             self._discover_paths_async([(selected, "file")])
         else:
             self._remember_recent(selected, "file")
             self.load_paths([selected])
+
+    def _open_nrrd_volume(self, path: Path) -> None:
+        """Open a 3-D NRRD in the standard slice viewer and linked MPR panes."""
+        try:
+            series = load_nrrd_series(path)
+            self._show_series(series, index=0, reset_view=True)
+            self._remember_recent(path, "file")
+            self.status_left.setText(
+                f"Loaded NRRD volume: {path.name}  |  {len(series.images)} slices  |  "
+                f"{series.images[0].cols} × {series.images[0].rows}"
+            )
+            self.setWindowTitle(f"MedView — {path.name} (NRRD)")
+        except Exception as exc:
+            logging.getLogger("medview.loading").exception("Could not load NRRD volume %s", path)
+            notifications.warning(self, "Could not load NRRD volume", f"{path.name}\\n\\n{exc}")
+            self.status_left.setText(f"NRRD load failed: {exc}")
 
     def open_folder_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(
@@ -3512,15 +3564,13 @@ class MainWindow(QMainWindow):
             id(source_series) if source_series is not None else
             (id(self._current_series) if self._current_series is not None else None)
         )
+        workspace = getattr(self, '_slicer_tab_widget', None)
+        if workspace is not None and getattr(self, '_slicer_tab_series_id', None) == self._segmentation_mask_series_id:
+            workspace.mark_stale()
         # Update 3D slicer if open; its mesh extraction is handled asynchronously.
         try:
             if self._slicer3d_window is not None and self._slicer3d_window.isVisible() and mask is not None:
                 self._slicer3d_window.set_mask(mask)
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_slicer_tab_widget', None) is not None and mask is not None:
-                self._slicer_tab_widget.set_mask(mask)
         except Exception:
             pass
 
@@ -3622,12 +3672,16 @@ class MainWindow(QMainWindow):
                 self.rail_btn_mpr.setChecked(True)
             elif index == 2:
                 self.rail_btn_seg.setChecked(True)
+            elif index == 3:
+                self.rail_btn_3d.setChecked(True)
         except Exception:
             pass
         if hasattr(self, '_mpr_tab_container') and w is self._mpr_tab_container:
             self._ensure_mpr_tab()
         elif hasattr(self, '_seg_tab_container') and w is self._seg_tab_container:
             self._ensure_seg_tab()
+        elif hasattr(self, '_slicer_tab_container') and w is self._slicer_tab_container:
+            self._ensure_slicer_tab()
 
     def _invalidate_mpr_tab(self) -> None:
         dialog = getattr(self, '_mpr_dialog', None)
@@ -3650,9 +3704,19 @@ class MainWindow(QMainWindow):
                 self._ensure_mpr_tab()
         self._invalidate_slicer_tab()
         self._invalidate_seg_tab()
+        if getattr(self, '_slicer_tab_container', None) is not None and self.center_tabs.currentWidget() is self._slicer_tab_container:
+            QTimer.singleShot(0, self._ensure_slicer_tab)
 
     def _invalidate_slicer_tab(self) -> None:
-        return
+        widget = getattr(self, '_slicer_tab_widget', None)
+        self._slicer_tab_widget = None
+        self._slicer_tab_series_id = None
+        if widget is not None:
+            widget.shutdown_background()
+            self._slicer_tab_layout.removeWidget(widget)
+            widget.deleteLater()
+        if getattr(self, '_slicer_placeholder', None) is not None:
+            self._slicer_placeholder.show()
 
     def _invalidate_seg_tab(self) -> None:
         dialog = getattr(self, '_seg_tab_widget', None)
@@ -3732,7 +3796,63 @@ class MainWindow(QMainWindow):
             self.status_left.setText(f"MPR error: {exc}")
 
     def _ensure_slicer_tab(self) -> None:
-        return
+        series = self._current_series
+        if not series or len(series.images) < 2:
+            self._slicer_placeholder.setText("The 3D workspace requires a multi-slice image series.")
+            return
+        if self._slicer_tab_widget is not None and self._slicer_tab_series_id == id(series):
+            return
+        self._ensure_seg_tab()
+        seg = self._seg_tab_widget
+        prepared = getattr(seg, '_prepared_volume', None) if seg is not None else None
+        if prepared is None:
+            self._slicer_placeholder.setText("Preparing the source image volume; the 3D workspace will open when ready.")
+            if seg is not None and not getattr(seg, '_threejs_workspace_volume_hook', False):
+                seg._threejs_workspace_volume_hook = True
+                seg.volumeReady.connect(lambda _prepared, source=series: self._ensure_slicer_tab()
+                    if not self._closing and self._current_series is source and self.center_tabs.currentWidget() is self._slicer_tab_container else None)
+            return
+        try:
+            from .widgets.threejs_workspace import ThreeJSWorkspace
+            workspace = ThreeJSWorkspace(prepared, self._slicer_tab_container,
+                wc=getattr(seg, '_wc', None), ww=getattr(seg, '_ww', None))
+            workspace.snapshotRequested.connect(self._snapshot_active_for_slicer_tab)
+            self._slicer_tab_widget = workspace
+            self._slicer_tab_series_id = id(series)
+            self._slicer_placeholder.hide()
+            self._slicer_tab_layout.addWidget(workspace)
+            self.status_left.setText("3D workspace ready. Update from the active segmentation.")
+        except Exception as exc:
+            self._slicer_placeholder.setText(f"Could not open the Three.js workspace: {exc}")
+            self._slicer_placeholder.show()
+
+    def _snapshot_active_for_slicer_tab(self) -> None:
+        workspace = self._slicer_tab_widget
+        seg = self._seg_tab_widget
+        series = self._current_series
+        if workspace is None or seg is None or seg.mask is None or seg._prepared_volume is not workspace.prepared:
+            if workspace is not None:
+                workspace.status.setText("Select a segment in the current Segmentation workspace first.")
+            return
+        mask = seg.mask
+        model = seg.seg_model
+        label = int(getattr(model, 'active_label', 1)) if model is not None else 1
+        segment = model.segments.get(label) if model is not None else None
+        name = str(getattr(segment, 'name', 'Selected segment'))
+        color = workspace.three._color_hex(getattr(segment, 'color', '#3296ff'))
+        opacity = float(getattr(segment, 'opacity', .75))
+        def ready(snapshots):
+            if (self._closing or self._current_series is not series or self._slicer_tab_widget is not workspace
+                    or self._seg_tab_widget is not seg or seg.mask is not mask or seg.seg_model is not model
+                    or (model is not None and int(model.active_label) != label)):
+                if self._slicer_tab_widget is workspace:
+                    workspace.status.setText("Selection changed while preparing the snapshot; please retry.")
+                return
+            try:
+                workspace.install_snapshot(snapshots['mask'], name=name, color=color, opacity=opacity)
+            except (ValueError, RuntimeError, MemoryError) as exc:
+                workspace.status.setText(f"Could not prepare the 3D snapshot: {exc}")
+        seg._snapshot_arrays_for_export({'mask': mask}, ready, operation='3D workspace snapshot')
 
     def _ensure_seg_tab(self) -> None:
         series = self._current_series
@@ -3809,6 +3929,12 @@ class MainWindow(QMainWindow):
                     mask, source_series=source_series
                 )
             )
+            if hasattr(dialog, 'segment_combo'):
+                dialog.segment_combo.currentIndexChanged.connect(
+                    lambda _index, source=series, source_dialog=dialog:
+                    self._slicer_tab_widget.mark_stale()
+                    if self._current_series is source and self._seg_tab_widget is source_dialog
+                    and self._slicer_tab_widget is not None else None)
             dialog.volumeReady.connect(
                 lambda prepared, source_series=series: self._remember_prepared_volume(
                     prepared, source_series
@@ -3929,7 +4055,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         # Dialogs/workspaces with their own background threads.
-        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "_pacs_dialog"):
+        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "_slicer_tab_widget", "_pacs_dialog"):
             w = getattr(self, name, None)
             if w is not None and hasattr(w, "shutdown_background"):
                 try:

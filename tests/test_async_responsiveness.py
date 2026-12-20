@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,6 +70,72 @@ while not callbacks and time.time() < deadline:
     app.processEvents(); time.sleep(0.002)
 assert callbacks == [("cancelled", None, True)], callbacks
 assert not handle.is_running()
+print("OK")
+'''
+    result = _run_offscreen(tmp_path, code)
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert "OK" in result.stdout
+
+
+def test_background_progress_updates_are_coalesced_and_final_value_is_delivered(
+    tmp_path,
+):
+    code = r'''
+import threading
+import time
+from PySide6.QtCore import QObject, Slot
+from PySide6.QtWidgets import QApplication, QWidget
+from medview.qt_tasks import run_background_task
+
+app = QApplication([])
+owner = QWidget()
+started = threading.Event()
+release = threading.Event()
+completed = []
+updates = []
+
+class ProgressProbe(QObject):
+    @Slot(int, int, str)
+    def record(self, value, maximum, text):
+        updates.append((value, maximum, text))
+
+probe = ProgressProbe()
+
+def work(progress=None):
+    started.set()
+    if not release.wait(5):
+        raise RuntimeError("test gate timed out")
+    for value in range(20000):
+        progress(value, 20000, "Indexing DICOM files...")
+    progress(20000, 20000, "DICOM indexing complete")
+    return "finished"
+
+handle = run_background_task(
+    owner,
+    title="Progress coalescing",
+    label="Indexing...",
+    fn=work,
+    on_done=completed.append,
+    modal=False,
+    minimum_duration_ms=0,
+)
+deadline = time.time() + 3
+while not started.is_set() and time.time() < deadline:
+    app.processEvents(); time.sleep(0.002)
+assert started.is_set(), "worker did not start"
+# The worker is held at the gate so the UI observer is attached before updates.
+handle.worker.progress.connect(probe.record)
+release.set()
+deadline = time.time() + 5
+while not completed and time.time() < deadline:
+    app.processEvents(); time.sleep(0.001)
+app.processEvents()
+assert completed == ["finished"], completed
+assert 1 <= len(updates) < 100, len(updates)
+assert updates[-1] == (20000, 20000, "DICOM indexing complete"), updates[-1]
+assert not handle.is_running()
+owner.close()
+app.processEvents()
 print("OK")
 '''
     result = _run_offscreen(tmp_path, code)
@@ -160,7 +226,7 @@ import threading
 import time
 import numpy as np
 import vtk
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QWidget
 import medview.widgets.volume_view as volume_module
 from medview.widgets.volume_view import VolumeViewWidget
@@ -177,16 +243,28 @@ class Check:
     def isChecked(self):
         return True
 
+class FakeCpuRenderer:
+    has_volume = True
+    def set_binary_mask(self, mask, *_args, **_kwargs):
+        return int(np.count_nonzero(mask))
+    def set_isosurface(self, *_args, **_kwargs): pass
+    def clear_surface(self): pass
+    def clear_segmentation(self): pass
+    def shutdown(self): pass
+    def request_render(self): pass
+
 class Harness(QWidget):
     statusMessage = Signal(str)
     volumeReady = Signal()
     maskSurfaceReady = Signal(int)
 
+    _require_gui_thread = VolumeViewWidget._require_gui_thread
     _cancel_handle = VolumeViewWidget._cancel_handle
     _request_cancel = staticmethod(VolumeViewWidget._request_cancel)
     _invalidate_surface_requests = VolumeViewWidget._invalidate_surface_requests
     _remove_surface_actor = VolumeViewWidget._remove_surface_actor
     _remove_mask_actor = VolumeViewWidget._remove_mask_actor
+    _validated_mask_array = VolumeViewWidget._validated_mask_array
     set_volume_async = VolumeViewWidget.set_volume_async
     set_mask_surface_async = VolumeViewWidget.set_mask_surface_async
     _start_pending_mask_surface = VolumeViewWidget._start_pending_mask_surface
@@ -197,6 +275,9 @@ class Harness(QWidget):
     def __init__(self):
         super().__init__()
         self._vtk_ok = True
+        self._cpu_backend_active = False
+        self._cpu_renderer = FakeCpuRenderer()
+        self._qt_context_probe_timer = QTimer(self)
         self._renderer = vtk.vtkRenderer()
         self._image_data = None
         self._volume = None
@@ -205,8 +286,18 @@ class Harness(QWidget):
         self._surface_generation = 0
         self._volume_task = None
         self._mask_surface_task = None
+        self._segment_surface_task = None
         self._surface_task = None
+        self._organ_surface_task = None
+        self._cpu_overlay_task = None
+        self._cpu_overlay_generation = 0
+        self._pending_organ_specs = {}
+        self._running_organ_specs = {}
+        self._organ_sources = {}
+        self._organ_actors = {}
+        self._organ_mesh_cache = {}
         self._pending_mask_request = None
+        self._pending_segment_surface_request = None
         self._pending_surface_request = None
         self._mask_actor = None
         self._mask_mapper = None
@@ -228,10 +319,11 @@ class Harness(QWidget):
     def _render(self):
         pass
 
-    def _install_volume_data(self, image_data, buffer, volume, spacing, modality, scalar_range):
+    def _install_volume_data(self, image_data, buffer, volume, spacing, modality, scalar_range, **_geometry):
         self.installed_thread_is_gui = QThread.currentThread() == app.thread()
         self._image_data = image_data
         self._volume_buffer = buffer
+        self._volume_np = volume
         self._volume = volume
         self.installed_range = tuple(scalar_range)
 
@@ -294,6 +386,7 @@ def gate_snapshot_allocation(shape, *args, **kwargs):
 volume_module.np.empty = gate_snapshot_allocation
 changing_mask = np.zeros(mask_shape, dtype=np.uint16)
 changing_mask[2:5, 40:50, 40:50] = 1
+h._volume_np = changing_mask  # keep the large concurrency fixture grid-aligned
 handle = h.set_mask_surface_async(
     changing_mask, (1.0, 1.0, 1.0), snapshot_in_worker=True
 )
@@ -319,7 +412,7 @@ class MutateDuringSnapshot(QObject):
         )
 
 mutator = MutateDuringSnapshot()
-handle.worker.progress.connect(
+handle.worker.progress_detail.connect(
     mutator.on_progress, Qt.ConnectionType.BlockingQueuedConnection
 )
 continue_copy.set()
@@ -339,6 +432,7 @@ assert snapshot_copy_threads and all(value is False for value in snapshot_copy_t
 # Arbitrary API callers still get a strict request-time snapshot by default.
 h._mask_surface_task = None
 stable_source = np.ones((4, 4, 4), dtype=np.uint8)
+h._volume_np = stable_source
 h._start_pending_mask_surface = lambda: h._pending_mask_request
 captured_request = h.set_mask_surface_async(stable_source, (1.0, 1.0, 1.0))
 stable_source[:] = 0

@@ -130,7 +130,7 @@ def test_bundle_runner_resamples_same_shape_output_on_physical_grid_mismatch(tmp
     )
 
     models_dir = tmp_path / "models"
-    bundle_dir = models_dir / "spleen_ct_segmentation"
+    bundle_dir = models_dir / "audit_bundle"
     configs_dir = bundle_dir / "configs"
     configs_dir.mkdir(parents=True)
     (configs_dir / "inference.json").write_text("{}", encoding="utf-8")
@@ -181,8 +181,8 @@ def test_bundle_runner_resamples_same_shape_output_on_physical_grid_mismatch(tmp
     monkeypatch.setitem(sys.modules, "monai.bundle", fake_bundle)
 
     output = InferenceEngine(models_dir).run_bundle(
-        model_id="spleen_ct_segmentation",
-        bundle_id="spleen_ct_segmentation",
+        model_id="audit_model",
+        bundle_id="audit_bundle",
         input_path=str(input_path),
         output_dir=str(tmp_path / "results"),
         geometry=geometry,
@@ -193,6 +193,156 @@ def test_bundle_runner_resamples_same_shape_output_on_physical_grid_mismatch(tmp
     assert np.argwhere(restored).tolist() == [[1, 2, 3]]
     assert output.stats["resampled_to_zyx"] == [3, 6, 8]
     assert "input grid" in output.stats["warning"].lower()
+
+
+def test_spleen_bundle_runs_initialized_cli_and_uses_only_exact_trans_output(tmp_path, monkeypatch):
+    sitk = pytest.importorskip("SimpleITK")
+    import json
+
+    from ai_service.engine import inference_engine as engine_module
+    from ai_service.imaging.volume_io import save_volume_nifti
+
+    geometry = _geometry(origin_xyz_mm=[10.0, 20.0, 30.0])
+    volume = np.zeros((3, 6, 8), dtype=np.float32)
+    input_path = tmp_path / "input_volume.nii.gz"
+    save_volume_nifti(
+        input_path,
+        volume,
+        spacing_zyx_mm=geometry["spacing_zyx_mm"],
+        origin_xyz_mm=geometry["origin_xyz_mm"],
+        direction=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    )
+
+    models_dir = tmp_path / "models"
+    bundle_dir = models_dir / "spleen_ct_segmentation"
+    configs_dir = bundle_dir / "configs"
+    configs_dir.mkdir(parents=True)
+    config = {
+        "load_pretrain": True,
+        "initialize": ["load checkpoint"],
+        "run": ["evaluator.run"],
+        "checkpointloader": {"load_path": "models/model.pt"},
+        "output_postfix": "trans",
+        "output_ext": ".nii.gz",
+    }
+    (configs_dir / "inference.json").write_text(json.dumps(config), encoding="utf-8")
+    checkpoint = bundle_dir / "models" / "model.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"fake checkpoint; the CLI is mocked")
+
+    # A stale, image-wide bundle/eval result must never win over this job's output.
+    stale_dir = bundle_dir / "eval"
+    stale_dir.mkdir()
+    stale = sitk.GetImageFromArray(np.ones(volume.shape, dtype=np.uint8))
+    stale.SetSpacing((1.0, 1.0, 1.0))
+    stale.SetOrigin(tuple(geometry["origin_xyz_mm"]))
+    stale.SetDirection((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+    sitk.WriteImage(stale, str(stale_dir / "input_volume_trans.nii.gz"))
+
+    # The service worker must not retain a Torch/MONAI import while the CLI
+    # child runs; that duplicates hundreds of MiB on CPU-only hosts.
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "monai", None)
+    probe_calls = []
+    monkeypatch.setattr(
+        engine_module,
+        "_torch_cuda_available_in_subprocess",
+        lambda: (probe_calls.append(True) or False),
+    )
+
+    captured = {}
+
+    def fake_bundle_cli(command, *, log_path, timeout_s, is_cancelled=None, progress=None):
+        captured["command"] = list(command)
+        captured["timeout_s"] = timeout_s
+        assert command[:4] == [sys.executable, "-m", "monai.bundle", "run"]
+
+        def value(name):
+            return command[command.index(name) + 1]
+
+        assert json.loads(value("--datalist")) == [str(input_path)]
+        assert value("--device") == "cpu"
+        assert value("--checkpointloader#map_location") == "cpu"
+        assert value("--dataloader#num_workers") == "0"
+        assert value("--inferer#sw_batch_size") == "1"
+        assert value("--evaluator#amp") == "false"
+
+        raw_output_dir = Path(value("--output_dir"))
+        prediction = np.zeros(volume.shape, dtype=np.uint8)
+        prediction[1, 2, 2] = 1
+        image = sitk.GetImageFromArray(prediction)
+        image.SetSpacing((1.0, 1.0, 1.0))
+        image.SetOrigin((11.0, 20.0, 30.0))  # one millimetre from the input grid
+        image.SetDirection((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+        sitk.WriteImage(image, str(raw_output_dir / "input_volume_trans.nii.gz"))
+        # A tempting but wrong generic mask candidate in the same output tree.
+        decoy = sitk.GetImageFromArray(np.ones(volume.shape, dtype=np.uint8))
+        decoy.CopyInformation(image)
+        sitk.WriteImage(decoy, str(raw_output_dir / "wrong_pred_seg.nii.gz"))
+        return 0, ["fake official bundle run completed"]
+
+    monkeypatch.setattr(engine_module, "_run_cancellable_subprocess", fake_bundle_cli)
+    result = InferenceEngine(models_dir).run_bundle(
+        model_id="spleen_ct_segmentation",
+        bundle_id="spleen_ct_segmentation",
+        input_path=str(input_path),
+        output_dir=str(tmp_path / "results"),
+        geometry=geometry,
+        device="auto",
+    )
+    assert probe_calls == [True]
+
+    with np.load(result.mask_path, allow_pickle=False) as saved:
+        restored = np.asarray(saved["volume"])
+    assert np.argwhere(restored).tolist() == [[1, 2, 3]]
+    assert result.labels == {"1": "spleen"}
+    assert result.stats["total_labeled_voxels"] == 1
+    assert result.stats["foreground_fraction"] == pytest.approx(1 / volume.size)
+    assert result.stats["bbox_min_zyx"] == [1, 2, 3]
+    assert result.stats["bbox_max_zyx"] == [1, 2, 3]
+    assert "monai_spleen_" in result.stats["source_mask_path"]
+    assert captured["timeout_s"] == 60 * 30
+    meta = json.loads(Path(result.mask_meta_path).read_text(encoding="utf-8"))
+    assert meta["source_mask_stats"]["total_labeled_voxels"] == 1
+    assert meta["engine_version"].startswith("2026-12-14-official-monai-spleen")
+
+
+def test_spleen_bundle_rejects_non_ct_input_before_runtime_load(tmp_path):
+    input_path = tmp_path / "mr.npy"
+    np.save(input_path, np.zeros((3, 6, 8), dtype=np.float32), allow_pickle=False)
+    with pytest.raises(ValueError, match="CT-specific"):
+        InferenceEngine(tmp_path / "models").run_bundle(
+            model_id="spleen_ct_segmentation",
+            bundle_id="spleen_ct_segmentation",
+            input_path=str(input_path),
+            output_dir=str(tmp_path / "results"),
+            geometry=_geometry(modality="MR"),
+            device="cpu",
+        )
+
+
+def test_torch_cuda_probe_parses_short_lived_runtime_output(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_service.engine import inference_engine as engine_module
+
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(
+            returncode=0,
+            stdout="torch startup warning\nMEDVIEW_TORCH_CUDA_AVAILABLE=false\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(engine_module.subprocess, "run", fake_run)
+    assert engine_module._torch_cuda_available_in_subprocess() is False
+    assert captured["command"][:2] == [sys.executable, "-c"]
+    assert "torch.cuda.is_available()" in captured["command"][2]
+    assert captured["kwargs"]["timeout"] == 90
+    assert captured["kwargs"]["capture_output"] is True
 
 
 def test_same_shape_mask_is_resampled_when_physical_origin_differs(tmp_path):

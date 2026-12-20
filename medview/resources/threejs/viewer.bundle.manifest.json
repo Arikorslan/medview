@@ -1,0 +1,17 @@
+{
+  "builder": "esbuild@0.25.12",
+  "target": "chrome108",
+  "sources": {
+    "viewer.js": "3ab2f2031d61fdb9ad2c3e06dab29c338996450d23db90807f19d13002c7ef97",
+    "organ_registry.js": "5789d2c1672a04094a2669d0920d6b31bc129a6078b46ee708d25895f3bcedef",
+    "load_coordinator.js": "5e2294533f881e1864211f11ca2fba7517df421949d88d66eee039c312ba0ea8",
+    "anatomical_view.js": "5c0e63c24b9a9c8b76f2e401b4921e995975de1e333d744c3e0b802040ca3088",
+    "vendor/three/build/three.module.js": "104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341",
+    "vendor/three/build/three.core.js": "613e370f76638fdef83926642bf256dc9615684922de1ce1f63a8583e5d78578",
+    "vendor/three/examples/jsm/controls/OrbitControls.js": "c7980ea949c527a829cf7416afa8f4dcf50aff31079685e6827d188d3635cc34",
+    "vendor/three/examples/jsm/loaders/GLTFLoader.js": "008ec07cc51409a175fe6f9e24d9998a97069e1de0a42298cd9fdad93bf2bc22",
+    "vendor/three/examples/jsm/utils/BufferGeometryUtils.js": "fa8b3930d2c5bc6366516c636dee51fedcaecf51bfd3c245b350bda655fe194b",
+    "vendor/three/examples/jsm/utils/SkeletonUtils.js": "9e53f7de94e1a632b88113536c1c404e243dac973bad2e8e6d514ff49b569e65"
+  },
+  "bundle_sha256": "71a2c6f6143555e6986c721424e9af117dc3eb1ba94d7ff50001586ecbef1518"
+}

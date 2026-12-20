@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import tempfile
+from threading import Lock
 
 from fastapi import APIRouter, Request, HTTPException
 from shared.ai_protocol.schemas import ModelsResponse, ModelInfo
 
 router = APIRouter()
+_install_lock = Lock()
 
 
 @router.get("/models", response_model=ModelsResponse)
@@ -30,6 +34,8 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
     m = reg.get(model_id)
     if not m:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if m.input_requirements.get("medview_inference_ready") is False:
+        raise HTTPException(status_code=400, detail="This bundle is download-only: its MedView inference adapter is not implemented.")
     # For now, "load" marks as ready. Real bundle preloading can be added.
     if m.bundle_id and not m.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{m.bundle_id}' is not installed.")
@@ -84,32 +90,44 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
 
     models_dir = Path(request.app.state.config.models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
+    if not re.fullmatch(r"[A-Za-z0-9_]+", m.bundle_id):
+        raise HTTPException(status_code=400, detail="Invalid bundle identifier")
     bundle_dir = models_dir / m.bundle_id
-    if bundle_dir.exists() and any(bundle_dir.iterdir()):
-        m.installed = True
+    with _install_lock:
+        if bundle_dir.is_dir() and any(bundle_dir.iterdir()):
+            m.installed = True
+            return ModelInfo(**m.to_dict())
+        try:
+            from monai.bundle import download  # type: ignore
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"MONAI is not installed in the AI service environment ({e}).") from e
+        # Never expose a partially downloaded directory as installed.
+        try:
+            with tempfile.TemporaryDirectory(prefix=".bundle-download-", dir=models_dir) as stage:
+                download(name=m.bundle_id, bundle_dir=stage)
+                staged = Path(stage) / m.bundle_id
+                if not staged.is_dir() or not any(staged.iterdir()):
+                    raise RuntimeError("Download completed without a bundle directory")
+                if not (staged / "configs" / "metadata.json").is_file():
+                    raise RuntimeError("Bundle is missing configs/metadata.json")
+                weights = staged / "models"
+                weight_extensions = {".pt", ".pth", ".ts", ".onnx", ".safetensors"}
+                if not weights.is_dir() or not any(
+                    f.is_file() and f.suffix.lower() in weight_extensions and f.stat().st_size > 0
+                    for f in weights.rglob("*")
+                ):
+                    raise RuntimeError("Bundle contains no recognizable model weights")
+                if bundle_dir.exists():
+                    if bundle_dir.is_dir() and not any(bundle_dir.iterdir()):
+                        bundle_dir.rmdir()
+                    else:
+                        raise RuntimeError("Target bundle directory already exists")
+                staged.rename(bundle_dir)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Bundle download failed for '{m.bundle_id}': {e}") from e
+        reg.refresh_install_status()
+        m = reg.get(model_id)
+        if not m or not m.installed:
+            raise HTTPException(status_code=500, detail="Bundle download was not registered")
         reg.save()
         return ModelInfo(**m.to_dict())
-
-    try:
-        from monai.bundle import download  # type: ignore
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"MONAI is not installed in the AI service environment ({e}). "
-                f"Install MONAI/PyTorch first, then retry bundle install."
-            ),
-        ) from e
-
-    try:
-        # Official MONAI bundle download API. Downloads the named bundle into models_dir.
-        download(name=m.bundle_id, bundle_dir=str(models_dir))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Bundle download failed for '{m.bundle_id}': {e}") from e
-
-    reg.refresh_install_status()
-    m = reg.get(model_id)
-    if not m or not m.installed:
-        raise HTTPException(status_code=500, detail=f"Bundle download completed but '{m.bundle_id}' was not found in {models_dir}")
-    reg.save()
-    return ModelInfo(**m.to_dict())

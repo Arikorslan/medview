@@ -242,8 +242,9 @@ surface and data-protection obligations.
 
 ## 6. Validation and QA (the part that actually makes it "medical grade")
 
-Current test suite: 38 tests (plus 3 in `ai_service/tests`) — good for a prototype, far from what a
-regulatory submission needs.
+Current repository-wide run (`PYTHONPATH=. pytest -q`, December 2026): **150 passed**. This is useful
+prototype regression coverage, but remains far below the evidence and validation required for a regulatory
+submission.
 
 - [ ] **Golden-image regression:** for a fixed set of DICOM files, hash/SSIM the rendered 8-bit frames of the
       2D viewport, MPR and segmentation composite across commits.

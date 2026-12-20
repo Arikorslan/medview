@@ -6,16 +6,18 @@ those packages are not installed (it will report a clear error on inference).
 """
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable, Optional
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
 import numpy as np
 
 from ..imaging.volume_io import load_volume, save_mask
@@ -147,6 +149,44 @@ def _resample_mask_to_input_grid(
     return np.asarray(sitk.GetArrayFromImage(aligned))
 
 
+def _torch_cuda_available_in_subprocess() -> bool:
+    """Probe CUDA without retaining a second Torch runtime beside inference.
+
+    The spleen adapter runs MONAI in a child process. Importing PyTorch in the
+    service process as well can double the baseline RSS and cause avoidable OOM
+    kills on CPU-only, memory-constrained hosts.
+    """
+    command = [
+        sys.executable,
+        "-c",
+        "import torch; print('MEDVIEW_TORCH_CUDA_AVAILABLE=' + str(bool(torch.cuda.is_available())).lower())",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Timed out while checking whether the AI runtime can use CUDA") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Unable to start the AI runtime device probe: {exc}") from exc
+
+    marker = "MEDVIEW_TORCH_CUDA_AVAILABLE="
+    value = next((line.strip()[len(marker):] for line in result.stdout.splitlines() if line.strip().startswith(marker)), None)
+    if result.returncode != 0 or value not in {"true", "false"}:
+        detail = (result.stderr or result.stdout).strip()[-800:] or "no diagnostic output"
+        raise RuntimeError(
+            "PyTorch is not available or CUDA detection failed in the AI-service environment: "
+            f"{detail}"
+        )
+    return value == "true"
+
+
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
     """Terminate a CLI and its descendants when a MONAI job is cancelled."""
     if proc.poll() is not None:
@@ -276,11 +316,123 @@ class InferenceOutput:
     stats: dict[str, Any]
 
 
-ENGINE_VERSION = "2026-12-14-totalsegmentator-backend-v1"
+ENGINE_VERSION = "2026-12-14-official-monai-spleen-workflow-v3"
 
 class InferenceEngine:
     def __init__(self, models_dir: Path):
         self.models_dir = Path(models_dir)
+
+    def _run_spleen_bundle_cli(
+        self,
+        *,
+        bundle_dir: Path,
+        config_file: Path,
+        input_path: Path,
+        output_dir: Path,
+        device: str,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path:
+        """Run the spleen bundle's official initialize/run workflow.
+
+        The bundle's ``initialize`` section loads its pretrained checkpoint.
+        Calling ``evaluator.run()`` directly bypasses that step and can produce
+        predictions from a randomly initialized network. This adapter therefore
+        uses MONAI's bundle runner and accepts only the output file named by the
+        bundle's configured postfix inside a fresh, per-run output directory.
+        """
+        try:
+            config = json.loads(config_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unable to read spleen inference config {config_file}: {exc}") from exc
+
+        if config.get("load_pretrain") is not True:
+            raise ValueError("Spleen bundle inference config must enable load_pretrain")
+        if not config.get("initialize") or not config.get("run") or not config.get("checkpointloader"):
+            raise ValueError(
+                "Spleen bundle config is missing its pretrained-checkpoint initialization or run workflow"
+            )
+        checkpoint_path = bundle_dir / "models" / "model.pt"
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Spleen bundle pretrained checkpoint is missing: {checkpoint_path}")
+
+        postfix = config.get("output_postfix")
+        output_ext = config.get("output_ext")
+        if not isinstance(postfix, str) or not postfix.strip():
+            raise ValueError("Spleen bundle config has no simple output_postfix")
+        if output_ext not in {".nii.gz", ".nii"}:
+            raise ValueError(f"Unsupported spleen bundle output_ext: {output_ext!r}")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        raw_output_dir = Path(tempfile.mkdtemp(prefix="monai_spleen_", dir=str(output_dir)))
+        log_path = output_dir / "monai_spleen_bundle.log"
+        meta_file = bundle_dir / "configs" / "metadata.json"
+        logging_file = bundle_dir / "configs" / "logging.conf"
+
+        command = [
+            sys.executable,
+            "-m", "monai.bundle", "run",
+            "--config_file", str(config_file),
+            "--bundle_root", str(bundle_dir),
+        ]
+        if meta_file.is_file():
+            command.extend(["--meta_file", str(meta_file)])
+        if logging_file.is_file():
+            command.extend(["--logging_file", str(logging_file)])
+        command.extend([
+            "--device", str(device),
+            # This bundle constructs data as [{'image': path} for path in datalist].
+            # Pass paths, not dictionaries, and override before MONAI parses the config.
+            "--datalist", json.dumps([str(input_path)]),
+            "--output_dir", str(raw_output_dir),
+            # The pretrained checkpoint is stored with its original device tag.
+            # Explicit mapping is required when the selected runtime is CPU-only.
+            "--checkpointloader#map_location", str(device),
+            "--dataloader#num_workers", "0",
+        ])
+        if str(device).lower().startswith("cpu"):
+            # Avoid CUDA autocast and reduce the sliding-window batch on CPU.
+            command.extend([
+                "--evaluator#amp", "false",
+                "--inferer#sw_batch_size", "1",
+            ])
+
+        if progress:
+            progress(0.45, f"Running official MONAI spleen workflow on {device}")
+        return_code, tail = _run_cancellable_subprocess(
+            command,
+            log_path=log_path,
+            timeout_s=60 * 30,
+            is_cancelled=is_cancelled,
+            progress=progress,
+        )
+        if return_code != 0:
+            detail = " | ".join(tail[-12:])[-2400:] or "(no CLI output)"
+            raise RuntimeError(
+                f"Official MONAI spleen workflow exited with code {return_code}. "
+                f"Log: {log_path}. Output: {detail}"
+            )
+
+        input_name = input_path.name
+        for suffix in (".nii.gz", ".nii", ".npz"):
+            if input_name.lower().endswith(suffix):
+                input_name = input_name[:-len(suffix)]
+                break
+        expected_name = f"{input_name}_{postfix}{output_ext}"
+        matches = sorted(path for path in raw_output_dir.rglob(expected_name) if path.is_file())
+        if len(matches) != 1:
+            produced = [
+                str(path.relative_to(raw_output_dir))
+                for path in sorted(raw_output_dir.rglob("*"))
+                if path.is_file()
+            ]
+            listing = ", ".join(produced[:30]) if produced else "(no files)"
+            raise RuntimeError(
+                "Official MONAI spleen workflow did not create exactly one expected output. "
+                f"Expected {expected_name!r} under fresh directory {raw_output_dir}; "
+                f"found {len(matches)} match(es). Files: {listing}. Log: {log_path}"
+            )
+        return matches[0]
 
     def run_test_threshold(
         self,
@@ -404,10 +556,24 @@ class InferenceEngine:
         volume, in_meta = load_volume(in_path)
         if volume.ndim != 3:
             raise ValueError(f"Expected 3D volume (z,y,x), got shape {volume.shape}")
+        input_shape = tuple(int(value) for value in volume.shape)
 
         expected_shape = geometry.get("shape_zyx")
-        if expected_shape and list(expected_shape) != list(volume.shape):
-            raise ValueError(f"Input shape {list(volume.shape)} does not match geometry manifest {expected_shape}")
+        if expected_shape and list(expected_shape) != list(input_shape):
+            raise ValueError(f"Input shape {list(input_shape)} does not match geometry manifest {expected_shape}")
+
+        spleen_bundle = model_id == "spleen_ct_segmentation" and bundle_id == "spleen_ct_segmentation"
+        if spleen_bundle:
+            modality = str(geometry.get("modality") or in_meta.get("modality") or "").strip().upper()
+            if modality != "CT":
+                raise ValueError(
+                    "The MONAI spleen bundle is CT-specific. Export/select a CT volume "
+                    "with modality=CT before running this model."
+                )
+            # The CLI reloads the image in its own process. Keep only shape and
+            # metadata in the service worker rather than holding a second full
+            # 3D CT array while the network is running.
+            del volume
 
         if cancelled():
             raise RuntimeError("Job cancelled by user")
@@ -419,23 +585,33 @@ class InferenceEngine:
                 f"Install the MONAI bundle into the models directory before inference."
             )
 
-        # Lazy imports
-        report(0.1, "Loading AI runtime")
-        try:
-            import torch  # type: ignore
-        except Exception as e:
-            raise RuntimeError(f"PyTorch is not installed in the AI service environment: {e}") from e
+        # The spleen path executes through a MONAI child process. Do not import
+        # PyTorch/MONAI into the long-lived service worker as well; on CPU this
+        # can waste hundreds of MiB and starve the actual inference process.
+        device = str(device or "auto").strip().lower()
+        if spleen_bundle:
+            if device == "auto":
+                device = "cuda:0" if _torch_cuda_available_in_subprocess() else "cpu"
+            elif device.startswith("cuda") and not _torch_cuda_available_in_subprocess():
+                device = "cpu"
+            report(0.1, "Using isolated MONAI CLI runtime")
+        else:
+            # Lazy imports retained for generic in-process bundle support.
+            report(0.1, "Loading AI runtime")
+            try:
+                import torch  # type: ignore
+            except Exception as e:
+                raise RuntimeError(f"PyTorch is not installed in the AI service environment: {e}") from e
 
-        try:
-            import monai  # type: ignore  # noqa: F401
-        except Exception as e:
-            raise RuntimeError(f"MONAI is not installed in the AI service environment: {e}") from e
+            try:
+                import monai  # type: ignore  # noqa: F401
+            except Exception as e:
+                raise RuntimeError(f"MONAI is not installed in the AI service environment: {e}") from e
 
-        # Resolve device
-        if device == "auto":
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        if device.startswith("cuda") and not torch.cuda.is_available():
-            device = "cpu"
+            if device == "auto":
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            if device.startswith("cuda") and not torch.cuda.is_available():
+                device = "cpu"
 
         report(0.2, f"Preparing bundle '{bundle_id}' on {device}")
 
@@ -455,122 +631,138 @@ class InferenceEngine:
         if cancelled():
             raise RuntimeError("Job cancelled by user")
 
-        try:
-            from monai.bundle import ConfigParser  # type: ignore
-        except Exception as e:
-            raise RuntimeError(f"MONAI bundle API unavailable (ConfigParser import failed): {e}") from e
-
-        parser = ConfigParser()
-        parser.read_config(str(config_file))
-        # Allow bundle-root-relative paths
-        try:
-            parser["bundle_root"] = str(bundle_dir)
-        except Exception:
-            pass
-
-        # Common overrides (best-effort; bundle configs vary)
-        overrides = {
-            "device": device,
-            "bundle_root": str(bundle_dir),
-        }
-        # Some bundles expect 'dataset_dir'/'datalist'/'output_dir' etc.
-        for k in ["output_dir", "output_dirname", "save_dir"]:
-            try:
-                parser[k] = str(out_dir)
-            except Exception:
-                pass
-
-        # Set image input in common locations.
-        # (Complex expressions like "dataset#data" are handled by the direct
-        # keys below rather than parsed overrides.)
-        common_image_keys = ["image", "input", "input_path", "img"]
-        for k in common_image_keys:
-            try:
-                parser[k] = str(in_path)
-            except Exception:
-                continue
-
-        # If parser supports evaluating with overrides, do parse.
-        report(0.35, "Running MONAI bundle inference")
-        try:
-            parser.parse()
-        except Exception:
-            # parse may fail before overrides are meaningful; continue with get/run attempts
-            pass
-        if cancelled():
-            raise RuntimeError("Job cancelled by user")
-
-        # Try to set evaluator/inferer inputs.
-        # Many bundles expose 'evaluator' or 'inferer'. We attempt common patterns.
+        spleen_output_path = None
         ran = False
         errors: list[str] = []
-
-        # Pattern A: evaluator with datalist
-        try:
-            if "datalist" in parser:
-                parser["datalist"] = [str(in_path)]
-        except Exception:
-            pass
-        try:
-            if "dataset_dir" in parser:
-                parser["dataset_dir"] = str(in_path.parent)
-        except Exception:
-            pass
-        try:
-            if "output_dir" in parser:
-                parser["output_dir"] = str(out_dir)
-        except Exception:
-            pass
-
-        # Set datalist in common formats (bundle-specific)
-        for dl in ([{"image": str(in_path)}], [str(in_path)]):
+        if spleen_bundle:
+            report(0.35, "Running initialized MONAI spleen inference")
+            spleen_output_path = self._run_spleen_bundle_cli(
+                bundle_dir=bundle_dir,
+                config_file=config_file,
+                input_path=in_path,
+                output_dir=out_dir,
+                device=device,
+                progress=progress,
+                is_cancelled=is_cancelled,
+            )
+            ran = True
+        else:
             try:
-                if "datalist" in parser:
-                    parser["datalist"] = dl
+                from monai.bundle import ConfigParser  # type: ignore
+            except Exception as e:
+                raise RuntimeError(f"MONAI bundle API unavailable (ConfigParser import failed): {e}") from e
+
+            parser = ConfigParser()
+            parser.read_config(str(config_file))
+            # Allow bundle-root-relative paths
+            try:
+                parser["bundle_root"] = str(bundle_dir)
             except Exception:
                 pass
-        # Some bundles use 'image' / 'dataset_dir'
-        try:
-            if "dataset_dir" in parser:
-                parser["dataset_dir"] = str(in_path.parent)
-        except Exception:
-            pass
 
-        for key in ["evaluator", "inferer", "trainer"]:
+            # Common overrides (best-effort; bundle configs vary)
+            overrides = {
+                "device": device,
+                "bundle_root": str(bundle_dir),
+            }
+            # Some bundles expect 'dataset_dir'/'datalist'/'output_dir' etc.
+            for k in ["output_dir", "output_dirname", "save_dir"]:
+                try:
+                    parser[k] = str(out_dir)
+                except Exception:
+                    pass
+
+            # Set image input in common locations.
+            # (Complex expressions like "dataset#data" are handled by the direct
+            # keys below rather than parsed overrides.)
+            common_image_keys = ["image", "input", "input_path", "img"]
+            for k in common_image_keys:
+                try:
+                    parser[k] = str(in_path)
+                except Exception:
+                    continue
+
+            # If parser supports evaluating with overrides, do parse.
+            report(0.35, "Running MONAI bundle inference")
+            try:
+                parser.parse()
+            except Exception:
+                # parse may fail before overrides are meaningful; continue with get/run attempts
+                pass
             if cancelled():
                 raise RuntimeError("Job cancelled by user")
+
+            # Try to set evaluator/inferer inputs.
+            # Many bundles expose 'evaluator' or 'inferer'. We attempt common patterns.
+            ran = False
+            errors: list[str] = []
+
+            # Pattern A: evaluator with datalist
             try:
-                if key not in parser:
-                    continue
-                obj = parser.get_parsed_content(key, instantiate=True)
-                # evaluator/inferer may be runnable. These in-process MONAI
-                # calls are cooperative only at their entry/return boundaries.
-                if hasattr(obj, "run"):
-                    report(0.45, f"Running bundle {key}")
-                    obj.run()
-                    if cancelled():
-                        raise RuntimeError("Job cancelled by user")
-                    # Accept only if output mask exists.
-                    if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
-                        ran = True
-                        break
-                    errors.append(f"{key}: ran but no output mask found")
-                    continue
-                # Some configs expose a callable
-                if callable(obj):
-                    report(0.45, f"Running bundle {key}")
-                    obj()
-                    if cancelled():
-                        raise RuntimeError("Job cancelled by user")
-                    if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
-                        ran = True
-                        break
-                    errors.append(f"{key}: ran but no output mask found")
-                    continue
-            except Exception as e:
-                if cancelled() or "cancelled" in str(e).lower():
-                    raise RuntimeError("Job cancelled by user") from e
-                errors.append(f"{key}: {e}")
+                if "datalist" in parser:
+                    parser["datalist"] = [str(in_path)]
+            except Exception:
+                pass
+            try:
+                if "dataset_dir" in parser:
+                    parser["dataset_dir"] = str(in_path.parent)
+            except Exception:
+                pass
+            try:
+                if "output_dir" in parser:
+                    parser["output_dir"] = str(out_dir)
+            except Exception:
+                pass
+
+            # Set datalist in common formats (bundle-specific)
+            for dl in ([{"image": str(in_path)}], [str(in_path)]):
+                try:
+                    if "datalist" in parser:
+                        parser["datalist"] = dl
+                except Exception:
+                    pass
+            # Some bundles use 'image' / 'dataset_dir'
+            try:
+                if "dataset_dir" in parser:
+                    parser["dataset_dir"] = str(in_path.parent)
+            except Exception:
+                pass
+
+            for key in ["evaluator", "inferer", "trainer"]:
+                if cancelled():
+                    raise RuntimeError("Job cancelled by user")
+                try:
+                    if key not in parser:
+                        continue
+                    obj = parser.get_parsed_content(key, instantiate=True)
+                    # evaluator/inferer may be runnable. These in-process MONAI
+                    # calls are cooperative only at their entry/return boundaries.
+                    if hasattr(obj, "run"):
+                        report(0.45, f"Running bundle {key}")
+                        obj.run()
+                        if cancelled():
+                            raise RuntimeError("Job cancelled by user")
+                        # Accept only if output mask exists.
+                        if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
+                            ran = True
+                            break
+                        errors.append(f"{key}: ran but no output mask found")
+                        continue
+                    # Some configs expose a callable
+                    if callable(obj):
+                        report(0.45, f"Running bundle {key}")
+                        obj()
+                        if cancelled():
+                            raise RuntimeError("Job cancelled by user")
+                        if self._find_output_mask(out_dir, in_path) or self._find_output_mask_anywhere(out_dir, in_path, bundle_dir):
+                            ran = True
+                            break
+                        errors.append(f"{key}: ran but no output mask found")
+                        continue
+                except Exception as e:
+                    if cancelled() or "cancelled" in str(e).lower():
+                        raise RuntimeError("Job cancelled by user") from e
+                    errors.append(f"{key}: {e}")
 
         # Fallback: official MONAI bundle CLI (more robust for standard bundles)
         if not ran:
@@ -654,12 +846,18 @@ class InferenceEngine:
             raise RuntimeError("Job cancelled by user")
 
         report(0.85, "Collecting output mask")
-        candidates = []
-        candidates.extend(self._find_output_mask_candidates(out_dir, in_path))
-        # Also look in common alternate locations.
-        for alt in self._find_output_mask_candidates_anywhere(out_dir, in_path, bundle_dir):
-            if str(alt) not in {str(c) for c in candidates}:
-                candidates.append(alt)
+        if spleen_bundle:
+            # The official bundle adapter already required this exact output in
+            # a fresh per-run directory; never fall back to stale eval outputs.
+            candidates = [spleen_output_path] if spleen_output_path is not None else []
+        else:
+            candidates = []
+            candidates.extend(self._find_output_mask_candidates(out_dir, in_path))
+            # Generic bundles may write to alternate locations; keep this only
+            # for non-spleen adapters with no authoritative output naming rule.
+            for alt in self._find_output_mask_candidates_anywhere(out_dir, in_path, bundle_dir):
+                if str(alt) not in {str(c) for c in candidates}:
+                    candidates.append(alt)
         if not candidates:
             # Diagnostic: list what was produced
             found_files = []
@@ -684,6 +882,13 @@ class InferenceEngine:
             try:
                 cand_mask, cand_meta = load_volume(cand)
                 cand_mask = self._normalize_mask(cand_mask)
+                if spleen_bundle:
+                    observed_labels = {int(value) for value in np.unique(cand_mask)}
+                    if not observed_labels.issubset({0, 1}):
+                        raise ValueError(
+                            f"Official spleen output contains labels {sorted(observed_labels)}; "
+                            "expected only 0=background and 1=spleen"
+                        )
                 mask = cand_mask
                 mask_meta = cand_meta
                 mask_path = cand
@@ -700,18 +905,29 @@ class InferenceEngine:
             )
 
         original_mask_shape = list(mask.shape)
+        source_mask_stats = self._mask_stats(mask)
         input_grid = _merged_physical_geometry(in_meta, geometry)
-        same_grid = _geometry_matches(tuple(volume.shape), input_grid, tuple(mask.shape), mask_meta)
+        if spleen_bundle:
+            required_geometry = {"spacing_xyz_mm", "origin_xyz_mm", "direction"}
+            output_grid = _normalise_physical_geometry(mask_meta)
+            missing_output_geometry = sorted(required_geometry - set(output_grid))
+            missing_input_geometry = sorted(required_geometry - set(input_grid))
+            if missing_output_geometry or missing_input_geometry:
+                raise ValueError(
+                    "Cannot safely restore the MONAI spleen output without complete physical geometry. "
+                    f"Missing output fields: {missing_output_geometry}; input fields: {missing_input_geometry}."
+                )
+        same_grid = _geometry_matches(input_shape, input_grid, tuple(mask.shape), mask_meta)
         resampled = False
         # Equal voxel dimensions do not imply equal physical grids. Resample
         # whenever known spacing/origin/direction differs, not only on shape mismatch.
         if not same_grid:
-            shape_mismatch = tuple(mask.shape) != tuple(volume.shape)
+            shape_mismatch = tuple(mask.shape) != input_shape
             try:
                 mask = _resample_mask_to_input_grid(
                     mask_path,
                     in_path,
-                    tuple(int(v) for v in volume.shape),
+                    input_shape,
                     geometry,
                     mask=mask,
                     mask_meta=mask_meta,
@@ -722,7 +938,7 @@ class InferenceEngine:
                 # A same-shaped but physically different result cannot be
                 # corrected by an index-space resize. Fail closed rather than
                 # silently returning a misregistered mask.
-                if not shape_mismatch:
+                if not shape_mismatch or spleen_bundle:
                     raise ValueError(
                         "MONAI output has a different physical grid from the input and could not be "
                         f"resampled safely: {resample_error}"
@@ -732,25 +948,25 @@ class InferenceEngine:
                 # unavailable. The returned stats carry an explicit warning.
                 try:
                     from scipy import ndimage as ndi  # type: ignore
-                    zoom_factors = tuple(float(t) / float(s) for t, s in zip(volume.shape, mask.shape, strict=False))
+                    zoom_factors = tuple(float(t) / float(s) for t, s in zip(input_shape, mask.shape, strict=False))
                     mask = ndi.zoom(mask, zoom_factors, order=0).astype(np.int16)
                     resampled = True
                 except Exception:
                     try:
-                        zz = np.linspace(0, original_mask_shape[0] - 1, volume.shape[0]).round().astype(int)
-                        yy = np.linspace(0, original_mask_shape[1] - 1, volume.shape[1]).round().astype(int)
-                        xx = np.linspace(0, original_mask_shape[2] - 1, volume.shape[2]).round().astype(int)
+                        zz = np.linspace(0, original_mask_shape[0] - 1, input_shape[0]).round().astype(int)
+                        yy = np.linspace(0, original_mask_shape[1] - 1, input_shape[1]).round().astype(int)
+                        xx = np.linspace(0, original_mask_shape[2] - 1, input_shape[2]).round().astype(int)
                         mask = mask[np.ix_(zz, yy, xx)].astype(np.int16)
                         resampled = True
                     except Exception as fallback_error:
                         raise ValueError(
-                            f"Output mask shape {original_mask_shape} does not match input shape {list(volume.shape)} "
+                            f"Output mask shape {original_mask_shape} does not match input shape {list(input_shape)} "
                             f"and resampling failed (physical={resample_error}, fallback={fallback_error}). "
                             "Geometry restoration/validation failed."
                         ) from fallback_error
-            if list(mask.shape) != list(volume.shape):
+            if list(mask.shape) != list(input_shape):
                 raise ValueError(
-                    f"Output mask shape {original_mask_shape} could not be resampled to input shape {list(volume.shape)} "
+                    f"Output mask shape {original_mask_shape} could not be resampled to input shape {list(input_shape)} "
                     f"(got {list(mask.shape)}). Geometry restoration/validation failed."
                 )
 
@@ -765,6 +981,7 @@ class InferenceEngine:
             "geometry": geometry,
             "input_meta": in_meta,
             "mask_meta": mask_meta,
+            "source_mask_stats": source_mask_stats,
             "resampled_to_input_grid": resampled,
             "resampled_to_input_shape": resampled,
             "original_mask_shape_zyx": original_mask_shape,
@@ -775,7 +992,12 @@ class InferenceEngine:
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
         labels = self._extract_labels(bundle_dir)
+        if not labels and adapter is not None:
+            labels = dict(adapter.label_map)
         stats = self._mask_stats(mask)
+        if spleen_bundle:
+            stats["source_mask_path"] = str(mask_path)
+            stats["source_mask_stats"] = source_mask_stats
         if resampled:
             stats["resampled_from_zyx"] = original_mask_shape
             stats["resampled_to_zyx"] = list(mask.shape)
@@ -1030,8 +1252,20 @@ class InferenceEngine:
     def _mask_stats(self, mask: np.ndarray) -> dict[str, Any]:
         arr = np.asarray(mask)
         labels, counts = np.unique(arr, return_counts=True)
-        return {
+        total_labeled = int(sum(int(c) for l, c in zip(labels, counts, strict=False) if int(l) != 0))
+        result: dict[str, Any] = {
             "shape_zyx": list(arr.shape),
             "labels": {str(int(l)): int(c) for l, c in zip(labels, counts, strict=False) if int(l) != 0},
-            "total_labeled_voxels": int(sum(int(c) for l, c in zip(labels, counts, strict=False) if int(l) != 0)),
+            "total_labeled_voxels": total_labeled,
+            "foreground_fraction": float(total_labeled / arr.size) if arr.size else 0.0,
         }
+        if total_labeled:
+            z = np.flatnonzero(np.any(arr != 0, axis=(1, 2)))
+            y = np.flatnonzero(np.any(arr != 0, axis=(0, 2)))
+            x = np.flatnonzero(np.any(arr != 0, axis=(0, 1)))
+            result["bbox_min_zyx"] = [int(z[0]), int(y[0]), int(x[0])]
+            result["bbox_max_zyx"] = [int(z[-1]), int(y[-1]), int(x[-1])]
+        else:
+            result["bbox_min_zyx"] = None
+            result["bbox_max_zyx"] = None
+        return result

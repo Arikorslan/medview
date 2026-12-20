@@ -101,12 +101,24 @@ class VolumeGeometry:
         return projected if projected > 1e-8 else float(self.spacing_slice)
 
     @property
+    def direction_matrix_xyz(self) -> np.ndarray:
+        """Direction matrix with voxel x/y/z axes as columns.
+
+        This layout is shared by VTK and ITK: physical coordinates are
+        ``origin + direction_matrix_xyz @ (spacing_xyz * index_xyz)``. The
+        matrix may be non-orthogonal for a gantry-tilted/sheared slice stack.
+        """
+        return np.column_stack([
+            np.asarray(self.row_dir, dtype=np.float64),
+            np.asarray(self.col_dir, dtype=np.float64),
+            np.asarray(self.slice_dir, dtype=np.float64),
+        ])
+
+    @property
     def voxel_volume_mm3(self) -> float:
         """Physical voxel volume from the full affine basis, including shear."""
-        basis = np.column_stack([
-            self.row_dir * float(self.spacing_col),
-            self.col_dir * float(self.spacing_row),
-            self.slice_dir * float(self.spacing_slice),
+        basis = self.direction_matrix_xyz @ np.diag([
+            float(self.spacing_col), float(self.spacing_row), float(self.spacing_slice)
         ])
         try:
             value = abs(float(np.linalg.det(basis)))

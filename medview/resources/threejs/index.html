@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MedView Three.js Organ Viewer</title>
+  <link rel="stylesheet" href="./viewer.css">
+
+</head>
+<body>
+  <div class="workspace">
+    <button id="scene-menu-toggle" class="scene-menu-toggle" type="button" aria-label="Open 3D scene controls" aria-controls="scene-controls" aria-expanded="false" title="3D scene controls">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="#172634"/><circle cx="15" cy="12" r="2" fill="#172634"/><circle cx="10" cy="18" r="2" fill="#172634"/></svg>
+    </button>
+    <aside id="scene-controls" class="sidebar" aria-label="3D scene controls" hidden>
+      <div class="drawer-header"><strong>3D scene</strong><button id="scene-menu-close" type="button" aria-label="Close 3D scene controls" title="Close">×</button></div>
+      <div id="webgl-badge" class="status-badge status-pending"><i></i><span>Starting WebGL</span></div>
+
+      <section class="panel-section">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">SCENE</div>
+            <h1>Structures</h1>
+          </div>
+          <span id="organ-count" class="count-pill">0</span>
+        </div>
+        <div class="organ-browser-controls">
+          <input id="organ-search" type="search" placeholder="Search organs…" aria-label="Search organs by name">
+          <select id="organ-category-filter" aria-label="Filter organs by category">
+            <option value="all">All categories</option>
+          </select>
+          <div class="category-actions" aria-label="Actions for selected category">
+            <input id="category-color" type="color" value="#72a9d5" aria-label="Common color for category" title="Common color for the selected category">
+            <button id="apply-category-color" type="button" title="Apply this color to every organ in the selected category">Apply color</button>
+            <button id="show-category" type="button" title="Show every organ in the selected category">Show group</button>
+            <button id="hide-category" type="button" title="Hide every organ in the selected category">Hide group</button>
+          </div>
+        </div>
+        <div id="organ-list" class="organ-list">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon">◇</div>
+            <strong>No surfaces yet</strong>
+            <span>Use “Load all 3D” in the segmentation toolbar for every label, or add individual NIfTI organ masks.</span>
+          </div>
+          <div id="organ-filter-empty" class="empty-state" hidden>
+            <strong>No matching structures</strong>
+            <span>Change the search text or category filter.</span>
+          </div>
+        </div>
+        <div class="scene-bulk-actions" aria-label="Multi-organ scene actions">
+          <button id="scene-show-all" type="button" title="Show every loaded organ and fit them in view">Show all / fit</button>
+          <button id="scene-focus-selected" type="button" title="Zoom to the selected organ">Focus selected</button>
+          <button id="scene-ghost-others" type="button" title="Show the selected organ clearly and make other organs transparent">Ghost others</button>
+        </div>
+        <div id="scene-ghost-note" class="smooth-note" hidden>Select an organ, then Ghost others. The other loaded organs stay visible transparently.</div>
+      </section>
+
+      <section class="panel-section controls-section">
+        <div class="eyebrow">CAMERA</div>
+        <h2>Orientation</h2>
+        <label class="projection-control" for="camera-projection">Projection
+          <select id="camera-projection" aria-label="Camera projection">
+            <option value="perspective">Perspective</option>
+            <option value="orthographic">Orthographic</option>
+          </select>
+        </label>
+        <p class="navigation-note">Camera controls move the view, not the organs or their patient-space coordinates.</p>
+      </section>
+
+      <section class="panel-section controls-section">
+        <div class="eyebrow">DISPLAY</div>
+        <h2>Scene aids</h2>
+        <label class="toggle-row"><span>Coordinate axes</span><input id="axes-toggle" type="checkbox"><i></i></label>
+        <label class="toggle-row"><span>Patient-space grid</span><input id="grid-toggle" type="checkbox"><i></i></label>
+        <label class="toggle-row"><span>Soft shadows</span><input id="shadows-toggle" type="checkbox"><i></i></label>
+      </section>
+
+      <section class="sidebar-footer">
+        <div class="coordinate-key"><span>+X</span> Left <span>+Y</span> Superior <span>+Z</span> Anterior</div>
+        <div>Patient LPS mm mapped to the 3D scene; verify alignment with the source study. Visualization is not a clinical measurement.</div>
+        <p>Drag: rotate · Right-drag: pan · Wheel: zoom</p>
+        <div id="scene-status" role="status">Waiting for the embedded page and WebChannel…</div>
+        <div id="selected-coordinate">LPS —</div>
+      </section>
+    </aside>
+
+    <main id="viewport" class="viewport" aria-label="Three-dimensional anatomy view">
+      <canvas id="scene-canvas"></canvas>
+      <div class="orientation-marker" aria-hidden="true">
+        <span class="marker-up" data-axis="superior">S</span><span class="marker-left" data-axis="right">R</span>
+        <span class="marker-center">•</span><span class="marker-right" data-axis="left">L</span>
+        <span class="marker-down" data-axis="inferior">I</span>
+        <span data-axis="anterior">A</span><span data-axis="posterior">P</span>
+      </div>
+      <div id="webgl-error" class="webgl-error" hidden>
+        <div class="error-symbol">!</div>
+        <h2>3D renderer could not start</h2>
+        <p id="webgl-error-message">The Three.js viewer requires an available hardware-backed WebGL context.</p>
+        <p class="error-note">No software/CPU renderer is substituted. Check the graphics driver, Qt WebEngine settings, and Chromium/ANGLE status.</p>
+      </div>
+      <div id="scene-toast" class="scene-toast" hidden></div>
+
+    </main>
+  </div>
+
+  <script src="./qtwebchannel.js"></script>
+  <script src="./viewer_bootstrap.js"></script>
+</body>
+</html>

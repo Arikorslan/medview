@@ -1,0 +1,22 @@
+# Image-informed surfaces and axial cutaway (experimental)
+
+## Use
+
+In the **3D + linked slices** workspace, select a segmentation and press **Update from active segment**. **Image-modulated surface** is on by default. It uses the prepared CT/MRI volume and segmentation on the *same source grid*. The sampled image intensity modulates the chosen organ color; it is not synthetic texture or tissue classification. The mesh and clinical mask are not modified by sampling. Disable the checkbox and update to return to a plain-color surface.
+
+Use the W/L center and width controls for the image window. They update linked slices and the cutaway. After changing the window or surface modulation checkbox, press **Update from active segment** to regenerate the surface colors with those settings. DICOM LINEAR windowing and MONOCHROME1 inversion are applied. MRI intensities are acquisition-dependent, not standardized HU values. Windowing, lighting, transparency, renderer color management, voxel spacing and partial-volume effects alter the visual appearance.
+
+Check **Axial image cutaway** to clip the surface at the current source axial slice and show actual windowed image pixels within the active mask. Move the axial slider to change the section and rotate the model with the mouse to see the exposed section. The cutaway plane follows the full patient affine, including oblique/sheared grids; it is a source-grid slice, not necessarily a patient-orthogonal axial MPR. Sampling on the plane uses source voxels without interpolating between slices. Masked-out or nonfinite pixels are transparent. The cutaway is a viewer aid and is not included in GLB export.
+
+## Accuracy and limitations
+
+* Each surface vertex is transformed from glTF Y-up mm back to LPS, then through the inverse full image affine. CT/MRI values are trilinearly interpolated at that point. Values outside the image and nonfinite values are shown with a neutral factor and counted in the warning. The selected color is multiplied by a windowed grayscale factor between 0.35 and 1.0. This is an illustrative display mapping, not quantitative texture analysis or a representation of tissue mechanics or consistency.
+* A surface can depict only local, surface-sampled image information. Lesions fully inside an organ, or gray/white matter away from the surface, are **not reliably visible there**. Use linked slices or the cutaway. A visible contrast change does not establish a lesion, tissue type, boundary, tumor extent or diagnosis. No lesion isolation or segmentation changes are performed.
+* Per-vertex intensity can miss structures smaller than the mesh spacing and may mix tissue at boundaries. A smooth display cannot guarantee exact boundaries, depressions, peaks, topology, or volume. Geometry derives from the provided mask and cannot recover tumor distortion that the segmentation missed. Source-image resolution, segmentation and registration fundamentally limit accuracy. Existing topology/volume guards reduce some risks but do not prove feature preservation.
+* Patient-space mapping and image/mask shape must match. The four-view workflow uses its own prepared image and revision-checked segmentation snapshot. Cross-study or clinically matched-image alignment has not been independently validated. Do not use for diagnosis or measurement; inspect the original CT/MRI, mask and acquisition information.
+* Colored GLB export includes surface vertex intensity factors and chosen color; it does not contain the cutaway. It may disclose image-derived information and should be handled as sensitive. Numeric GLB coordinates are Y-up millimetres; external applications may interpret them as metres. An exported texture cannot be re-windowed without the original image.
+* Colorization requires loading/exporting a second mesh in a background worker and increases memory and processing time. Cutaway PNG generation runs in a worker, is debounced and discards stale slice results. Large volumes may still require substantial system RAM. GPU and Windows behavior are unverified.
+
+## Verification
+
+Automated tests use analytic anisotropic/sheared affine images, nonfinite/out-of-bounds samples, a synthetic tumor-like protrusion with an intensity region, GLB geometry and vertex-color round trips, source immutability, a real QtWebEngine cutaway rendering check and linked slice changes. These are functional tests, not evidence of lesion sensitivity or clinical accuracy. No matched lesion CT/MRI and segmentation ground truth was available for validation.

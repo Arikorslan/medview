@@ -5,10 +5,14 @@ Preserves spacing/origin/direction when metadata is provided.
 """
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 from typing import Any
-import json
+
 import numpy as np
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _require_volume(arr: np.ndarray) -> np.ndarray:
@@ -69,11 +73,11 @@ def save_nifti(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | Non
             try:
                 img.SetMetaData("medview_metadata_json", json.dumps(metadata))
             except Exception:
-                pass
+                _LOGGER.debug("Could not embed optional MedView NIfTI metadata.", exc_info=True)
         sitk.WriteImage(img, str(path))
         return str(path)
     except Exception:
-        pass
+        _LOGGER.debug("SimpleITK NIfTI write failed; trying nibabel.", exc_info=True)
 
     # Fallback: nibabel (affine approximation)
     try:
@@ -82,12 +86,16 @@ def save_nifti(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | Non
         data_xyz = np.transpose(arr, (2, 1, 0))
         affine = np.eye(4, dtype=np.float32)
         spacing_xyz, origin_xyz, direction = _geometry_to_sitk(geometry, arr.shape)
-        # direction is column vectors for x,y,z axes in LPS/physical space
-        d = np.array(direction, dtype=np.float32).reshape(3, 3)
-        affine[:3, 0] = d[:, 0] * spacing_xyz[0]
-        affine[:3, 1] = d[:, 1] * spacing_xyz[1]
-        affine[:3, 2] = d[:, 2] * spacing_xyz[2]
-        affine[:3, 3] = np.array(origin_xyz, dtype=np.float32)
+        # NIfTI/NiBabel affine coordinates are RAS+, while MedView's geometry
+        # contract is LPS. Convert LPS physical coordinates to RAS for writing.
+        lps_to_ras = np.diag((-1.0, -1.0, 1.0)).astype(np.float32)
+        direction_matrix = np.asarray(direction, dtype=np.float32).reshape(3, 3)
+        affine_lps = np.eye(4, dtype=np.float32)
+        affine_lps[:3, 0] = direction_matrix[:, 0] * spacing_xyz[0]
+        affine_lps[:3, 1] = direction_matrix[:, 1] * spacing_xyz[1]
+        affine_lps[:3, 2] = direction_matrix[:, 2] * spacing_xyz[2]
+        affine_lps[:3, 3] = np.asarray(origin_xyz, dtype=np.float32)
+        affine[:3, :] = lps_to_ras @ affine_lps[:3, :]
         img = nib.Nifti1Image(data_xyz, affine)
         nib.save(img, str(path))
         # Sidecar metadata
@@ -115,19 +123,22 @@ def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
             "spacing_xyz": list(spacing_xyz),
             "origin_xyz": list(origin_xyz),
             "direction": list(direction),
+            "direction_xyz": np.asarray(direction, dtype=np.float64).reshape(3, 3).tolist(),
             "spacing_zyx_mm": [spacing_xyz[2], spacing_xyz[1], spacing_xyz[0]],
             "origin_xyz_mm": list(origin_xyz),
+            "coordinate_system": "LPS",
+            "physical_coordinate_system": "LPS",
         }
         # recover medview metadata if present
         try:
             md = img.GetMetaData("medview_metadata_json")
             if md:
                 meta["medview_metadata"] = json.loads(md)
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError) as exc:
+            _LOGGER.debug("Could not read optional MedView NIfTI metadata: %s", exc)
         return arr, meta
     except Exception:
-        pass
+        _LOGGER.debug("SimpleITK NIfTI read failed; trying nibabel.", exc_info=True)
 
     try:
         import nibabel as nib  # type: ignore
@@ -138,24 +149,50 @@ def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
             arr = np.transpose(data, (2, 1, 0))
         else:
             arr = data
-        affine = np.asarray(img.affine)
-        spacing_xyz = np.sqrt((affine[:3, :3] ** 2).sum(axis=0)).tolist()
-        origin_xyz = affine[:3, 3].tolist()
+        affine_ras = np.asarray(img.affine, dtype=np.float64)
+        try:
+            spatial_unit = img.header.get_xyzt_units()[0]
+        except (AttributeError, IndexError, TypeError, ValueError):
+            spatial_unit = None
+        unit_scale = {
+            "meter": 1000.0,
+            "mm": 1.0,
+            "micron": 0.001,
+        }.get(str(spatial_unit).lower(), 1.0)
+        affine_ras_mm = affine_ras.copy()
+        affine_ras_mm[:3, :] *= unit_scale
+        lps_to_ras = np.diag((-1.0, -1.0, 1.0))
+        affine_lps = affine_ras_mm.copy()
+        affine_lps[:3, :] = lps_to_ras @ affine_ras_mm[:3, :]
+        columns_lps = affine_lps[:3, :3]
+        spacing_xyz = np.sqrt((columns_lps ** 2).sum(axis=0))
+        if np.any(spacing_xyz <= 0.0) or not np.all(np.isfinite(spacing_xyz)):
+            raise ValueError("NIfTI affine contains invalid spatial spacing")
+        direction_xyz = columns_lps / spacing_xyz[np.newaxis, :]
+        origin_xyz = affine_lps[:3, 3]
         meta = {
             "format": "nifti",
             "path": str(path),
             "spacing_xyz": [float(x) for x in spacing_xyz],
             "origin_xyz": [float(x) for x in origin_xyz],
-            "affine": affine.tolist(),
-            "spacing_zyx_mm": [float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0])],
             "origin_xyz_mm": [float(x) for x in origin_xyz],
+            "direction_xyz": direction_xyz.tolist(),
+            "direction": direction_xyz.reshape(-1).tolist(),
+            "affine": affine_ras.tolist(),
+            "affine_ras": affine_ras_mm.tolist(),
+            "affine_lps": affine_lps.tolist(),
+            "coordinate_system": "LPS",
+            "physical_coordinate_system": "LPS",
+            "spatial_unit_scale_to_mm": 1.0,
+            "nifti_spatial_unit": str(spatial_unit or "unknown"),
+            "spacing_zyx_mm": [float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0])],
         }
         sidecar = Path(str(path) + ".json")
         if sidecar.exists():
             try:
                 meta["sidecar"] = json.loads(sidecar.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+            except (OSError, TypeError, ValueError) as exc:
+                _LOGGER.debug("Could not read optional NIfTI sidecar metadata: %s", exc)
         return arr.astype(np.float32), meta
     except Exception as e:
         raise RuntimeError(f"Cannot load NIfTI (install SimpleITK or nibabel): {e}") from e

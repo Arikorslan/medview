@@ -53,7 +53,9 @@ def load_nrrd(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
         import SimpleITK as sitk  # type: ignore
     except Exception as e:
         raise RuntimeError(f"Cannot load NRRD: SimpleITK is required ({e})") from e
-    img = sitk.ReadImage(str(path))
+    # Specify the reader explicitly so valid NRRD data still loads when an
+    # upload has been given a misleading suffix (for example .nrrd.png).
+    img = sitk.ReadImage(str(path), imageIO="NrrdImageIO")
     arr = sitk.GetArrayFromImage(img).astype(np.float32)
     spacing_xyz = tuple(float(x) for x in img.GetSpacing())
     origin_xyz = tuple(float(x) for x in img.GetOrigin())

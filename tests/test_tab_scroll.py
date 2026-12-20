@@ -37,6 +37,11 @@ def scroll_button_contrast(window, bar):
 
 
 def check(window, set_theme):
+    # Force overflow so this test checks arrows independently of default panel width.
+    for bar in window.findChildren(QTabBar):
+        if bar.isVisible():
+            bar.setMaximumWidth(140)
+    app.processEvents()
     seen = 0
     for theme in ("dark", "light", "dark"):
         set_theme(theme)
@@ -49,6 +54,7 @@ def check(window, set_theme):
 win = MainWindow()
 win.resize(1400, 850)
 win.show()
+win.rail_btn_browse.click()  # Compact layout starts with the browser collapsed.
 app.processEvents()
 check(win, lambda t: (setattr(win, "_theme", t), win._apply_style()))
 win.close()
@@ -56,6 +62,8 @@ win.close()
 seg = SegmentationDialog([])
 seg.resize(1200, 800)
 seg.show()
+seg.btn_toggle_left.click()
+seg.btn_toggle_right.click()
 app.processEvents()
 check(seg, seg.apply_theme)
 seg.close()
@@ -63,6 +71,7 @@ seg.close()
 mpr = MPRWorkstation([])
 mpr.resize(1300, 800)
 mpr.show()
+mpr.btn_toggle_panel.click()
 app.processEvents()
 check(mpr, mpr.apply_theme)
 mpr.close()

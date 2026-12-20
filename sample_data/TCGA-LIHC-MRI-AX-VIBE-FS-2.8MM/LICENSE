@@ -1,0 +1,9 @@
+License Information. The TCGA-LIHC collection is distributed under the CC BY 3.0 at http://creativecommons.org/licenses/by/3.0/ By downloading the data, you agree to abide by terms of this license.
+THIS SOFTWARE IS NO LONGER SUPPORTED!
+PLEASE INSTALL TCIA DATA RETRIEVER -- https://www.cancerimagingarchive.net/tcia-data-retriever
+TCIA Data Usage Policy -- https://www.cancerimagingarchive.net/data-usage-policies-and-restrictions/
+
+TCIA Data Retriever is replacing NBIA Data Retriever for downloading TCIA datasets. It supports TCIA’s updated data-hosting systems and provides download progress tracking, pause/resume controls, and support for newer manifest formats.  This app is now available from Microsoft Store and the Mac App Store, with Linux downloads also available.
+
+Your existing .tcia manifest files work with TCIA Data Retriever. We recommend uninstalling the NBIA Data Retriever to prevent it from automatically opening these files in the future.
+

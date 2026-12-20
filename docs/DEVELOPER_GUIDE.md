@@ -4,7 +4,7 @@
 
 This guide explains the MedView codebase structure, runtime architecture, and how to extend it safely (including MONAI bundles and optional TotalSegmentator tasks in the local AI service).
 
-> **Project status:** prototype/research/learning code. **Not for clinical diagnosis.**  
+> **Project status:** prototype/research/learning code. **Not for clinical diagnosis.**
 > **AI status:** experimental/local inference workflow. AI outputs are candidate masks and must be reviewed by a human.
 
 ---
@@ -197,6 +197,27 @@ direction matrix **transposed** (axis directions are *columns*:
 `itk_direction_cosines()` from `medview/ai/volume_export.py` when calling
 `SetDirection` or building a NIfTI affine — passing the row-layout directly
 silently mis-orients coronal/sagittal/oblique volumes.
+
+### 3.4 Liver-first 3D organ preview
+
+The Segmentation toolbar's **3D Organ View** opens `Slicer3DWindow` with the
+shared `PreparedVolume` (no duplicate DICOM decode/stack), the active segment
+mask for MPR, and the full multi-label segmentation map for 3D surfaces.
+`VolumeGeometry.direction_matrix_xyz`, the source LPS origin, and
+`(col, row, slice)` spacing are passed to VTK for both the CT and label image.
+A single `vtkDiscreteFlyingEdges3D` pass extracts every non-empty visible label;
+a categorical RGBA lookup table applies each segment's color and opacity. MPR
+preparation and mesh generation stay off the UI thread, while Qt/VTK actors and
+image widgets are updated on the GUI thread.
+
+The three MPR panes composite the active segment in its configured style. The
+3D view can show all visible labeled structures together; clicking a rendered
+surface is picked in patient coordinates (LPS mm), transformed with
+`VolumeGeometry.patient_to_voxel()`, and used to set the axial, coronal and
+sagittal indices. This renders existing labels; it does not automatically
+segment organs or detect lesions and is not a surgical-planning/resectability
+workflow. AI masks continue through the separate local service and remain
+candidates for user review.
 
 ---
 

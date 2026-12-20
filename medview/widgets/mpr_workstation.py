@@ -16,6 +16,7 @@ from __future__ import annotations
 from .resizable_views import ResizableViews
 from .view_overlay import ImageOverlay, style_image_labels
 from .. import notifications
+from .. import icons as app_icons
 
 
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QSplitter, QFrame,
     QFileDialog, QCheckBox,
     QDoubleSpinBox, QTabWidget, QTextEdit, QFormLayout,
-    QListWidget, QMenu,
+    QListWidget, QMenu, QToolButton, QWidgetAction,
 )
 
 from ..dicom_loader import DicomImage, apply_window_level_array
@@ -814,8 +815,8 @@ class MPRWorkstation(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(2)
 
         # Toolbar (compact)
         tb = QHBoxLayout()
@@ -848,13 +849,28 @@ class MPRWorkstation(QWidget):
         self.interp_combo.setMaximumWidth(80)
         tb.addWidget(self.interp_combo)
 
-        tb.addWidget(QLabel("W/L C"))
-        self.wc_slider = QSlider(Qt.Orientation.Horizontal); self.wc_slider.setRange(-1024, 3071); self.wc_slider.setValue(40); self.wc_slider.setFixedWidth(90)
-        self.ww_slider = QSlider(Qt.Orientation.Horizontal); self.ww_slider.setRange(1, 4000); self.ww_slider.setValue(400); self.ww_slider.setFixedWidth(90)
-        tb.addWidget(self.wc_slider)
-        self.wc_label = QLabel("40"); self.wc_label.setFixedWidth(34); tb.addWidget(self.wc_label)
-        tb.addWidget(QLabel("W")); tb.addWidget(self.ww_slider)
-        self.ww_label = QLabel("400"); self.ww_label.setFixedWidth(34); tb.addWidget(self.ww_label)
+        # Keep detailed window/level adjustment in a compact popover while
+        # retaining the same sliders and their existing signal connections.
+        self.wl_menu_button = QToolButton()
+        self.wl_menu_button.setAccessibleName("Window and level")
+        self.wl_menu_button.setToolTip("Adjust window center and width")
+        self.wl_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        wl_menu = QMenu(self.wl_menu_button)
+        wl_content = QWidget(wl_menu)
+        wl_form = QFormLayout(wl_content)
+        self.wc_slider = QSlider(Qt.Orientation.Horizontal); self.wc_slider.setRange(-1024, 3071); self.wc_slider.setValue(40); self.wc_slider.setFixedWidth(180)
+        self.ww_slider = QSlider(Qt.Orientation.Horizontal); self.ww_slider.setRange(1, 4000); self.ww_slider.setValue(400); self.ww_slider.setFixedWidth(180)
+        self.wc_label = QLabel("40")
+        self.ww_label = QLabel("400")
+        center_row = QHBoxLayout(); center_row.addWidget(self.wc_slider); center_row.addWidget(self.wc_label)
+        width_row = QHBoxLayout(); width_row.addWidget(self.ww_slider); width_row.addWidget(self.ww_label)
+        wl_form.addRow("Center", center_row)
+        wl_form.addRow("Width", width_row)
+        wl_action = QWidgetAction(wl_menu)
+        wl_action.setDefaultWidget(wl_content)
+        wl_menu.addAction(wl_action)
+        self.wl_menu_button.setMenu(wl_menu)
+        tb.addWidget(self.wl_menu_button)
 
         self.chk_crosshair = QCheckBox("Xhair")
         self.chk_crosshair.setChecked(True)
@@ -880,9 +896,10 @@ class MPRWorkstation(QWidget):
         self.btn_export_landmarks = QPushButton("Export LMs")
         self.btn_export_landmarks.clicked.connect(self._export_landmarks)
         tb.addWidget(self.btn_export_landmarks)
-        self.btn_toggle_panel = QPushButton("Panel")
+        self.btn_toggle_panel = QToolButton()
+        self.btn_toggle_panel.setAccessibleName("MPR properties panel")
         self.btn_toggle_panel.setCheckable(True)
-        self.btn_toggle_panel.setChecked(True)
+        self.btn_toggle_panel.setChecked(False)
         self.btn_toggle_panel.setToolTip("Show/hide right panel")
         tb.addWidget(self.btn_toggle_panel)
         tb.addStretch(1)
@@ -915,14 +932,22 @@ class MPRWorkstation(QWidget):
         tb2.addWidget(self.btn_clear_measure)
 
         tb2.addSpacing(8)
-        tb2.addWidget(QLabel("Preset:"))
-        self.btn_preset_brain = QPushButton("Brain")
-        self.btn_preset_spine = QPushButton("Spine")
-        self.btn_preset_chest = QPushButton("Chest")
-        self.btn_preset_abd = QPushButton("Abd")
-        for b in (self.btn_preset_brain, self.btn_preset_spine, self.btn_preset_chest, self.btn_preset_abd):
-            b.setToolTip("Apply anatomical view/WL preset")
-            tb2.addWidget(b)
+        self.btn_preset_brain = QPushButton("Brain", self)
+        self.btn_preset_spine = QPushButton("Spine", self)
+        self.btn_preset_chest = QPushButton("Chest", self)
+        self.btn_preset_abd = QPushButton("Abdomen", self)
+        self.preset_menu_button = QToolButton()
+        self.preset_menu_button.setText("Presets")
+        self.preset_menu_button.setToolTip("Anatomical view and window/level presets")
+        self.preset_menu_button.setAccessibleName("Anatomical presets")
+        self.preset_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        preset_menu = QMenu(self.preset_menu_button)
+        for button in (self.btn_preset_brain, self.btn_preset_spine, self.btn_preset_chest, self.btn_preset_abd):
+            button.hide()
+            action = preset_menu.addAction(button.text())
+            action.triggered.connect(button.click)
+        self.preset_menu_button.setMenu(preset_menu)
+        tb2.addWidget(self.preset_menu_button)
         tb2.addStretch(1)
         root.addLayout(tb2)
 
@@ -1044,6 +1069,8 @@ class MPRWorkstation(QWidget):
         rlayout.addWidget(tabs, 1)
         splitter.addWidget(right)
         splitter.setSizes([1200, 340])
+        splitter.setStretchFactor(0, 1)
+        right.hide()
 
         # Bottom navigation panel
         bottom = QFrame()
@@ -1073,6 +1100,11 @@ class MPRWorkstation(QWidget):
         """Apply dark/light theme. DICOM image viewports remain dark."""
         self._theme = "light" if str(theme).lower() == "light" else "dark"
         dark = self._theme == "dark"
+        icon_color = "#e4e8ee" if dark else "#1f2a33"
+        self.btn_toggle_panel.setIcon(app_icons.icon_panel_right(icon_color))
+        self.wl_menu_button.setIcon(app_icons._icon(app_icons._svg(
+            "<circle cx='12' cy='12' r='7'/><path d='M12 5v14'/>"
+        ), icon_color))
         if dark:
             self.setStyleSheet("""
                 QWidget { background-color: #2f333b; color: #e4e8ee; font-size: 12px; }

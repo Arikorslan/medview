@@ -28,8 +28,13 @@ def get_theme() -> str:
 
 
 def _icon(svg: str, color: str | None = None) -> QIcon:
-    # Use a theme-appropriate stroke color.
-    c = color or _ICON_COLOR
+    # A restrained Slicer-inspired accent palette; explicit colors still win.
+    # SVG-based mapping is deterministic and remains legible in both themes.
+    import zlib
+    dark_palette = ('#75bfff', '#f3b967', '#81d3ae', '#c3a8f3', '#f38f8f', '#73cbd5')
+    light_palette = ('#1267a8', '#9b5708', '#177452', '#6947a2', '#aa3f43', '#126d79')
+    palette = light_palette if get_theme() == 'light' else dark_palette
+    c = color or palette[zlib.crc32(svg.encode('utf-8')) % len(palette)]
     svg = svg.replace("stroke='currentColor'", f"stroke='{c}'")
     svg = svg.replace('stroke="currentColor"', f'stroke="{c}"')
     svg = svg.replace("fill='currentColor'", f"fill='{c}'")
@@ -47,7 +52,7 @@ def _icon(svg: str, color: str | None = None) -> QIcon:
 def _svg(body: str, size: int = 24) -> str:
     return (
         f"<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}' viewBox='0 0 24 24' "
-        f"fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>"
+        f"fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'>"
         f"{body}</svg>"
     )
 
@@ -173,7 +178,7 @@ def icon_settings() -> QIcon:
 
 def _chevron(path_body: str, color: str | None = None, size: int = 16) -> QIcon:
     """Render a crisp chevron at the requested pixel size (plus @2x)."""
-    c = color or _ICON_COLOR
+    c = color or ('#1267a8' if get_theme() == 'light' else '#75bfff')
     svg = _svg(path_body, size=24).replace("stroke='currentColor'", f"stroke='{c}'")
     icon = QIcon()
     for scale in (1, 2):
@@ -193,3 +198,27 @@ def icon_chevron_left(color: str | None = None, size: int = 16) -> QIcon:
 
 def icon_chevron_right(color: str | None = None, size: int = 16) -> QIcon:
     return _chevron("<path d='M9 5l7 7-7 7'/>", color, size)
+
+
+def icon_undo(color: str | None = None) -> QIcon:
+    return _icon(_svg("<path d='M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6'/>"), color)
+
+
+def icon_redo(color: str | None = None) -> QIcon:
+    return _icon(_svg("<path d='m15 7 5 5-5 5M20 12H10a6 6 0 0 0-6 6'/>"), color)
+
+
+def icon_panel_left(color: str | None = None) -> QIcon:
+    return _icon(_svg("<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M9 4v16M6 8h1M6 12h1'/>"), color)
+
+
+def icon_panel_right(color: str | None = None) -> QIcon:
+    return _icon(_svg("<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M15 4v16M17 8h1M17 12h1'/>"), color)
+
+
+def icon_menu(color: str | None = None) -> QIcon:
+    return _icon(_svg("<path d='M4 6h16M4 12h16M4 18h16'/>"), color)
+
+
+def icon_3d() -> QIcon:
+    return _icon(_svg("<path d='M12 2 21 7v10l-9 5-9-5V7z'/><path d='m3 7 9 5 9-5M12 12v10'/>") )

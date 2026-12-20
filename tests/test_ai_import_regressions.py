@@ -5,6 +5,49 @@ from pathlib import Path
 from test_medical_grade_fixes import _FAKE_SERIES_CODE, _run_offscreen
 
 
+def test_imported_local_ai_mask_colors_only_its_voxels_in_the_slice_overlay(tmp_path: Path):
+    code = _FAKE_SERIES_CODE + r'''
+import numpy as np
+from pathlib import Path
+from PySide6.QtWidgets import QMessageBox
+from medview import notifications
+
+dlg = make_dialog(make_series(n=8))
+notifications.question = lambda *args, **kwargs: QMessageBox.StandardButton.Yes
+notifications.warning = lambda *args, **kwargs: None
+notifications.information = lambda *args, **kwargs: None
+
+mask = np.zeros(dlg.volume.shape, dtype=np.uint8)
+mask[3, 20:22, 30:33] = 1
+result_path = Path("%s") / "localized_spleen_mask.npz"
+np.savez_compressed(result_path, volume=mask)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "spleen"}}
+dlg._ai_last_result_model_id = "spleen_ct_segmentation"
+dlg._ai_last_result_job_id = "localized-job"
+dlg._ai_import_result()
+assert np.argwhere(dlg.mask[3]).tolist() == [
+    [20, 30], [20, 31], [20, 32], [21, 30], [21, 31], [21, 32]
+]
+
+base = np.full((64, 64), 40, dtype=np.float32)
+rendered = dlg._compose(base, dlg.mask[3], 1.0)
+colored = set()
+for y in range(64):
+    for x in range(64):
+        color = rendered.pixelColor(x, y)
+        if not (color.red() == color.green() == color.blue()):
+            colored.add((x, y))
+expected = {(x, y) for y in range(20, 22) for x in range(30, 33)}
+assert colored == expected, (len(colored), sorted(colored)[:20])
+dlg.close()
+app.processEvents()
+print("OK")
+''' % str(tmp_path)
+    result = _run_offscreen(tmp_path, code)
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert "OK" in result.stdout
+
+
 def test_ai_import_undo_restores_all_labels_and_keeps_unaffected_provenance_manual(tmp_path: Path):
     code = _FAKE_SERIES_CODE + r'''
 import numpy as np
