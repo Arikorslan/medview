@@ -9,18 +9,20 @@ from PySide6.QtCore import QObject, QStandardPaths, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QDialog, QFrame, QHBoxLayout, QLabel,
-    QScrollArea, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QToolButton, QVBoxLayout, QWidget, QFileDialog, QInputDialog, QMenu, QMessageBox,
 )
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from ... import icons as app_icons
 from .threejs_coordinates import lps_to_three_scene
 
 
 class _ViewerBridge(QObject):
     pointPickedLPS = Signal(float, float, float)
     toggleMaximizeRequested = Signal()
+    opacityChanged = Signal(str, float)
 
     @Slot(float, float, float)
     def reportPointPickedLPS(self, x: float, y: float, z: float) -> None:
@@ -29,6 +31,10 @@ class _ViewerBridge(QObject):
     @Slot()
     def requestToggleMaximize(self) -> None:
         self.toggleMaximizeRequested.emit()
+
+    @Slot(str, float)
+    def reportOpacityChanged(self, segment_id: str, opacity: float) -> None:
+        self.opacityChanged.emit(str(segment_id), float(opacity))
 
 
 class ThreeJSSurfacePane(QWidget):
@@ -51,6 +57,7 @@ class ThreeJSSurfacePane(QWidget):
         self._group_color_overrides: dict[str, str] = {}
         self._group_color_buttons: dict[str, QToolButton] = {}
         self._segment_color_buttons: dict[str, QToolButton] = {}
+        self._assets_by_id: dict[str, bytes] = {}
         self.view = QWebEngineView(self)
         self.view.setToolTip("")
         settings = self.view.settings()
@@ -59,6 +66,7 @@ class ThreeJSSurfacePane(QWidget):
         self.bridge = _ViewerBridge(self)
         self.bridge.pointPickedLPS.connect(self.pointPickedLPS)
         self.bridge.toggleMaximizeRequested.connect(self.toggleMaximizeRequested)
+        self.bridge.opacityChanged.connect(self._on_canvas_opacity_changed)
         self.channel = QWebChannel(self.view.page())
         self.channel.registerObject("medviewBridge", self.bridge)
         self.view.page().setWebChannel(self.channel)
@@ -82,9 +90,17 @@ class ThreeJSSurfacePane(QWidget):
         panel_layout = QVBoxLayout(self.visibility_panel)
         panel_layout.setContentsMargins(8, 8, 8, 8)
         panel_layout.setSpacing(6)
+        heading_row = QHBoxLayout()
         heading = QLabel("3D SEGMENTS")
         heading.setStyleSheet("color:#9fb7cd;font-size:10px;font-weight:700;letter-spacing:1px;")
-        panel_layout.addWidget(heading)
+        heading_row.addWidget(heading, 1)
+        self.btn_export_all = QToolButton(self.visibility_panel)
+        self.btn_export_all.setIcon(app_icons.icon_export())
+        self.btn_export_all.setToolTip("Export the complete 3D model as one GLB with separable named components")
+        self.btn_export_all.setAccessibleName("Export full 3D model as GLB")
+        self.btn_export_all.clicked.connect(lambda: self._export_glb_components(list(self._models_by_id)))
+        heading_row.addWidget(self.btn_export_all)
+        panel_layout.addLayout(heading_row)
         self.group_heading = QLabel("GROUPS")
         self.group_heading.setStyleSheet("color:#91a9bd;font-size:9px;font-weight:700;letter-spacing:1px;margin-top:4px;")
         panel_layout.addWidget(self.group_heading)
@@ -151,6 +167,7 @@ class ThreeJSSurfacePane(QWidget):
         target_dir = cache / "threejs_preview"
         target_dir.mkdir(parents=True, exist_ok=True)
         models: list[dict[str, object]] = []
+        self._assets_by_id.clear()
         for entry in assets:
             payload, stable_id, name, color = entry[:4]
             visible = bool(entry[5]) if len(entry) > 5 else True
@@ -165,6 +182,7 @@ class ThreeJSSurfacePane(QWidget):
             target.write_bytes(payload)
             self._asset_paths.append(target)
             stable_key = str(stable_id)
+            self._assets_by_id[stable_key] = bytes(payload)
             chosen_color = self._segment_color_overrides.get(
                 stable_key, self._group_color_overrides.get(group, str(color or "#d88770"))
             )
@@ -194,6 +212,7 @@ class ThreeJSSurfacePane(QWidget):
         self._group_color_buttons.clear()
         self._segment_color_buttons.clear()
         self._models_by_id = {str(model["id"]): model for model in models}
+        self.btn_export_all.setEnabled(bool(models))
         visible_group_count = 0
         for group in ("Bones", "Soft tissue", "Vessels"):
             members = [model for model in models if model.get("group") == group]
@@ -201,7 +220,11 @@ class ThreeJSSurfacePane(QWidget):
             group_box.setVisible(bool(members))
             visible_group_count += int(bool(members))
             group_box.setChecked(bool(members) and all(bool(model.get("visible", True)) for model in members))
-            group_box.setToolTip(f"Show or hide all {group.casefold()} surfaces")
+            group_box.setToolTip(f"Show/hide {group.casefold()} surfaces; right-click for category export and opacity")
+            group_box.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            group_box.customContextMenuRequested.connect(
+                lambda pos, name=group, box=group_box: self._show_group_context_menu(name, box.mapToGlobal(pos))
+            )
             group_box.setStyleSheet("QCheckBox { color:#eef4fa; padding:4px 3px; font-weight:600; background:#1b2936; border-radius:4px; } QCheckBox:hover { background:#26394a; } QCheckBox::indicator { width:15px; height:15px; }")
             group_box.toggled.connect(lambda visible, name=group: self._set_group_visible(name, visible))
             group_row = QWidget(self.visibility_panel)
@@ -225,7 +248,11 @@ class ThreeJSSurfacePane(QWidget):
         for model in models:
             key = str(model["id"])
             checkbox = QCheckBox(str(model.get("name", key)))
-            checkbox.setToolTip(f"{model.get('name', key)} · {model.get('group', 'Soft tissue')}")
+            checkbox.setToolTip(f"{model.get('name', key)} · {model.get('group', 'Soft tissue')} — right-click for export and opacity")
+            checkbox.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            checkbox.customContextMenuRequested.connect(
+                lambda pos, segment_id=key, box=checkbox: self._show_segment_context_menu(segment_id, box.mapToGlobal(pos))
+            )
             checkbox.setChecked(bool(model.get("visible", True)))
             checkbox.setStyleSheet("QCheckBox { color:#eef4fa; padding:5px 4px; background:transparent; border-radius:4px; } QCheckBox:hover { background:#1b2936; } QCheckBox::indicator { width:15px; height:15px; }")
             checkbox.toggled.connect(lambda visible, segment_id=key: self._set_segment_visible(segment_id, visible))
@@ -311,6 +338,96 @@ class ThreeJSSurfacePane(QWidget):
             self.view.page().runJavaScript(
                 f"window.medviewSetStyle({json.dumps(str(segment_id))},{json.dumps(str(color))},{opacity!r});"
             )
+
+    def _on_canvas_opacity_changed(self, segment_id: str, opacity: float) -> None:
+        model = self._models_by_id.get(str(segment_id))
+        if model is not None:
+            model["opacity"] = max(0.1, min(1.0, float(opacity)))
+
+    def _set_surface_opacity(self, segment_id: str, opacity: float) -> None:
+        model = self._models_by_id.get(str(segment_id))
+        if model is None:
+            return
+        alpha = max(0.1, min(1.0, float(opacity)))
+        model["opacity"] = alpha
+        if self._page_ready:
+            self.view.page().runJavaScript(
+                f"window.medviewSetOpacity({json.dumps(str(segment_id))},{alpha!r});"
+            )
+
+    def _adjust_surface_opacity(self, segment_ids: list[str], title: str) -> None:
+        members = [self._models_by_id[key] for key in segment_ids if key in self._models_by_id]
+        if not members:
+            return
+        mean_alpha = sum(float(model.get("opacity", 1.0)) for model in members) / len(members)
+        value, accepted = QInputDialog.getInt(
+            self, title, "Surface opacity (lower is more transparent):", int(round(mean_alpha * 100)), 10, 100, 5,
+        )
+        if not accepted:
+            return
+        alpha = value / 100.0
+        for model in members:
+            self._set_surface_opacity(str(model["id"]), alpha)
+
+    def _show_segment_context_menu(self, segment_id: str, global_pos) -> None:
+        model = self._models_by_id.get(str(segment_id))
+        if model is None:
+            return
+        menu = QMenu(self)
+        export_action = menu.addAction("Export this structure as GLB…")
+        opacity_action = menu.addAction("Adjust opacity…")
+        chosen = menu.exec(global_pos)
+        if chosen is export_action:
+            self._export_glb_components([str(segment_id)])
+        elif chosen is opacity_action:
+            self._adjust_surface_opacity([str(segment_id)], f"Opacity · {model.get('name', segment_id)}")
+
+    def _show_group_context_menu(self, group: str, global_pos) -> None:
+        ids = [key for key, model in self._models_by_id.items() if model.get("group") == group]
+        if not ids:
+            return
+        menu = QMenu(self)
+        export_action = menu.addAction(f"Export {group} category as GLB…")
+        opacity_action = menu.addAction("Adjust category opacity…")
+        chosen = menu.exec(global_pos)
+        if chosen is export_action:
+            self._export_glb_components(ids, suggested_name=f"medview_{group.casefold().replace(' ', '_')}.glb")
+        elif chosen is opacity_action:
+            self._adjust_surface_opacity(ids, f"Opacity · {group}")
+
+    def _export_glb_components(self, segment_ids: list[str], suggested_name: str = "medview_model.glb") -> None:
+        components = []
+        for segment_id in segment_ids:
+            model = self._models_by_id.get(str(segment_id))
+            payload = self._assets_by_id.get(str(segment_id))
+            if model is None or payload is None:
+                continue
+            components.append({
+                "name": str(model.get("name", segment_id)),
+                "payload": payload,
+                "color": str(model.get("color", "#d88770")),
+                "opacity": float(model.get("opacity", 1.0)),
+            })
+        if not components:
+            QMessageBox.information(self, "Export GLB", "There are no loaded surfaces to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export 3D surfaces as GLB", suggested_name, "glTF Binary (*.glb)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".glb"):
+            path += ".glb"
+        try:
+            from .glb_export import assemble_glb
+            Path(path).write_bytes(assemble_glb(components))
+        except Exception as exc:
+            QMessageBox.warning(self, "GLB export failed", str(exc))
+            return
+        QMessageBox.information(
+            self, "GLB exported",
+            f"Exported {len(components)} separately named component(s) to:\\n{path}",
+        )
 
     def _set_segment_visible(self, segment_id: str, visible: bool) -> None:
         if self._updating_visibility:
