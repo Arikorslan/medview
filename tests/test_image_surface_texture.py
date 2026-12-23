@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import trimesh
 from medview.segmentation.organ_reconstruction import PatientGrid
-from medview.segmentation.threejs_mesh_service import LPS_TO_GLTF_Y_UP
+from medview.segmentation.mesh_reconstruction import LPS_TO_GLTF_Y_UP
 from medview.segmentation.image_surface_texture import sample_surface_intensity,texture_glb
 from medview.segmentation.colored_glb import color_glb
 
@@ -72,7 +72,7 @@ def test_cutaway_contains_real_windowed_image_and_masked_alpha_on_sheared_grid()
 
 
 def test_tumor_like_surface_protrusion_and_intensity_are_not_flattened(tmp_path):
-    from medview.segmentation.threejs_mesh_service import build_organ_glb,MeshBuildOptions
+    from medview.segmentation.mesh_reconstruction import build_organ_glb,MeshBuildOptions
     z,y,x=np.ogrid[:36,:36,:36]
     body=((x-17)**2+(y-18)**2+(z-18)**2<9**2)
     bulge=((x-26)**2+(y-18)**2+(z-18)**2<5**2)
@@ -105,10 +105,10 @@ def test_cutaway_omits_nonfinite_image_pixels():
 
 
 def test_sdf_surface_texturing_preserves_refined_and_reference_geometry():
-    from medview.segmentation.engine3d.sdf_viewer_adapter import build_sdf_viewer_assets
+    from medview.segmentation.engine3d.sdf_mesh_builder import build_sdf_mesh_assets
     mask=np.zeros((24,24,24),np.uint8);mask[5:19,5:19,5:19]=1
     grid=PatientGrid(mask.shape,(1,1,1),(0,0,0),np.eye(3))
-    asset,reference=build_sdf_viewer_assets(mask,grid,organ_id='a',name='organ',profile_name='preview')
+    asset,reference=build_sdf_mesh_assets(mask,grid,organ_id='a',name='organ',profile_name='preview')
     zz,yy,xx=np.indices(mask.shape);volume=(xx+2*yy+3*zz).astype(np.float32)
     for payload in (asset.glb_bytes,reference):
         output,_=texture_glb(payload,volume,grid,center=60,width=120)

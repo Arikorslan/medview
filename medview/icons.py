@@ -168,6 +168,22 @@ def icon_series() -> QIcon:
 def icon_select() -> QIcon:
     return _icon(_svg("<path d='M5 3l10 8-5 1 3 6-2 1-3-6-3 3z' fill='currentColor' stroke='currentColor' stroke-width='1.2'/>"))
 
+def icon_crosshair() -> QIcon:
+    return _icon(_svg("<circle cx='12' cy='12' r='6'/><path d='M12 2v4M12 18v4M2 12h4M18 12h4'/><circle cx='12' cy='12' r='1' fill='currentColor' stroke='none'/>"))
+
+
+def icon_link() -> QIcon:
+    return _icon(_svg("<path d='M9.5 14.5 14.5 9.5M8 16H6a4 4 0 0 1 0-8h4M16 8h2a4 4 0 0 1 0 8h-4'/>"))
+
+
+def icon_lock() -> QIcon:
+    return _icon(_svg("<rect x='5' y='10' width='14' height='11' rx='2'/><path d='M8 10V7a4 4 0 1 1 8 0v3M12 14v3'/>"))
+
+
+def icon_landmark() -> QIcon:
+    return _icon(_svg("<path d='M12 21s7-6.1 7-12a7 7 0 1 0-14 0c0 5.9 7 12 7 12z'/><circle cx='12' cy='9' r='2.2'/><path d='M18 19h4M20 17v4'/>"))
+
+
 def icon_settings() -> QIcon:
     # Simple gear icon
     return _icon(_svg(
@@ -219,6 +235,3 @@ def icon_panel_right(color: str | None = None) -> QIcon:
 def icon_menu(color: str | None = None) -> QIcon:
     return _icon(_svg("<path d='M4 6h16M4 12h16M4 18h16'/>"), color)
 
-
-def icon_3d() -> QIcon:
-    return _icon(_svg("<path d='M12 2 21 7v10l-9 5-9-5V7z'/><path d='m3 7 9 5 9-5M12 12v10'/>") )

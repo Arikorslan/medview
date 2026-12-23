@@ -1,0 +1,4 @@
+# Optional in-app Three.js surface preview. The mesh core uses MedView's existing
+# geometry, reconstruction, caching, and export implementation.
+-r requirements-mesh.txt
+PySide6-Addons>=6.5,<7

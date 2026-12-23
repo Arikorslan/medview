@@ -35,7 +35,6 @@ from PySide6.QtGui import QImage, QColor
 from medview.widgets.mpr_workstation import MPRViewport
 from medview.widgets.segmentation_dialog import _MaskSliceView
 from medview.widgets.mpr_dialog import _SliceView
-from medview.widgets.slicer3d_window import _InteractiveSliceView
 
 app = QApplication([])
 img = QImage(300, 120, QImage.Format.Format_RGB32)
@@ -54,8 +53,6 @@ v2 = _MaskSliceView("Axial (Z)", QColor(0, 220, 255)); v2.resize(600, 400); v2.s
 v2.set_image(img, 10, 10, "Axial"); app.processEvents(); views.append(v2)
 v3 = _SliceView("Axial", QColor(0, 220, 255)); v3.resize(600, 400); v3.show(); app.processEvents()
 v3.set_image(img, 10, 10, "info"); app.processEvents(); views.append(v3)
-v4 = _InteractiveSliceView("Axial (Z)", QColor(0, 220, 255), "axial"); v4.resize(600, 400); v4.show(); app.processEvents()
-v4.set_image(img, 10, 10, "info"); app.processEvents(); views.append(v4)
 
 for v in views:
     base_w, base_h = w_of(v), h_of(v)

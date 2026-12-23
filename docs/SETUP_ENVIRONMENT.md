@@ -96,12 +96,7 @@ Compressed DICOM transfer syntaxes (common JPEG/JPEG2000):
 pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
 ```
 
-Optional 3D organ surface/volume rendering (install in the **viewer** environment):
-```bash
-pip install "vtk>=9.2"
-```
-
-Without VTK, 2D viewing, segmentation and MPR remain available, but the VTK 3D panel cannot render the organ surface.
+An optional in-app Three.js surface preview is available from the Segmentation workspace. Install it with `python -m pip install -r requirements-3d.txt`; the core viewer modules are vendored locally and do not require a CDN. TotalSegmentator, mask review/editing, 2D MPR, and independent mesh reconstruction/export remain available.
 
 ---
 

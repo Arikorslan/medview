@@ -1,4 +1,4 @@
-"""Segmentation window: threshold/region-grow segmentation with 3D preview."""
+"""Segmentation workspace with 2D MPR and TotalSegmentator support."""
 from __future__ import annotations
 
 import copy
@@ -284,7 +284,7 @@ def _history_snapshot_nbytes(snap) -> int:
     total = 0
     try:
         if isinstance(snap, dict):
-            for key in ('mask', 'labels'):
+            for key in ('mask', 'labels', 'indices'):
                 v = snap.get(key)
                 if isinstance(v, dict):
                     if 'z' in v:
@@ -1549,9 +1549,6 @@ class SegmentationDialog(QWidget):
         self._volume_prepare_task = None
         self._volume_prepare_generation = 0
         self._prepared_volume: PreparedVolume | None = None
-        self._preview_window = None
-        self._standalone_3d_popup = None
-        self._threejs_segment_window = None
         self._pending_initial_mask = initial_mask
         self._closing = False
         self._segmentation_revision = 0
@@ -1562,7 +1559,7 @@ class SegmentationDialog(QWidget):
         self._pending_quick_stats = None
         self._quick_stats_timer = QTimer(self)
         self._quick_stats_timer.setSingleShot(True)
-        self._quick_stats_timer.setInterval(90)
+        self._quick_stats_timer.setInterval(900)
         self._quick_stats_timer.timeout.connect(self._start_pending_quick_stats)
         self._segment_report_generation = 0
         self._segment_report_task = None
@@ -1616,6 +1613,18 @@ class SegmentationDialog(QWidget):
         self.preset_combo.setMaximumWidth(180)
         self.preset_combo.currentTextChanged.connect(self._apply_preset)
         toolbar.addWidget(self.preset_combo)
+        self.btn_3d_preview = QToolButton()
+        self.btn_3d_preview.setText("3D Preview")
+        self.btn_3d_preview.setToolTip("Reconstruct and display every segment in the current labelmap, including TotalSegmentator outputs")
+        self.btn_3d_preview.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        preview_menu = QMenu(self.btn_3d_preview)
+        preview_menu.addAction("Preview active organ", lambda: self._open_threejs_preview())
+        preview_menu.addAction("Preview visible organs", lambda: self._open_threejs_preview(include_visible=True))
+        preview_menu.addAction("Preview all segments", lambda: self._open_threejs_preview(include_all=True))
+        self.btn_3d_preview.setMenu(preview_menu)
+        self.btn_3d_preview.setText("3D All Segments")
+        self.btn_3d_preview.clicked.connect(lambda: self._open_threejs_preview(include_all=True))
+        toolbar.addWidget(self.btn_3d_preview)
 
         toolbar.addSpacing(8)
         self.btn_undo = QToolButton()
@@ -1628,46 +1637,6 @@ class SegmentationDialog(QWidget):
         self.btn_redo.setToolTip("Redo segmentation edit")
         self.btn_redo.clicked.connect(self._redo_mask)
         toolbar.addWidget(self.btn_redo)
-
-        self.btn_preview_3d = QToolButton()
-        self.btn_preview_3d.setText("3D Organ View")
-        self.btn_preview_3d.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.btn_preview_3d.setAccessibleName("3D organ view")
-        self.btn_preview_3d.setToolTip(
-            "Open the active segment in linked axial, coronal and sagittal MPR views plus a 3D surface."
-        )
-        self.btn_preview_3d.clicked.connect(self._preview_3d)
-        toolbar.addWidget(self.btn_preview_3d)
-        self.btn_threejs_segment = QToolButton()
-        self.btn_threejs_segment.setText("Add organ to Three.js")
-        self.btn_threejs_segment.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.btn_threejs_segment.setAccessibleName("Add active segment to experimental Three.js viewer")
-        self.btn_threejs_segment.setToolTip(
-            "Add or refresh the active segment in the experimental Three.js viewer. "
-            "Repeat for another organ; edits are not live-synchronized."
-        )
-        self.btn_threejs_segment.clicked.connect(self._preview_active_segment_threejs)
-        toolbar.addWidget(self.btn_threejs_segment)
-        self.btn_threejs_all_segments = QToolButton()
-        self.btn_threejs_all_segments.setText("Load all 3D")
-        self.btn_threejs_all_segments.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.btn_threejs_all_segments.setAccessibleName("Add all non-empty segments to Three.js")
-        self.btn_threejs_all_segments.setToolTip(
-            "Add every non-empty segment in the current multi-label volume to the Three.js viewer. "
-            "Segments are reconstructed sequentially to limit memory use."
-        )
-        self.btn_threejs_all_segments.clicked.connect(self._preview_all_segments_threejs)
-        toolbar.addWidget(self.btn_threejs_all_segments)
-        # Keep the pop-out affordance compact so the segmentation workspace's
-        # tab bars retain room to show their scroll controls on smaller screens.
-        self.btn_popup_3d = QPushButton("↗")
-        self.btn_popup_3d.setFixedWidth(32)
-        self.btn_popup_3d.setAccessibleName("Pop Out 3D")
-        self.btn_popup_3d.setToolTip(
-            "Pop Out 3D — open the current segmentation in a dedicated, screen-fitted window."
-        )
-        self.btn_popup_3d.clicked.connect(self._preview_3d_popup)
-        toolbar.addWidget(self.btn_popup_3d)
 
         toolbar.addStretch(1)
         self.btn_toggle_left = QToolButton()
@@ -1818,6 +1787,15 @@ class SegmentationDialog(QWidget):
         self.ai_status_label.setStyleSheet("color: #9fb3c8; font-size: 11px;")
         fai.addWidget(self.ai_status_label)
 
+        self.ai_bundle_review_notice = QLabel(
+            "Research models: inspect label IDs and alignment; outputs are not clinically validated."
+        )
+        self.ai_bundle_review_notice.setWordWrap(True)
+        self.ai_bundle_review_notice.setStyleSheet(
+            "color:#f1c27d;background:#2b2418;border:1px solid #71562a;border-radius:4px;padding:6px;font-size:11px;"
+        )
+        fai.addWidget(self.ai_bundle_review_notice)
+
         fai.addWidget(QLabel("Model:"))
         self.ai_model_combo = QComboBox()
         self.ai_model_combo.setToolTip("Select an AI model from the local AI service")
@@ -1899,7 +1877,27 @@ class SegmentationDialog(QWidget):
         for _v, _p in ((self.axial, 'axial'), (self.coronal, 'coronal'), (self.sagittal, 'sagittal')):
             _v._dialog = self
             _v._plane = _p
-        self._view_layout = ResizableViews([[self.axial, self.coronal], [self.sagittal]])
+        self.three_d_viewport = QFrame()
+        self.three_d_viewport.setObjectName("threeDViewportPlaceholder")
+        self.three_d_viewport.setStyleSheet("QFrame#threeDViewportPlaceholder { background:#0b1119; border:1px solid #26384a; }")
+        placeholder_layout = QVBoxLayout(self.three_d_viewport)
+        placeholder_layout.setContentsMargins(12, 12, 12, 12)
+        placeholder_layout.addStretch(1)
+        placeholder_title = QLabel("3D Organ View")
+        placeholder_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder_title.setStyleSheet("color:#dbe7f3;font-size:18px;font-weight:700;")
+        placeholder_layout.addWidget(placeholder_title)
+        placeholder_hint = QLabel("Choose 3D All Segments to render the complete labelmap, including TotalSegmentator outputs.")
+        placeholder_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder_hint.setWordWrap(True)
+        placeholder_hint.setStyleSheet("color:#9fb7cd;font-size:12px;")
+        placeholder_layout.addWidget(placeholder_hint)
+        placeholder_layout.addStretch(1)
+        self._threejs_widget = None
+        self._view_layout = ResizableViews([
+            [self.axial, self.coronal],
+            [self.sagittal, self.three_d_viewport],
+        ])
         center_layout.addWidget(self._view_layout, 1)
 
         # Geometry warning banner (e.g. irregular slice spacing). Hidden unless
@@ -2177,9 +2175,13 @@ class SegmentationDialog(QWidget):
         self.btn_export_mask = QPushButton("Export Mask (.npy)")
         self.btn_export_mask.clicked.connect(self._export_mask)
         fexp.addRow(self.btn_export_mask)
-        self.btn_export_nifti = QPushButton("Export NIfTI (.nii.gz)")
+        self.btn_export_nifti = QPushButton("Export NIfTI Labelmap (.nii.gz)")
         self.btn_export_nifti.clicked.connect(self._export_nifti)
         fexp.addRow(self.btn_export_nifti)
+        self.btn_export_active_segment = QPushButton("Export Active Segment Mask (.nii.gz)")
+        self.btn_export_active_segment.setToolTip("Save only the selected segment as a binary NIfTI mask, preserving the current patient geometry.")
+        self.btn_export_active_segment.clicked.connect(self._export_active_segment_nifti)
+        fexp.addRow(self.btn_export_active_segment)
         self.btn_export_nrrd = QPushButton("Export NRRD (.nrrd)")
         self.btn_export_nrrd.clicked.connect(self._export_nrrd)
         fexp.addRow(self.btn_export_nrrd)
@@ -2358,12 +2360,6 @@ class SegmentationDialog(QWidget):
         self.btn_redo.setIcon(app_icons.icon_redo(icon_color))
         self.btn_toggle_left.setIcon(app_icons.icon_panel_left(icon_color))
         self.btn_toggle_right.setIcon(app_icons.icon_panel_right(icon_color))
-        self.btn_preview_3d.setIcon(app_icons._icon(app_icons._svg(
-            "<path d='m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10'/>"
-        ), icon_color))
-        self.btn_threejs_segment.setIcon(app_icons._icon(app_icons._svg(
-            "<path d='m12 2 8 4.5v9L12 20l-8-4.5v-9zM4 6.5l8 4.5 8-4.5M12 11v9'/><path d='M18 18v5M15.5 20.5h5'/>"
-        ), icon_color))
 
         # Image labels must remain dark (DICOM display) in both themes.
         for view in (getattr(self, 'axial', None), getattr(self, 'coronal', None), getattr(self, 'sagittal', None),
@@ -2532,38 +2528,34 @@ class SegmentationDialog(QWidget):
             table.blockSignals(False)
 
     def _on_segment_table_selection(self):
+        """Select and immediately render the clicked organ from the source labelmap."""
         if self.seg_model is None or not hasattr(self, 'segment_table'):
             return
         items = self.segment_table.selectedItems()
         if not items:
             return
-        row = items[0].row()
-        it = self.segment_table.item(row, 0)
-        if it is None:
-            return
-        label = it.data(Qt.ItemDataRole.UserRole)
-        if label is None:
+        item = self.segment_table.item(items[0].row(), 0)
+        if item is None:
             return
         try:
-            label = int(label)
-        except Exception:
+            label = int(item.data(Qt.ItemDataRole.UserRole))
+        except (TypeError, ValueError):
             return
-        if label == int(getattr(self.seg_model, 'active_label', -1)):
-            return
-        # Reuse combo change flow by setting combo index.
-        if hasattr(self, 'segment_combo'):
-            idx = self.segment_combo.findData(label)
+        if label != int(getattr(self.seg_model, 'active_label', -1)):
+            idx = self.segment_combo.findData(label) if hasattr(self, 'segment_combo') else -1
             if idx >= 0:
                 self.segment_combo.setCurrentIndex(idx)
-                return
-        # Fallback
-        self._sync_mask_to_model()
-        self.seg_model.set_active(label)
-        self._sync_mask_from_model()
-        self._sync_segment_style_fields()
-        self._sync_segment_table()
-        self._refresh_all()
-        self._sync_preview_window()
+            else:
+                self._sync_mask_to_model()
+                self.seg_model.set_active(label)
+                self._sync_mask_from_model()
+                self._sync_segment_style_fields()
+                self._sync_segment_table()
+                self._refresh_all()
+        if np.any(np.asarray(self.seg_model.labels) == label):
+            self._open_threejs_preview(segment_label=label)
+        else:
+            self.status.setText("This organ has no voxels in the current segmentation, so there is no surface to render.")
 
     def _set_all_segments_visible(self, visible: bool):
         if self.seg_model is None:
@@ -2581,7 +2573,6 @@ class SegmentationDialog(QWidget):
             self.segment_visible_chk.blockSignals(False)
         self._sync_segment_table()
         self._refresh_all()
-        self._sync_preview_window()
 
     def _on_segment_table_item_changed(self, item):
         if getattr(self, '_syncing_segment_table', False) or self.seg_model is None or item is None:
@@ -2611,7 +2602,6 @@ class SegmentationDialog(QWidget):
             finally:
                 self._syncing_segment_table = False
             self._sync_segment_style_fields()
-            self._sync_preview_window()
             self.status.setText(f"Renamed segment {label} to '{name}'.")
         elif col == 2:
             seg.visible = (item.checkState() == Qt.CheckState.Checked)
@@ -2620,7 +2610,6 @@ class SegmentationDialog(QWidget):
                 self.segment_visible_chk.setChecked(bool(seg.visible))
                 self.segment_visible_chk.blockSignals(False)
             self._refresh_all()
-            self._sync_preview_window()
         elif col == 5:
             seg.locked = (item.checkState() == Qt.CheckState.Checked)
             if hasattr(self, 'segment_locked_chk') and int(getattr(self.seg_model, 'active_label', -1)) == label:
@@ -2894,7 +2883,6 @@ class SegmentationDialog(QWidget):
         self._sync_segment_style_fields()
         self._sync_segment_table()
         self._refresh_all()
-        self._sync_preview_window()
 
     def _add_segment(self):
         if self.seg_model is None:
@@ -2907,7 +2895,6 @@ class SegmentationDialog(QWidget):
             self.segment_combo.setCurrentIndex(idx)
         self._sync_mask_from_model()
         self._refresh_all()
-        self._sync_preview_window()
 
     def _quick_new_segment(self, base_name: str, color: str):
         if self.seg_model is None:
@@ -2933,7 +2920,6 @@ class SegmentationDialog(QWidget):
             pass
         self.status.setText(f"Active segment: {seg.name}. Draw on the scan to mark it (brush/shape tools).")
         self._refresh_all()
-        self._sync_preview_window()
 
     def _apply_segment_style(self):
         if self.seg_model is None:
@@ -2953,7 +2939,6 @@ class SegmentationDialog(QWidget):
                     seg.color = '#' + color
         self._sync_segment_combo()
         self._refresh_all()
-        self._sync_preview_window()
         self.status.setText(f"Updated segment: {seg.name} ({seg.color})")
 
     def _apply_segment_visibility(self, checked: bool):
@@ -2965,7 +2950,6 @@ class SegmentationDialog(QWidget):
         seg.visible = bool(checked)
         self._sync_segment_table()
         self._refresh_all()
-        self._sync_preview_window()
 
     def _apply_segment_opacity(self, value: int):
         if self.seg_model is None:
@@ -2979,7 +2963,6 @@ class SegmentationDialog(QWidget):
             seg.opacity = 0.35
         self._sync_segment_table()
         self._refresh_all()
-        self._sync_preview_window()
 
     def _apply_segment_locked(self, checked: bool):
         if self.seg_model is None:
@@ -3236,7 +3219,6 @@ class SegmentationDialog(QWidget):
         """Invalidate reports whose worker snapshot overlaps a later edit."""
         self._invalidate_segment_report()
         self._update_stats()
-        self._sync_preview_window()
 
     def _snapshot_arrays_for_export(
         self,
@@ -3330,6 +3312,216 @@ class SegmentationDialog(QWidget):
             minimum_duration_ms=0,
         )
 
+    def _open_threejs_preview(self, *, include_visible: bool = False, include_all: bool = False, segment_label: int | None = None):
+        """Reconstruct active, visible, or all labels as derived GLB surfaces."""
+        if self.seg_model is None or self.geometry is None:
+            notifications.information(self, "3D surface preview", "Load a volume and create or select a segment first.")
+            return
+        model_ref = self.seg_model
+        active_label = int(segment_label if segment_label is not None else self._active_label_value())
+        def segment_info(label, seg):
+            from ..segmentation.rendering.threejs_groups import classify_segment_group
+            name = str(getattr(seg, "name", f"Segment {label}"))
+            from ..segmentation.rendering.organ_palette import organ_display_style
+            color, _opacity = organ_display_style(name, str(getattr(seg, "color", "#d88770")))
+            return (
+                int(label), name, color,
+                bool(getattr(seg, "visible", True)), classify_segment_group(name),
+            )
+        if include_all:
+            # Render every non-background label present in the source labelmap,
+            # even if imported TotalSegmentator metadata omitted a definition.
+            present_labels = sorted(int(value) for value in np.unique(model_ref.labels) if int(value) != 0)
+            segments = []
+            for label in present_labels:
+                seg = model_ref.segments.get(label)
+                if seg is not None:
+                    segments.append(segment_info(label, seg))
+                else:
+                    from ..segmentation.rendering.threejs_groups import classify_segment_group
+                    name = f"Label {label}"
+                    segments.append((label, name, "#d88770", True, classify_segment_group(name)))
+        elif include_visible:
+            segments = [segment_info(label, seg) for label, seg in sorted(model_ref.segments.items())
+                        if bool(getattr(seg, "visible", True))]
+        else:
+            segment = model_ref.segments.get(active_label)
+            if segment is None:
+                notifications.warning(self, "3D surface preview", "The active segment definition is unavailable.")
+                return
+            segments = [segment_info(active_label, segment)]
+        if not segments:
+            notifications.information(self, "3D surface preview", "No segment definitions are available for preview.")
+            return
+        try:
+            from ..segmentation.organ_reconstruction import grid_from_volume_geometry
+            from ..segmentation.mesh_reconstruction import build_preview_organ_glb, preview_mesh_options
+            from ..qt_tasks import run_background_task
+            from ..segmentation.rendering.threejs_view import ThreeJSSurfacePane
+        except Exception as exc:
+            notifications.warning(
+                self, "3D surface preview unavailable",
+                f"Could not load the Three.js preview components: {exc}\nInstall the optional 3D requirements and restart MedView.",
+            )
+            return
+
+        labels_ref = np.asarray(model_ref.labels)
+        revision = self._segmentation_revision
+        grid = grid_from_volume_geometry(self.geometry)
+        options = preview_mesh_options(grid)
+        self.btn_3d_preview.setEnabled(False)
+        total_steps = max(1, 5 * len(segments))
+
+        def work(progress=None):
+            # Copy and reconstruct off-thread. A revision/stroke check on return
+            # discards the preview if the source was edited during this snapshot.
+            labels = np.array(labels_ref, copy=True)
+            if labels.shape != grid.shape_zyx:
+                raise ValueError("Segmentation labelmap and patient geometry shapes differ")
+            results = []
+            reconstruction_failures = []
+            nonzero = set(int(value) for value in np.unique(labels) if int(value) != 0)
+            for index, (label, name, color, visible, group) in enumerate(segments):
+                if label not in nonzero:
+                    continue
+                mask = np.ascontiguousarray(labels == label, dtype=np.uint8)
+                if not np.any(mask):
+                    continue
+                def report(value, maximum, text, offset=index):
+                    if progress:
+                        fraction = float(value) / max(1.0, float(maximum))
+                        progress(min(total_steps, int(offset * 5 + round(fraction * 5))), total_steps, text)
+                try:
+                    asset = build_preview_organ_glb(
+                        mask, grid, organ_id=f"segment-{label}", name=name,
+                        options=options, progress=report,
+                    )
+                except Exception as exc:
+                    # A degenerate label should not abort other organs in an
+                    # all-segments preview. Record it for diagnostics instead.
+                    reconstruction_failures.append((name, str(exc)))
+                    continue
+                results.append((asset, label, name, color, visible, group))
+            if not results:
+                details = "; ".join(f"{name}: {message}" for name, message in reconstruction_failures[:5])
+                raise ValueError("No selected organs could be reconstructed as surfaces." + (f" Details: {details}" if details else ""))
+            return results, reconstruction_failures
+
+        def done(work_result):
+            results, reconstruction_failures = work_result
+            self.btn_3d_preview.setEnabled(True)
+            if (self._closing or self.seg_model is not model_ref
+                    or self._segmentation_revision != revision
+                    or bool(getattr(self, "_brush_stroke_dirty", False))
+                    or (not include_visible and not include_all
+                        and int(getattr(model_ref, "active_label", -1)) != active_label)):
+                self.status.setText("The segmentation changed during reconstruction; discard this stale preview and run it again.")
+                return
+            try:
+                preview = getattr(self, "_threejs_widget", None)
+                if preview is None:
+                    preview = ThreeJSSurfacePane(self)
+                    preview.pointPickedLPS.connect(self._on_3d_surface_pick)
+                    preview.toggleMaximizeRequested.connect(
+                        lambda: self._toggle_maximize(self.three_d_viewport)
+                    )
+                    if not self._view_layout.replace_view(self.three_d_viewport, preview):
+                        raise RuntimeError("Could not attach the Three.js viewport to the MPR grid.")
+                    self._threejs_widget = preview
+                    self.three_d_viewport = preview
+                from ..segmentation.rendering.organ_palette import organ_display_style
+                preview.load_glbs([
+                    (asset.glb_bytes, f"segment-{label}", name, color, 1.0, True, group,
+                     organ_display_style(name, color)[1])
+                    for asset, label, name, color, _visible, group in results
+                ])
+                self._sync_threejs_crosshair()
+                face_count = sum(asset.face_count for asset, *_rest in results)
+                qa_lines = []
+                for asset, _label, name, _color, _visible, _group in results:
+                    meta = asset.metadata if isinstance(asset.metadata, dict) else {}
+                    qa_lines.append(
+                        f"{name}: {asset.face_count:,} faces; watertight={asset.watertight}; "
+                        f"{len(meta.get('warnings', []) or [])} reconstruction warning(s)"
+                    )
+                    for warning in (meta.get("warnings", []) or []):
+                        qa_lines.append(f"  • {warning}")
+                warning_count = sum(len((asset.metadata or {}).get("warnings", []) or []) for asset, *_ in results)
+                qa_lines.extend(f"Not rendered — {name}: {message}" for name, message in reconstruction_failures)
+                self.status.setToolTip("Display-mesh QA only; source segmentation is unchanged.\n" + "\n".join(qa_lines))
+                skipped_text = f"; {len(reconstruction_failures)} organ(s) skipped (see status tooltip)" if reconstruction_failures else ""
+                self.status.setText(
+                    f"3D preview ready: {len(results)} segment(s), {face_count:,} faces; "
+                    f"{warning_count} QA warning(s){skipped_text}; source segmentation unchanged."
+                )
+            except Exception as exc:
+                notifications.warning(self, "3D preview failed", str(exc))
+
+        def failed(message):
+            self.btn_3d_preview.setEnabled(True)
+            notifications.warning(self, "3D reconstruction failed", str(message))
+
+        def cancelled():
+            self.btn_3d_preview.setEnabled(True)
+            self.status.setText("3D surface reconstruction cancelled.")
+
+        title = ("Reconstruct All Segments" if include_all else
+                 "Reconstruct Visible Surfaces" if include_visible else "Reconstruct Active Surface")
+        label_text = f"Building {len(segments)} segment surface(s)…"
+        self._threejs_task = run_background_task(
+            self, title=title, label=label_text, fn=work, on_done=done,
+            on_error=failed, on_cancel=cancelled, maximum=total_steps,
+            cancellable=True, modal=False, minimum_duration_ms=350,
+        )
+
+    def _on_3d_segment_selected(self, segment_id: str) -> None:
+        """Keep the segmentation tools' active label in sync with organ selection."""
+        try:
+            prefix, raw_label = str(segment_id).rsplit("-", 1)
+            if prefix != "segment":
+                return
+            label = int(raw_label)
+            index = self.segment_combo.findData(label)
+            if index >= 0 and index != self.segment_combo.currentIndex():
+                self.segment_combo.setCurrentIndex(index)
+        except Exception:
+            return
+
+    def _on_3d_surface_pick(self, x: float, y: float, z: float) -> None:
+        """Link a Three.js surface pick back to the orthogonal MPR crosshair."""
+        if self.geometry is None or self.volume is None:
+            return
+        try:
+            point = np.asarray((x, y, z), dtype=np.float64)
+            zi, yi, xi = self.geometry.patient_to_voxel(point)
+            zdim, ydim, xdim = self.volume.shape
+            zi = int(np.clip(round(float(zi)), 0, zdim - 1))
+            yi = int(np.clip(round(float(yi)), 0, ydim - 1))
+            xi = int(np.clip(round(float(xi)), 0, xdim - 1))
+            self._seed = (zi, yi, xi)
+            for view, value in ((self.axial, zi), (self.coronal, yi), (self.sagittal, xi)):
+                view.slider.blockSignals(True)
+                view.slider.setValue(value)
+                view.slider.blockSignals(False)
+            self._update_seed_label()
+            self._refresh_all()
+        except Exception as exc:
+            self.status.setText(f"Could not map 3D pick to MPR: {exc}")
+
+    def _sync_threejs_crosshair(self) -> None:
+        dialog = getattr(self, "_threejs_widget", None)
+        if dialog is None or self.geometry is None:
+            return
+        seed = getattr(self, "_seed", None)
+        if seed is None and self.volume is not None:
+            seed = tuple((int(value) - 1) / 2.0 for value in self.volume.shape)
+        if seed is None:
+            return
+        try:
+            dialog.set_crosshair_lps(self.geometry.voxel_to_patient(*seed))
+        except Exception:
+            pass
+
     def _export_surface(self):
         if self.seg_model is None:
             return
@@ -3343,7 +3535,7 @@ class SegmentationDialog(QWidget):
             self,
             "Export surface mesh",
             f"segment_{label}.stl",
-            "STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;VTK (*.vtk)",
+            "GLB (*.glb);;STL (*.stl);;OBJ (*.obj);;PLY (*.ply);;VTK (*.vtk)",
         )
         if not path:
             return
@@ -3355,6 +3547,8 @@ class SegmentationDialog(QWidget):
         mask_snapshot = None
         geometry = self.geometry
         segment_sidecar_metadata = self._segment_sidecar_metadata()
+        export_segment = self.seg_model.segments.get(label)
+        export_segment_name = str(getattr(export_segment, "name", f"Segment {label}"))
 
         def work(progress=None):
             import os
@@ -3397,7 +3591,29 @@ class SegmentationDialog(QWidget):
                     export_surface_mesh_vtk,
                 )
                 file_type = (path.lower(), selected)
-                if file_type[0].endswith('.obj') or 'OBJ' in selected:
+                if file_type[0].endswith('.glb') or 'GLB' in selected:
+                    from ..segmentation.organ_reconstruction import grid_from_volume_geometry
+                    from ..segmentation.mesh_reconstruction import build_organ_glb, preview_mesh_options
+                    grid = grid_from_volume_geometry(geometry)
+                    def glb_progress(value, maximum, text):
+                        if progress:
+                            fraction = float(value) / max(1.0, float(maximum))
+                            progress(10 + int(round(80 * fraction)), 100, text)
+                    asset = build_organ_glb(
+                        mask_copy, grid, organ_id=f"segment-{label}",
+                        name=export_segment_name,
+                        options=preview_mesh_options(grid),
+                        progress=glb_progress,
+                    )
+                    temporary.write_bytes(asset.glb_bytes)
+                    info = {
+                        "vertices": asset.vertex_count,
+                        "triangles": asset.face_count,
+                        "watertight": asset.watertight,
+                        "bounds_lps_mm": asset.metadata.get("bounds_lps_mm"),
+                        "mesh_metadata": asset.metadata,
+                    }
+                elif file_type[0].endswith('.obj') or 'OBJ' in selected:
                     info = export_surface_mesh_obj(temporary, mask_copy, geometry=geometry)
                 elif file_type[0].endswith('.ply') or 'PLY' in selected:
                     info = export_surface_mesh_ply(temporary, mask_copy, geometry=geometry)
@@ -3732,13 +3948,6 @@ class SegmentationDialog(QWidget):
     ) -> None:
         """Commit prepared data to widgets on the GUI thread."""
         self.stop_all_cine()
-        if self._prepared_volume is not prepared and self._threejs_segment_window is not None:
-            window, self._threejs_segment_window = self._threejs_segment_window, None
-            try:
-                window.shutdown_background()
-                window.close()
-            except RuntimeError:
-                pass
         self._prepared_volume = prepared
         self._volume_images = list(prepared.images)
         self._source_images = list(prepared.source_images or prepared.images)
@@ -4581,6 +4790,7 @@ class SegmentationDialog(QWidget):
         self.coronal.slider.blockSignals(False)
         self._update_seed_label()
         self._last_brush_plane = 'axial'
+        self._brush_refresh_axis = 'axial'
         self._maybe_brush(self._seed)
         mode = self.mode_combo.currentText()
         if mode not in ("Brush Paint (slice)", "Brush Erase (slice)", "3D Brush Paint", "3D Brush Erase"):
@@ -4611,6 +4821,7 @@ class SegmentationDialog(QWidget):
         self.sagittal.slider.blockSignals(False)
         self._update_seed_label()
         self._last_brush_plane = 'coronal'
+        self._brush_refresh_axis = 'coronal'
         self._maybe_brush(self._seed)
         mode = self.mode_combo.currentText()
         if mode not in ("Brush Paint (slice)", "Brush Erase (slice)", "3D Brush Paint", "3D Brush Erase"):
@@ -4641,6 +4852,7 @@ class SegmentationDialog(QWidget):
         self.coronal.slider.blockSignals(False)
         self._update_seed_label()
         self._last_brush_plane = 'sagittal'
+        self._brush_refresh_axis = 'sagittal'
         self._maybe_brush(self._seed)
         mode = self.mode_combo.currentText()
         if mode not in ("Brush Paint (slice)", "Brush Erase (slice)", "3D Brush Paint", "3D Brush Erase"):
@@ -4655,6 +4867,7 @@ class SegmentationDialog(QWidget):
         z,y,x = self._seed
         val = float(self.volume[z,y,x]) if self.volume is not None else 0
         self.seed_label.setText(f"Seed (z,y,x)=({z},{y},{x})  value={val:.0f}")
+        self._sync_threejs_crosshair()
 
     def _maybe_brush(self, seed):
         mode = self.mode_combo.currentText()
@@ -4678,6 +4891,7 @@ class SegmentationDialog(QWidget):
         z, y, x = seed
         r = int(self.brush_size_spin.value()) if hasattr(self, 'brush_size_spin') else 5
         use_3d = ("3D" in mode) or (hasattr(self, 'chk_3d_brush') and self.chk_3d_brush.isChecked() and 'Brush' in mode)
+        self._brush_refresh_all_axes = bool(use_3d)
         if use_3d:
             z0, z1 = max(0, z - r), min(self.volume.shape[0], z + r + 1)
         else:
@@ -4711,17 +4925,32 @@ class SegmentationDialog(QWidget):
                 except Exception:
                     pass
 
-        # Avoid pushing full-mask history on every mouse-move during brush drag.
-        import time as _time
-        now = _time.time()
-        last = getattr(self, '_last_brush_history_t', 0.0)
-        if now - last > 0.75:
-            self._push_history()
-            self._last_brush_history_t = now
+        # Keep undo data only for voxels touched by this stroke. Full-volume
+        # snapshots used to open modal progress dialogs and interrupt drawing.
+        if not getattr(self, '_brush_stroke_dirty', False):
+            self._brush_stroke_before = {}
+        dz, dy, dx = np.nonzero(region)
+        zz_idx, yy_idx, xx_idx = dz + z0, dy + y0, dx + x0
+        flat_idx = np.ravel_multi_index((zz_idx, yy_idx, xx_idx), self.mask.shape)
+        old_mask = self.mask.flat[flat_idx].copy()
+        labels = self.seg_model.labels if self.seg_model is not None else None
+        old_labels = labels.flat[flat_idx].copy() if labels is not None else np.zeros(flat_idx.shape, dtype=np.uint16)
+        before = self._brush_stroke_before
+        for i, flat in enumerate(flat_idx):
+            key = int(flat)
+            if key not in before:
+                before[key] = (int(old_mask[i]), int(old_labels[i]))
         if "Paint" in mode:
-            self.mask[z0:z1, y0:y1, x0:x1][region] = 1
+            self.mask.flat[flat_idx] = 1
+            if labels is not None:
+                labels.flat[flat_idx] = int(self.seg_model.active_label)
         else:
-            self.mask[z0:z1, y0:y1, x0:x1][region] = 0
+            self.mask.flat[flat_idx] = 0
+            if labels is not None:
+                active_label = int(self.seg_model.active_label)
+                current_labels = labels.flat[flat_idx]
+                current_labels[current_labels == active_label] = 0
+                labels.flat[flat_idx] = current_labels
         # Manual brush edit: an AUTOMATIC (AI) result becomes SEMIAUTOMATIC once
         # a human has edited it; a purely manual segment stays MANUAL.
         self._mark_segment_edited()
@@ -4801,7 +5030,17 @@ class SegmentationDialog(QWidget):
         # Refresh views during drag (fast). Stats/emit are finalized on release.
         # Expensive full-model sync is intentionally NOT done here (done on stroke end).
         try:
-            self._refresh_all()
+            # Crosshair/slider navigation must refresh all MPR planes so the
+            # linked coordinates stay synchronized. Only an active 2D brush
+            # stroke can safely refresh its single plane; 3D brush edits affect
+            # all planes and therefore also refresh every view.
+            if not getattr(self, '_brush_stroke_dirty', False):
+                self._refresh_all()
+            elif getattr(self, '_brush_refresh_all_axes', False):
+                self._refresh_all()
+            else:
+                axis = getattr(self, '_brush_refresh_axis', None)
+                self._refresh_all(only_axes={axis} if axis in {'axial', 'coronal', 'sagittal'} else None)
         except Exception:
             pass
 
@@ -4810,16 +5049,25 @@ class SegmentationDialog(QWidget):
         if not getattr(self, '_brush_stroke_dirty', False):
             return
         self._brush_stroke_dirty = False
+        self._brush_stroke_history_pushed = False
+        before = getattr(self, '_brush_stroke_before', {}) or {}
+        if before:
+            indices = np.fromiter(before.keys(), dtype=np.int64, count=len(before))
+            previous = [before[int(index)] for index in indices]
+            snapshot = {
+                'kind': 'brush_delta', 'indices': indices,
+                'mask': np.asarray([item[0] for item in previous], dtype=np.uint8),
+                'labels': np.asarray([item[1] for item in previous], dtype=self.seg_model.labels.dtype if self.seg_model is not None else np.uint16),
+            }
+            self._record_history_snapshot(snapshot)
+        self._brush_stroke_before = {}
         try:
             if hasattr(self, '_brush_refresh_timer') and self._brush_refresh_timer.isActive():
                 self._brush_refresh_timer.stop()
         except Exception:
             pass
-        # Sync the painted active mask into the multi-label model before stats/export.
-        try:
-            self._sync_mask_to_model()
-        except Exception:
-            pass
+        # Brush voxels were applied directly to both the active mask and the
+        # model labelmap as the stroke was drawn; no full-volume sync is needed.
         try:
             self._refresh_all()
         except Exception:
@@ -5468,6 +5716,13 @@ class SegmentationDialog(QWidget):
         # Dict snapshot (new format)
         if isinstance(snap, dict):
             kind = snap.get('kind')
+            if kind == 'brush_delta':
+                indices = np.asarray(snap.get('indices', []), dtype=np.int64)
+                if self.mask is not None and indices.size:
+                    self.mask.flat[indices] = np.asarray(snap.get('mask', []), dtype=self.mask.dtype)
+                if self.seg_model is not None and indices.size:
+                    self.seg_model.labels.flat[indices] = np.asarray(snap.get('labels', []), dtype=self.seg_model.labels.dtype)
+                return
             if kind == 'labels' and self.seg_model is not None and 'labels' in snap:
                 has_segment_snapshot = 'segments' in snap
                 segs = snap.get('segments') or {}
@@ -5641,11 +5896,21 @@ class SegmentationDialog(QWidget):
         stack.append(snapshot)
         self._trim_history_stack(stack)
 
+    def _capture_current_for_history(self, target):
+        if isinstance(target, dict) and target.get('kind') == 'brush_delta':
+            indices = np.asarray(target.get('indices', []), dtype=np.int64)
+            return {
+                'kind': 'brush_delta', 'indices': indices.copy(),
+                'mask': self.mask.flat[indices].copy() if self.mask is not None and indices.size else np.asarray([], dtype=np.uint8),
+                'labels': self.seg_model.labels.flat[indices].copy() if self.seg_model is not None and indices.size else np.asarray([], dtype=np.uint16),
+            }
+        return self._history_snapshot(full=self._history_snapshot_is_full(target))
+
     def _undo_mask(self):
         if not self._history:
             return
         target = self._history[-1]
-        current = self._history_snapshot(full=self._history_snapshot_is_full(target))
+        current = self._capture_current_for_history(target)
         if current is None:
             return
         snap = self._history.pop()
@@ -5669,7 +5934,7 @@ class SegmentationDialog(QWidget):
         if not self._redo:
             return
         target = self._redo[-1]
-        current = self._history_snapshot(full=self._history_snapshot_is_full(target))
+        current = self._capture_current_for_history(target)
         if current is None:
             return
         snap = self._redo.pop()
@@ -6213,6 +6478,21 @@ class SegmentationDialog(QWidget):
         if self.seg_model is None or not isinstance(meta, dict):
             return
         segs_meta = meta.get('segments')
+        medview_summary = meta.get('medview_summary')
+        if isinstance(medview_summary, dict) and isinstance(medview_summary.get('labels'), list):
+            # MedView's multi-label NIfTI export stores one descriptor per
+            # original label in <volume>.summary.json. Restore display metadata
+            # by label value; never alter the voxel labelmap itself.
+            segs_meta = [
+                {
+                    "segment_number": entry.get("label"),
+                    "segment_label": entry.get("name"),
+                    "color": entry.get("color"),
+                    "visible": entry.get("visible", True),
+                    "locked": entry.get("locked", False),
+                }
+                for entry in medview_summary["labels"] if isinstance(entry, dict)
+            ]
         if not isinstance(segs_meta, list) or not segs_meta:
             return
         from ..segmentation_model import SegmentDef
@@ -6230,6 +6510,13 @@ class SegmentationDialog(QWidget):
                 seg_name = str(s.get('segment_label') or '').strip()
                 if seg_name and (seg.name in (f"Segment {lbl}", "") or seg.name.startswith("Segment ")):
                     seg.name = seg_name
+                color = s.get('color')
+                if isinstance(color, str) and color.strip():
+                    seg.color = color.strip()
+                if 'visible' in s:
+                    seg.visible = bool(s.get('visible'))
+                if 'locked' in s:
+                    seg.locked = bool(s.get('locked'))
                 at = str(s.get('algorithm_type') or '').upper().strip()
                 if at in ('MANUAL', 'SEMIAUTOMATIC', 'AUTOMATIC'):
                     seg.algorithm_type = at
@@ -6612,6 +6899,79 @@ class SegmentationDialog(QWidget):
 
         self._snapshot_arrays_for_export(
             {"mask": mask_source}, start_io, operation="NIfTI export"
+        )
+
+    def _export_active_segment_nifti(self):
+        """Export only the selected segment as a geometry-preserving binary NIfTI."""
+        if self.mask is None:
+            notifications.information(self, "No mask", "Create or import a segment first.")
+            return
+        self._sync_mask_to_model()
+        active_label = self._active_label_value()
+        segment = None
+        labels_source = np.asarray(self.mask)
+        if self.seg_model is not None:
+            labels_source = np.asarray(self.seg_model.labels)
+            segment = self.seg_model.segments.get(active_label)
+        segment_name = str(getattr(segment, "name", f"Segment {active_label}"))
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in segment_name).strip("_") or f"segment_{active_label}"
+        default_path = f"{safe_name}_mask.nii.gz"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Active Segment Mask", default_path,
+            "NIfTI mask (*.nii.gz *.nii)",
+        )
+        if not path:
+            return
+        geometry = self._geometry_manifest_dict() if getattr(self, "geometry", None) is not None else None
+        segment_sidecar_metadata = self._segment_sidecar_metadata()
+        binary_mask = None
+
+        def work(progress=None):
+            if progress: progress(10, 100, "Preparing selected binary segment...")
+            export_array = np.asarray(binary_mask, dtype=np.uint8)
+            if not np.any(export_array):
+                raise ValueError("The active segment contains no voxels to export")
+            from ..segmentation.io.nifti_io import export_labelmap_nifti
+            if progress: progress(45, 100, "Writing geometry-preserving NIfTI mask...")
+            export_labelmap_nifti(
+                path, export_array, geometry=geometry,
+                metadata={"source": "medview", "export_kind": "active_segment_binary_mask",
+                          "active_label": int(active_label), "segment_name": segment_name},
+            )
+            if progress: progress(100, 100, "Done")
+            return {"path": path, "label": int(active_label), "name": segment_name,
+                    "voxel_count": int(np.count_nonzero(export_array))}
+
+        def done(result):
+            sidecar = self._write_export_sidecar(
+                result["path"], kind="active_segment_binary_nifti",
+                label_counts={1: result["voxel_count"]},
+                segment_metadata=segment_sidecar_metadata,
+            )
+            message = (f"Binary mask for [{result['label']}] {result['name']} saved:\n"
+                       f"{result['path']}\n\nForeground voxels: {result['voxel_count']:,}")
+            if sidecar:
+                message += f"\n\nSummary JSON: {sidecar}"
+            self.status.setText(f"Active segment mask saved: {result['path']}")
+            notifications.information(self, "Export complete", message)
+
+        def start_io(snapshots):
+            nonlocal binary_mask
+            source = snapshots["labels"]
+            if self.seg_model is None:
+                binary_mask = np.asarray(source != 0, dtype=np.uint8)
+            else:
+                binary_mask = np.asarray(source == int(active_label), dtype=np.uint8)
+            self._run_io_with_progress(
+                "Export Active Segment", "Exporting selected segment as NIfTI mask...", work,
+                on_done=done,
+                on_error=lambda msg: notifications.warning(self, "Active segment export failed", str(msg)),
+                max_value=100,
+            )
+
+        self._snapshot_arrays_for_export(
+            {"labels": labels_source}, start_io,
+            operation="Active segment binary NIfTI export",
         )
 
     def _export_nrrd(self):
@@ -8608,359 +8968,13 @@ class SegmentationDialog(QWidget):
             })
         return styles
 
-    def _preview_active_segment_threejs(self) -> None:
-        """Snapshot the active segment and add it to the experimental viewer.
-
-        Repeating this action for another segment adds it independently; a
-        repeated label replaces its earlier snapshot. Editing is not live-linked.
-        """
-        if self._closing:
-            return
-        if self.mask is None or self._prepared_volume is None:
-            notifications.information(
-                self, "Three.js organ preview",
-                "Load a CT/MR volume and select a segmentation mask first.",
-            )
-            return
-        prepared = self._prepared_volume
-        mask_ref = self.mask
-        if tuple(np.shape(mask_ref)) != tuple(prepared.geometry.shape):
-            notifications.warning(
-                self, "Three.js organ preview",
-                "The active mask shape does not match the prepared volume grid. "
-                "No 3D reconstruction was started.",
-            )
-            return
-        model = self.seg_model
-        label = int(getattr(model, "active_label", 1)) if model is not None else 1
-        segment = model.segments.get(label) if model is not None else None
-        name = str(getattr(segment, "name", "Selected segment"))
-        color = getattr(segment, "color", "#3296ff")
-        opacity = float(getattr(segment, "opacity", 0.75))
-        visible = bool(getattr(segment, "visible", True))
-
-        def snapshot_ready(snapshots):
-            if (self._closing or self._prepared_volume is not prepared
-                    or self.mask is not mask_ref or self.seg_model is not model
-                    or (model is not None and int(model.active_label) != label)):
-                if not self._closing:
-                    notifications.warning(
-                        self, "Three.js preview cancelled",
-                        "The active volume or segment changed during the snapshot. Please retry.",
-                    )
-                return
-            try:
-                from ..segmentation.organ_reconstruction import grid_from_volume_geometry
-                from ..segmentation.threejs_mesh_service import MeshBuildOptions
-                from .threejs_view import ThreeJSOrganWindow
-                grid = grid_from_volume_geometry(prepared.geometry)
-                window = self._threejs_segment_window
-                if window is None:
-                    window = ThreeJSOrganWindow(
-                        self,
-                        mesh_options=MeshBuildOptions(
-                            smoothing_iterations=22, target_face_count=None, detail_protection=True,
-                            preserve_volume=False, reject_topology_regression=True,
-                        ),
-                    )
-                    self._threejs_segment_window = window
-                    # Cancel queued/in-flight work when the viewer removes an
-                    # organ; otherwise a later worker completion can resurrect it.
-                    window.view.removeRequested.connect(window.view.remove_organ)
-                    window.destroyed.connect(
-                        lambda *_args, token=id(window): self._on_threejs_segment_window_destroyed(token)
-                    )
-                window.show()
-                window.raise_()
-                window.activateWindow()
-                window.view.add_organ_mask(
-                    snapshots["mask"], grid, organ_id=f"segment-{label}", name=name,
-                    color=color, opacity=opacity, visible=visible,
-                    input_metadata={
-                        "source": "segmentation workspace active-mask snapshot",
-                        "label_value": label,
-                        "coordinate_system": "LPS",
-                        "clinical_alignment_verified": False,
-                    },
-                )
-                window.statusBar().showMessage(
-                    "Experimental snapshot: edits are not synchronized. "
-                    "Verify alignment against the source study."
-                )
-            except Exception as exc:
-                notifications.warning(self, "Three.js preview unavailable", str(exc))
-
-        self._snapshot_arrays_for_export(
-            {"mask": mask_ref}, snapshot_ready, operation="Three.js organ preview"
-        )
-
-    def _preview_all_segments_threejs(self) -> None:
-        """Add every non-empty label in the current multi-label segmentation."""
-        if self._closing or self.seg_model is None or self._prepared_volume is None:
-            notifications.information(
-                self, "Three.js all-segment preview",
-                "Load a volume and create or import a multi-label segmentation first.",
-            )
-            return
-        model = self.seg_model
-        prepared = self._prepared_volume
-        labels_ref = model.labels
-        if tuple(np.shape(labels_ref)) != tuple(prepared.geometry.shape):
-            notifications.warning(
-                self, "Three.js all-segment preview",
-                "The segmentation labelmap does not match the prepared patient grid.",
-            )
-            return
-        segment_specs = [
-            {
-                "label_value": int(label),
-                "organ_id": f"segment-{int(label)}",
-                "name": str(getattr(segment, "name", f"Segment {label}")),
-                "color": getattr(segment, "color", "#3296ff"),
-                "opacity": float(getattr(segment, "opacity", 0.9)),
-                "visible": bool(getattr(segment, "visible", True)),
-            }
-            for label, segment in sorted(model.segments.items()) if int(label) > 0
-        ]
-        if not segment_specs:
-            notifications.information(self, "Three.js all-segment preview", "There are no defined segments to render.")
-            return
-        revision = self._segmentation_revision
-
-        def snapshot_ready(snapshots):
-            if (self._closing or self._prepared_volume is not prepared
-                    or self.seg_model is not model or model.labels is not labels_ref
-                    or self._segmentation_revision != revision):
-                if not self._closing:
-                    notifications.warning(
-                        self, "Three.js all-segment preview cancelled",
-                        "The volume or segmentation changed while the labelmap snapshot was being prepared. Retry the action.",
-                    )
-                return
-            try:
-                from ..segmentation.organ_reconstruction import grid_from_volume_geometry
-                from ..segmentation.threejs_mesh_service import MeshBuildOptions
-                from .threejs_view import ThreeJSOrganWindow
-                grid = grid_from_volume_geometry(prepared.geometry)
-                window = self._threejs_segment_window
-                if window is None:
-                    window = ThreeJSOrganWindow(
-                        self,
-                        mesh_options=MeshBuildOptions(
-                            smoothing_iterations=22, target_face_count=None,
-                            detail_protection=True, preserve_volume=False,
-                            reject_topology_regression=True,
-                        ),
-                    )
-                    self._threejs_segment_window = window
-                    window.view.removeRequested.connect(window.view.remove_organ)
-                    window.destroyed.connect(
-                        lambda *_args, token=id(window): self._on_threejs_segment_window_destroyed(token)
-                    )
-                window.show(); window.raise_(); window.activateWindow()
-                labels_snapshot = snapshots["labels"]
-                labels_snapshot.setflags(write=False)
-                window.view.add_organ_labelmap(
-                    labels_snapshot, grid, segment_specs,
-                    input_metadata={
-                        "source": "segmentation workspace multi-label snapshot",
-                        "coordinate_system": "LPS",
-                        "clinical_alignment_verified": False,
-                    },
-                )
-                window.statusBar().showMessage(
-                    f"Queued {len(segment_specs)} defined segment(s); empty labels are skipped, and surfaces build sequentially."
-                )
-            except Exception as exc:
-                notifications.warning(self, "Three.js all-segment preview unavailable", str(exc))
-
-        self._snapshot_arrays_for_export(
-            {"labels": labels_ref}, snapshot_ready,
-            operation="Three.js all-segment labelmap snapshot",
-        )
-
-    def _on_threejs_segment_window_destroyed(self, token: int) -> None:
-        if self._threejs_segment_window is not None and id(self._threejs_segment_window) == token:
-            self._threejs_segment_window = None
-
-    def _preview_3d(self):
-        if self.mask is None or self.volume is None:
-            notifications.information(self, "No mask", "Create a segmentation mask first.")
-            return
-        popup = getattr(self, "_standalone_3d_popup", None)
-        if popup is not None:
-            try:
-                popup.shutdown_background()
-                popup.close()
-            except Exception:
-                pass
-            self._standalone_3d_popup = None
-        existing = getattr(self, "_preview_window", None)
-        if existing is not None:
-            try:
-                existing.shutdown_background()
-                existing.close()
-                existing.deleteLater()
-            except Exception:
-                pass
-        # Open the 3D slicer on the active segment, preserving its display style.
-        from .slicer3d_window import Slicer3DWindow
-        active_segment = None
-        try:
-            if self.seg_model is not None:
-                active_segment = self.seg_model.segments.get(
-                    int(self.seg_model.active_label)
-                )
-        except Exception:
-            active_segment = None
-        # This button is a focused organ preview: render only the active
-        # binary mask, rather than every class in the multi-label volume.
-        active_visible = bool(getattr(active_segment, "visible", True))
-        w = Slicer3DWindow(
-            self.images,
-            mask_volume=self.mask,
-            parent=self,
-            prepared_volume=self._prepared_volume,
-            mask_name=str(getattr(active_segment, "name", "Selected segment")),
-            mask_color=getattr(active_segment, "color", "#3296ff"),
-            mask_opacity=float(getattr(active_segment, "opacity", 0.35)),
-            mask_visible=active_visible,
-            active_mask_visible=active_visible,
-        )
-        try:
-            w.apply_theme(getattr(self, '_theme', 'light'))
-        except Exception:
-            pass
-        w.show()
-        w.raise_()
-        w.activateWindow()
-        self._preview_window = w
-
-    def _preview_3d_popup(self) -> None:
-        """Open the active model in a dedicated, screen-fitted 3D window."""
-        if self.mask is None or self.volume is None:
-            notifications.information(self, "No mask", "Create a segmentation mask first.")
-            return
-        if self._prepared_volume is None:
-            notifications.information(
-                self, "Volume is preparing", "Wait for the volume preparation to finish, then try again."
-            )
-            return
-
-        popup = getattr(self, "_standalone_3d_popup", None)
-        if popup is not None and not getattr(popup, "_closing", False):
-            try:
-                self._sync_standalone_3d_popup()
-                popup.show()
-                popup.raise_()
-                popup.activateWindow()
-                return
-            except RuntimeError:
-                self._standalone_3d_popup = None
-
-        preview = getattr(self, "_preview_window", None)
-        if preview is not None:
-            try:
-                preview.shutdown_background()
-                preview.close()
-            except Exception:
-                pass
-            self._preview_window = None
-
-        active_segment = None
-        try:
-            if self.seg_model is not None:
-                active_segment = self.seg_model.segments.get(
-                    int(self.seg_model.active_label)
-                )
-        except (AttributeError, TypeError, ValueError):
-            active_segment = None
-        visible = bool(getattr(active_segment, "visible", True))
-        name = str(getattr(active_segment, "name", "Segmentation"))
-        from .standalone_3d_popup import Standalone3DPopup
-        try:
-            popup = Standalone3DPopup(
-                self._prepared_volume,
-                mask_volume=self.mask,
-                label_volume=None,
-                segment_styles=None,
-                mask_color=getattr(active_segment, "color", "#3296ff"),
-                mask_opacity=float(getattr(active_segment, "opacity", 0.75)),
-                mask_visible=visible,
-                title=f"3D Model — {name}",
-            )
-            self._standalone_3d_popup = popup
-            popup.show()
-            popup.raise_()
-            popup.activateWindow()
-        except Exception as exc:
-            self._standalone_3d_popup = None
-            notifications.warning(self, "3D popup failed", str(exc))
-
-    def _sync_standalone_3d_popup(self) -> None:
-        popup = getattr(self, "_standalone_3d_popup", None)
-        if popup is None or getattr(popup, "_closing", False):
-            return
-        active_segment = None
-        try:
-            if self.seg_model is not None:
-                active_segment = self.seg_model.segments.get(
-                    int(self.seg_model.active_label)
-                )
-        except (AttributeError, TypeError, ValueError):
-            active_segment = None
-        visible = bool(getattr(active_segment, "visible", True))
-        try:
-            popup.update_segmentation(
-                mask_volume=self.mask,
-                label_volume=None,
-                segment_styles=None,
-                mask_color=getattr(active_segment, "color", "#3296ff"),
-                mask_opacity=float(getattr(active_segment, "opacity", 0.75)),
-                mask_visible=visible,
-            )
-        except Exception as exc:
-            self.status.setText(f"3D popup update failed: {exc}")
-
-    def _sync_preview_window(self) -> None:
-        """Keep the active segment's MPR overlay and single 3D surface in sync."""
-        self._sync_standalone_3d_popup()
-        preview = getattr(self, "_preview_window", None)
-        if preview is None or getattr(preview, "_closing", False):
-            return
-        model = getattr(self, "seg_model", None)
-        if self.mask is None:
-            try:
-                preview.clear_mask()
-            except Exception as exc:
-                self.status.setText(f"3D preview update failed: {exc}")
-            return
-        segment = None
-        try:
-            if model is not None:
-                segment = model.segments.get(int(model.active_label))
-        except (AttributeError, TypeError, ValueError):
-            segment = None
-        try:
-            preview.set_mask(
-                self.mask,
-                name=str(getattr(segment, "name", "Selected segment")),
-                color=getattr(segment, "color", "#3296ff"),
-                opacity=float(getattr(segment, "opacity", 0.35)),
-                visible=bool(getattr(segment, "visible", True)),
-            )
-        except Exception as exc:
-            self.status.setText(f"3D preview update failed: {exc}")
-
-    def _skull_reconstruction_3d(self):
-        """Segment skull bone (head CT) and open 3D reconstruction."""
+    def _create_skull_bone_mask(self):
+        """Create a skull-bone segmentation mask; no 3D renderer is opened."""
         if self.volume is None:
             return
-        # Apply skull threshold
         self.preset_combo.setCurrentText("Skull / Head Bone (CT)")
         self._apply_preset("Skull / Head Bone (CT)")
         self._apply_threshold()
-        # Clean up a bit
         try:
             self._keep_largest()
         except Exception:
@@ -8969,17 +8983,10 @@ class SegmentationDialog(QWidget):
             self._fill_holes()
         except Exception:
             pass
-        self.status.setText("Skull bone mask created (Head CT). Opening 3D reconstruction...")
-        self._preview_3d()
-        # Also apply skull preset in the 3D window
-        try:
-            if hasattr(self, '_preview_window') and self._preview_window is not None:
-                self._preview_window._apply_skull_recon()
-        except Exception:
-            pass
+        self.status.setText("Skull bone mask created. Inspect and edit it in the 2D slice views.")
 
-    def _trunk_bone_3d(self):
-        """Segment trunk bone (thorax/abdomen/pelvis) and open 3D view."""
+    def _create_trunk_bone_mask(self):
+        """Create a trunk-bone segmentation mask; no 3D renderer is opened."""
         if self.volume is None:
             return
         self.preset_combo.setCurrentText("Trunk Bone (Thorax/Abd/Pelvis)")
@@ -8989,19 +8996,13 @@ class SegmentationDialog(QWidget):
             self._remove_small_islands(min_size=1000)
         except Exception:
             pass
-        self.status.setText("Trunk bone mask created (thorax/abdomen/pelvis). Opening 3D view...")
-        self._preview_3d()
-        try:
-            if hasattr(self, '_preview_window') and self._preview_window is not None:
-                self._preview_window._apply_trunk_bone()
-        except Exception:
-            pass
+        self.status.setText("Trunk bone mask created. Inspect and edit it in the 2D slice views.")
 
     def _refresh_all(self, *, only_axes=None):
         """Refresh slice views.
 
         Performance notes (important for painting/scrolling):
-        - Do NOT sync the full 3D model here. Sync is done on stroke end / explicit actions.
+        - Do NOT duplicate slice compositing here. Refresh is coalesced at stroke end / explicit actions.
         - During 2D brush drag we can refresh only affected axes.
         """
         if self.volume is None:
@@ -9409,30 +9410,6 @@ class SegmentationDialog(QWidget):
                 except Exception:
                     pass
                 setattr(self, handle_name, None)
-        preview = getattr(self, "_preview_window", None)
-        if preview is not None:
-            try:
-                preview.shutdown_background()
-                preview.close()
-            except Exception:
-                pass
-            self._preview_window = None
-        threejs = getattr(self, "_threejs_segment_window", None)
-        if threejs is not None:
-            self._threejs_segment_window = None
-            try:
-                threejs.shutdown_background()
-                threejs.close()
-            except RuntimeError:
-                pass
-        popup = getattr(self, "_standalone_3d_popup", None)
-        if popup is not None:
-            try:
-                popup.shutdown_background()
-                popup.close()
-            except Exception:
-                pass
-            self._standalone_3d_popup = None
         volume_task = getattr(self, '_volume_prepare_task', None)
         if volume_task is not None:
             try:
@@ -9620,7 +9597,8 @@ class SegmentationDialog(QWidget):
         try:
             bundle_id = info.get("bundle_id")
             installed = bool(info.get("installed", False))
-            ready = info.get("input_requirements", {}).get("medview_inference_ready", True) is not False
+            requirements = info.get("input_requirements", {})
+            ready = requirements.get("medview_inference_ready", True) is not False
             self.btn_ai_install.setEnabled(bool(bundle_id and not installed and not self._ai_install_active))
             self.btn_ai_load_selected.setEnabled(installed and ready)
             if not ready:
@@ -9675,8 +9653,11 @@ class SegmentationDialog(QWidget):
                 label = f"{m.get('name')} [{m.get('id')}]"
                 if not m.get('installed', False):
                     label += " (not installed)"
-                if m.get('input_requirements', {}).get('medview_inference_ready', True) is False:
+                requirements = m.get('input_requirements', {})
+                if requirements.get('medview_inference_ready', True) is False:
                     label += " (download only)"
+                elif requirements.get("medview_inference_status") == "adapter_available_unvalidated":
+                    label += " (research / review required)"
                 if m.get('loaded', False):
                     label += " (loaded)"
                 self.ai_model_combo.addItem(label, m.get('id'))
@@ -9765,7 +9746,8 @@ class SegmentationDialog(QWidget):
             self.ai_install_progress.setRange(0, 100)
             self.ai_install_progress.setValue(100)
             self.ai_install_progress.setFormat("Download complete")
-            if result.get("input_requirements", {}).get("medview_inference_ready", True) is False:
+            requirements = result.get("input_requirements", {})
+            if requirements.get("medview_inference_ready", True) is False:
                 self._ai_log_msg(f"Downloaded {model_id}. Inference integration is not yet available.")
             else:
                 self._ai_log_msg(f"Downloaded {model_id}. Select Run AI Segmentation to use it.")
@@ -9799,9 +9781,26 @@ class SegmentationDialog(QWidget):
                 detail = f"Install the MONAI bundle '{model_info.get('bundle_id')}' first."
             notifications.information(self, "Model not installed", detail)
             return
-        if isinstance(model_info, dict) and model_info.get("input_requirements", {}).get("medview_inference_ready") is False:
-            notifications.information(self, "Model not yet supported", "This model can be downloaded, but its MedView inference adapter is not implemented yet.")
-            return
+        if isinstance(model_info, dict):
+            requirements = model_info.get("input_requirements", {})
+            if requirements.get("medview_inference_ready") is False:
+                if model_id == "vista3d":
+                    title = "VISTA-3D prompt integration unavailable"
+                    detail = (
+                        "The VISTA-3D bundle may be downloaded, but MedView does not yet provide its required "
+                        "interactive point/region and target-anatomy inputs. CUDA availability cannot enable it. "
+                        "Choose one of the five experimental single-volume CT bundles for testing, or use a supported model."
+                    )
+                elif model_id == "brats_mri_segmentation":
+                    title = "BraTS multi-sequence integration unavailable"
+                    detail = "This bundle requires four co-registered MRI sequences; the current MedView run form accepts one volume."
+                else:
+                    title = "Model not yet supported"
+                    detail = "This model can be downloaded, but inference is not enabled."
+                notifications.information(self, title, detail)
+                return
+            if requirements.get("medview_inference_status") == "adapter_available_unvalidated":
+                self._ai_log_msg("WARNING: Running a MONAI bundle whose MedView adapter is available but not independently validated; inspect labels and geometry carefully.")
         device = self.ai_device_combo.currentText() if hasattr(self, 'ai_device_combo') else "auto"
         parameters = {}
         if str(model_id).startswith("totalsegmentator_"):

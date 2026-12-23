@@ -14,7 +14,7 @@ import uuid
 import numpy as np
 import trimesh
 from .sdf_surface import SDFSurfaceResult
-from ..threejs_mesh_service import LPS_TO_GLTF_Y_UP
+from ..mesh_reconstruction import LPS_TO_GLTF_Y_UP
 
 
 def _glb(mesh: trimesh.Trimesh, name: str, rgba):

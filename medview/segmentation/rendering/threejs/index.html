@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MedView Surface Preview</title>
+<style>
+*{box-sizing:border-box}html,body,#root{margin:0;width:100%;height:100%;overflow:hidden;background:#0b1119;color:#dbe7f3;font:13px system-ui,Segoe UI,sans-serif}#canvas{position:absolute;inset:0}#bar{position:absolute;left:12px;top:12px;display:flex;align-items:center;gap:8px}#status{display:none}button{background:#172636eF;color:#dbe7f3;border:1px solid #36516a;border-radius:6px;padding:8px 10px;cursor:pointer;box-shadow:0 3px 12px #0006}button:hover{background:#22384d}#error{position:absolute;left:12px;bottom:12px;max-width:80%;color:#ffd0c7;background:#471e24;padding:8px;border-radius:6px;display:none}#opacityPanel{position:absolute;z-index:5;display:none;width:245px;padding:12px;background:#101a25f2;border:1px solid #456178;border-radius:9px;box-shadow:0 8px 28px #0009;backdrop-filter:blur(8px)}#opacityTitle{font-weight:650;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#opacityRow{display:flex;align-items:center;gap:8px}#opacitySlider{flex:1;accent-color:#75bfff}#opacityValue{min-width:39px;text-align:right;color:#b9d4e8;font-variant-numeric:tabular-nums}#opacityHint{margin-top:6px;color:#98aabd;font-size:11px}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+</head>
+<body><div id="root"><div id="canvas"></div><div id="bar"><button id="reset">Reset camera</button><button id="wire">Wireframe</button></div><div id="opacityPanel" role="dialog" aria-label="Surface transparency"><div id="opacityTitle">Segment transparency</div><div id="opacityRow"><span>Clear</span><input id="opacitySlider" type="range" min="10" max="100" value="86" aria-label="Surface opacity"><span>Opaque</span><span id="opacityValue">86%</span></div><div id="opacityHint">Right-click an organ or vessel to adjust it.</div></div><div id="status">Starting renderer…</div><div id="error"></div></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from './vendor/examples/jsm/controls/OrbitControls.js';
+import {GLTFLoader} from './vendor/examples/jsm/loaders/GLTFLoader.js';
+const host=document.getElementById('canvas'), status=document.getElementById('status'), err=document.getElementById('error');
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x0b1119);
+const camera=new THREE.PerspectiveCamera(36,1,0.01,1e7);camera.position.set(220,170,220);
+let renderer;try{renderer=new THREE.WebGLRenderer({antialias:true,alpha:false,powerPreference:'high-performance'});}catch(e){status.textContent='WebGL unavailable';err.style.display='block';err.textContent='Three.js needs a working WebGL graphics driver: '+String(e?.message||e);throw e;}renderer.setPixelRatio(Math.min(devicePixelRatio||1,1.75));renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;host.appendChild(renderer.domElement);
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.dampingFactor=.075;controls.screenSpacePanning=true;
+scene.add(new THREE.HemisphereLight(0xe8f4ff,0x526173,1.65));const key=new THREE.DirectionalLight(0xffffff,2.0);key.position.set(1.4,2.1,2.4);scene.add(key);const fill=new THREE.DirectionalLight(0xc4dcff,.75);fill.position.set(-3,.6,-2);scene.add(fill);const rim=new THREE.DirectionalLight(0xffffff,1.1);rim.position.set(0,-2,-3);scene.add(rim);
+const root=new THREE.Group();scene.add(root);const loader=new GLTFLoader();const objects=new Map(),pendingStyles=new Map(),pendingVisibility=new Map(),modelItems=new Map();let wire=false,loadGeneration=0,opacityTarget=null;
+const opacityPanel=document.getElementById('opacityPanel'),opacityTitle=document.getElementById('opacityTitle'),opacitySlider=document.getElementById('opacitySlider'),opacityValue=document.getElementById('opacityValue');
+function setOpacity(id,value){const alpha=Math.max(.1,Math.min(1,Number(value)||.1)),item=modelItems.get(String(id));if(!item)return;const style=pendingStyles.get(String(id))||{};pendingStyles.set(String(id),{color:style.color||item.color,opacity:alpha});item.opacity=alpha;const obj=objects.get(String(id));if(obj)obj.traverse(o=>{if(!o.isMesh||!o.material)return;const materials=Array.isArray(o.material)?o.material:[o.material];for(const material of materials){material.opacity=alpha;material.transparent=alpha<.999;material.depthWrite=alpha>=.999;material.needsUpdate=true;}});opacityValue.textContent=`${Math.round(alpha*100)}%`;}
+opacitySlider.addEventListener('input',()=>{if(opacityTarget!==null)setOpacity(opacityTarget,Number(opacitySlider.value)/100);});
+document.addEventListener('pointerdown',e=>{if(!opacityPanel.contains(e.target))opacityPanel.style.display='none';});
+const marker=new THREE.Mesh(new THREE.SphereGeometry(1.7,20,16),new THREE.MeshBasicMaterial({color:0xfff071,depthTest:false}));marker.visible=false;marker.renderOrder=999;scene.add(marker);
+function reportError(e){err.style.display='block';err.textContent=String(e?.message||e);status.textContent='Renderer error';}
+function fit(obj){const box=new THREE.Box3();if(obj===root){box.makeEmpty();for(const segment of objects.values())if(segment.visible)box.expandByObject(segment);}else box.setFromObject(obj);if(box.isEmpty())return;const size=box.getSize(new THREE.Vector3()),center=box.getCenter(new THREE.Vector3()),d=Math.max(size.x,size.y,size.z,1);camera.position.copy(center).add(new THREE.Vector3(d*1.65,d*1.15,d*1.65));camera.near=Math.max(d/10000,.01);camera.far=d*100;camera.updateProjectionMatrix();controls.target.copy(center);controls.update();}
+function disposeObject(obj){obj.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){for(const m of (Array.isArray(o.material)?o.material:[o.material]))m.dispose();}});}
+function smoothSurfaceGeometry(geometry){
+ const position=geometry.attributes.position,index=geometry.index;
+ if(!position||position.count>300000)return geometry;
+ const vertexGroups=new Int32Array(position.count),groupByPosition=new Map(),groups=[];
+ for(let i=0;i<position.count;i++){
+  const x=Math.round(position.getX(i)*10000),y=Math.round(position.getY(i)*10000),z=Math.round(position.getZ(i)*10000),key=`${x},${y},${z}`;
+  let group=groupByPosition.get(key);
+  if(group===undefined){group=groups.length;groupByPosition.set(key,group);groups.push(i);}
+  vertexGroups[i]=group;
+ }
+ const neighbors=Array.from({length:groups.length},()=>new Set());
+ const triangles=index?index.array:null;
+ const triangleCount=triangles?triangles.length:position.count;
+ if(triangleCount%3!==0)return geometry;
+ for(let i=0;i+2<triangleCount;i+=3){
+  const a=vertexGroups[triangles?triangles[i]:i],b=vertexGroups[triangles?triangles[i+1]:i+1],c=vertexGroups[triangles?triangles[i+2]:i+2];
+  neighbors[a].add(b);neighbors[a].add(c);neighbors[b].add(a);neighbors[b].add(c);neighbors[c].add(a);neighbors[c].add(b);
+ }
+ let current=new Float32Array(groups.length*3),next=new Float32Array(current.length);
+ for(let i=0;i<groups.length;i++){
+  const source=groups[i];current[3*i]=position.getX(source);current[3*i+1]=position.getY(source);current[3*i+2]=position.getZ(source);
+ }
+ const pass=weight=>{
+  for(let i=0;i<neighbors.length;i++){
+   const adjacent=neighbors[i];
+   if(!adjacent.size){next[3*i]=current[3*i];next[3*i+1]=current[3*i+1];next[3*i+2]=current[3*i+2];continue;}
+   let x=0,y=0,z=0;
+   for(const j of adjacent){x+=current[3*j];y+=current[3*j+1];z+=current[3*j+2];}
+   const scale=1/adjacent.size;
+   next[3*i]=current[3*i]+weight*(x*scale-current[3*i]);
+   next[3*i+1]=current[3*i+1]+weight*(y*scale-current[3*i+1]);
+   next[3*i+2]=current[3*i+2]+weight*(z*scale-current[3*i+2]);
+  }
+  [current,next]=[next,current];
+ };
+ for(let i=0;i<20;i++){pass(.5);pass(-.53);}
+ for(let i=0;i<position.count;i++){
+  const group=vertexGroups[i];position.setXYZ(i,current[3*group],current[3*group+1],current[3*group+2]);
+ }
+ position.needsUpdate=true;geometry.computeVertexNormals();geometry.computeBoundingBox();geometry.computeBoundingSphere();
+ return geometry;
+}
+function surfaceMaterial(color,grainOrigin,opacity=1){
+ const alpha=Math.max(.1,Math.min(1,Number(opacity)||1));
+ const material=new THREE.MeshStandardMaterial({color:new THREE.Color(color||'#d88770'),roughness:.72,metalness:0,transparent:alpha<.999,opacity:alpha,depthWrite:alpha>=.999,side:THREE.FrontSide});
+ material.onBeforeCompile=shader=>{
+  shader.uniforms.medviewGrainOrigin={value:grainOrigin.clone()};
+  shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nvarying vec3 vMedViewGrainPosition;');
+  shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvMedViewGrainPosition=transformed;');
+  shader.fragmentShader=shader.fragmentShader.replace('#include <common>',`#include <common>
+varying vec3 vMedViewGrainPosition;
+uniform vec3 medviewGrainOrigin;
+float medviewHash3(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453123);}
+float medviewNoise3(vec3 p){
+ vec3 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);
+ return mix(mix(mix(medviewHash3(i),medviewHash3(i+vec3(1,0,0)),f.x),mix(medviewHash3(i+vec3(0,1,0)),medviewHash3(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(medviewHash3(i+vec3(0,0,1)),medviewHash3(i+vec3(1,0,1)),f.x),mix(medviewHash3(i+vec3(0,1,1)),medviewHash3(i+vec3(1,1,1)),f.x),f.y),f.z);
+}`);
+  shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+float medviewGrain=0.7*medviewNoise3((vMedViewGrainPosition-medviewGrainOrigin)*1.6)+0.3*medviewNoise3((vMedViewGrainPosition-medviewGrainOrigin)*5.5);
+diffuseColor.rgb*=0.84+0.32*medviewGrain;`);
+  shader.fragmentShader=shader.fragmentShader.replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
+roughnessFactor=clamp(roughnessFactor+(medviewGrain-0.5)*0.20,0.42,0.98);`);
+ };
+ material.customProgramCacheKey=()=> 'medview-organ-grain-v1';
+ return material;
+}
+window.medviewLoadModels=(models)=>{
+ const generation=++loadGeneration;
+ for(const old of objects.values()){root.remove(old);disposeObject(old);}objects.clear();modelItems.clear();opacityPanel.style.display='none';
+ for(const item of models)modelItems.set(String(item.id),item);
+ status.textContent=`Loading ${models.length} surface${models.length===1?'':'s'}…`;err.style.display='none';
+ if(!models.length){status.textContent='No segments loaded';return;}
+ let remaining=models.length;
+ for(const item of models){
+  loader.load(item.url,g=>{
+   if(generation!==loadGeneration){disposeObject(g.scene);return;}
+   const old=objects.get(item.id);if(old){root.remove(old);disposeObject(old);}
+   const segmentId=String(item.id),style=pendingStyles.get(segmentId);
+   const obj=g.scene;obj.userData.medviewSegmentId=segmentId;obj.visible=pendingVisibility.has(segmentId)?pendingVisibility.get(segmentId):item.visible!==false;
+   obj.traverse(o=>{if(!o.isMesh)return;o.geometry=smoothSurfaceGeometry(o.geometry);o.geometry.computeBoundingBox();const grainOrigin=o.geometry.boundingBox?.getCenter(new THREE.Vector3())||new THREE.Vector3();o.material=surfaceMaterial(style?.color||item.color,grainOrigin,style?.opacity??item.opacity??1);o.castShadow=false;o.receiveShadow=false;});
+   root.add(obj);objects.set(String(item.id),obj);remaining--;
+   if(remaining===0){fit(root);status.textContent=`${objects.size} segment surface${objects.size===1?'':'s'} loaded`;}
+  },undefined,reportError);
+ }
+};
+window.medviewLoadModel=(url,color='#d88770')=>window.medviewLoadModels([{url,color,id:'default',name:'Active segment'}]);
+window.medviewSetVisible=(id,visible)=>{const key=String(id);pendingVisibility.set(key,!!visible);const obj=objects.get(key);if(obj)obj.visible=!!visible;};
+window.medviewSetStyle=(id,color,opacity)=>{
+ const key=String(id),alpha=Math.max(.1,Math.min(1,Number(opacity)||1));pendingStyles.set(key,{color,opacity:alpha});const obj=objects.get(key);if(!obj)return;
+ obj.traverse(o=>{if(!o.isMesh||!o.material)return;const materials=Array.isArray(o.material)?o.material:[o.material];for(const material of materials){material.color.set(color);material.opacity=alpha;material.transparent=alpha<.999;material.depthWrite=alpha>=.999;material.needsUpdate=true;}});
+};
+window.medviewSetCrosshair=(x,y,z,lps)=>{marker.position.set(Number(x),Number(y),Number(z));marker.visible=true;};
+document.getElementById('reset').onclick=()=>fit(root);document.getElementById('wire').onclick=e=>{wire=!wire;e.currentTarget.textContent=wire?'Solid surface':'Wireframe';root.traverse(o=>{if(o.isMesh)o.material.wireframe=wire;});};
+const ray=new THREE.Raycaster(),ptr=new THREE.Vector2();
+function segmentAtPointer(e){const r=renderer.domElement.getBoundingClientRect();ptr.set((e.clientX-r.left)/r.width*2-1,-((e.clientY-r.top)/r.height*2-1));ray.setFromCamera(ptr,camera);const hit=ray.intersectObject(root,true)[0];if(!hit)return null;let node=hit.object;while(node&&node!==root&&!node.userData.medviewSegmentId)node=node.parent;const id=node?.userData?.medviewSegmentId;return id?{id:String(id),hit}:null;}
+renderer.domElement.addEventListener('contextmenu',e=>{
+ e.preventDefault();const picked=segmentAtPointer(e);if(!picked){opacityPanel.style.display='none';return;}opacityTarget=picked.id;const item=modelItems.get(opacityTarget);const style=pendingStyles.get(opacityTarget)||{};const alpha=Number(style.opacity??item?.opacity??1);opacityTitle.textContent=`${item?.name||opacityTarget} · transparency`;opacitySlider.value=String(Math.round(Math.max(.1,Math.min(1,alpha))*100));opacityValue.textContent=`${opacitySlider.value}%`;const bounds=document.getElementById('root').getBoundingClientRect();opacityPanel.style.left=`${Math.max(8,Math.min(e.clientX-bounds.left,bounds.width-253))}px`;opacityPanel.style.top=`${Math.max(8,Math.min(e.clientY-bounds.top,bounds.height-92))}px`;opacityPanel.style.display='block';
+});
+renderer.domElement.addEventListener('pointerup',e=>{
+ if(e.button!==0)return;const r=renderer.domElement.getBoundingClientRect();
+ ptr.set((e.clientX-r.left)/r.width*2-1,-((e.clientY-r.top)/r.height*2-1));ray.setFromCamera(ptr,camera);
+ const hit=ray.intersectObject(root,true)[0];if(!hit||!window.medviewBridge)return;
+ let node=hit.object;while(node&&node!==root&&!node.userData.medviewSegmentId)node=node.parent;
+ const id=node?.userData?.medviewSegmentId;if(id)window.medviewBridge.reportSegmentPicked(String(id));
+ const p=hit.point;window.medviewBridge.reportPointPickedLPS(p.x,-p.z,p.y);
+});
+renderer.domElement.addEventListener('dblclick',()=>{if(window.medviewBridge)window.medviewBridge.requestToggleMaximize();});
+if(window.qt&&window.QWebChannel){new QWebChannel(qt.webChannelTransport,ch=>{window.medviewBridge=ch.objects.medviewBridge;status.textContent='Renderer ready';});}else{status.textContent='Renderer ready · MPR bridge unavailable';}
+function resize(){const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}new ResizeObserver(resize).observe(host);resize();function animate(){requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);}animate();
+</script></body></html>

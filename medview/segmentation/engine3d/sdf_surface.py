@@ -6,6 +6,7 @@ missing anatomy, and numerical comparisons are not clinical validation.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import math
 import time
 from typing import Callable
 import numpy as np
@@ -28,9 +29,27 @@ class SDFProfile:
 
 PROFILES = {
     'preview': SDFProfile('preview', 0.2),
-    'high_quality': SDFProfile('high_quality', 0.5, mesh_iterations=8),
-    'ultra_quality': SDFProfile('ultra_quality', 0.7, mesh_iterations=12),
+    'high_quality': SDFProfile('high_quality', 1.0, max_upsampling_factor=7.0, mesh_iterations=12),
+    'ultra_quality': SDFProfile('ultra_quality', 1.2, max_upsampling_factor=8.0, mesh_iterations=14),
 }
+
+
+def adaptive_smoothing_sigma_mm(mask_zyx, grid, *, max_sigma_mm=1.0, min_sigma_mm=0.4):
+    """Choose physical smoothing from mask volume, bounded for display use.
+
+    This volume-equivalent diameter heuristic grants large organs enough
+    smoothing to suppress voxel-scale steps while reducing blur for small
+    structures. It is not an anatomical feature-size estimator.
+    """
+    mask=np.asarray(mask_zyx)
+    if mask.ndim != 3 or tuple(mask.shape) != tuple(grid.shape_zyx):
+        raise ValueError('Mask shape must match grid for adaptive smoothing')
+    count=int(np.count_nonzero(mask))
+    if count<=0:
+        raise ValueError('Cannot estimate smoothing for an empty mask')
+    volume=count*float(grid.voxel_volume_mm3)
+    diameter=2.0*(3.0*volume/(4.0*math.pi))**(1.0/3.0)
+    return float(min(float(max_sigma_mm),max(float(min_sigma_mm),0.1*diameter)))
 
 
 @dataclass(slots=True)
@@ -125,8 +144,8 @@ def _sample_reference_grid(field, reference_grid: PatientGrid, shape, *, progres
         slab_offset = shift + matrix @ np.array([start, 0, 0], dtype=float)
         sampled = ndimage.affine_transform(field.values_zyx, matrix, offset=slab_offset,
             output_shape=(stop-start, int(shape[1]), int(shape[2])), order=1,
-            mode='constant', cval=-1.0, prefilter=False)
-        sampled_mask[start:stop] = sampled >= 0
+            mode='constant', cval=1.0, prefilter=False)
+        sampled_mask[start:stop] = sampled <= 0
         if progress:
             progress()
     return sampled_mask
@@ -211,6 +230,7 @@ def reconstruct_sdf_surface(mask_zyx: np.ndarray, grid: PatientGrid, *,
     # The target grid is orthogonal even for sheared input. Do not silently
     # approximate the physical distance metric using shear column lengths.
     spacing=requested_spacing
+    native_grid_sdf=False
     # Adapt only an automatically chosen spacing. Explicit user overrides fail
     # rather than silently changing their requested resolution.
     for attempt in range(50):
@@ -219,7 +239,30 @@ def reconstruct_sdf_surface(mask_zyx: np.ndarray, grid: PatientGrid, *,
             pad=max(2,int(np.ceil(4*profile.sigma_mm/spacing))+2)
             padded_voxels=int(np.prod(np.asarray(target.shape_zyx,dtype=object)+2*pad))
             if cuda_compute is None:
-                estimated=padded_voxels*64
+                # CPU path builds the physical EDT on the cropped native grid,
+                # then linearly samples that scalar field onto the isotropic
+                # surface grid. The EDT implementation computes inside/outside
+                # sequentially; budget 32 bytes/native voxel plus 12 bytes/target
+                # voxel for the output and interpolation workspace. Do not
+                # pretend an isotropic binary-mask EDT is required as well.
+                if np.allclose(crop_grid.direction_xyz.T @ crop_grid.direction_xyz,np.eye(3),atol=1e-6,rtol=0):
+                    source_padding=np.maximum(2,np.ceil(4*profile.sigma_mm/np.asarray(crop_grid.spacing_xyz[::-1])).astype(np.int64)+2)
+                    source_padded=np.asarray(crop.shape,dtype=np.int64)+2*source_padding
+                    source_estimated=int(np.prod(source_padded,dtype=object))*32
+                    native_estimated=source_estimated+int(np.prod(target.shape_zyx,dtype=object))*12
+                    if native_estimated<=max_working_bytes:
+                        estimated=native_estimated
+                        native_grid_sdf=True
+                    else:
+                        # If the native-grid EDT cannot fit the caller's budget,
+                        # preserve the bounded legacy isotropic EDT fallback.
+                        estimated=padded_voxels*64
+                        native_grid_sdf=False
+                else:
+                    # Sheared inputs cannot use an axis-spacing EDT; retain the
+                    # established orthogonal-grid binary-resampling route.
+                    estimated=padded_voxels*64
+                    native_grid_sdf=False
                 if estimated > max_working_bytes:
                     raise ValueError('SDF working-memory estimate exceeds the configured limit')
             else:
@@ -233,14 +276,38 @@ def reconstruct_sdf_surface(mask_zyx: np.ndarray, grid: PatientGrid, *,
             spacing *= 1.15
     else:
         raise ValueError('Could not find an isotropic grid within the configured memory limits')
-    sampled=resample_binary_mask(crop,crop_grid,target)
-    if not np.any(sampled) or np.all(sampled):
-        raise ValueError('Resampling produced an empty or full target; use a finer target spacing')
     stage(3,'Computing physical signed distance field')
-    if cuda_compute is None:
-        field=build_signed_distance_field(sampled,target,sigma_mm=profile.sigma_mm,max_working_bytes=max_working_bytes)
+    if cuda_compute is None and native_grid_sdf:
+        # Important: calculate signed distances on the original physical grid
+        # BEFORE isotropic resampling. Binary nearest-neighbour upsampling makes
+        # voxel stair-steps part of the field and is the source of the layered
+        # appearance. Interpolate the continuous distance field instead.
+        native_field=build_signed_distance_field(crop,crop_grid,
+            sigma_mm=profile.sigma_mm,max_working_bytes=max_working_bytes)
+        source_basis=np.asarray(native_field.grid.basis_xyz,dtype=np.float64)
+        inverse=np.linalg.inv(source_basis)
+        matrix_xyz=inverse @ np.asarray(target.basis_xyz,dtype=np.float64)
+        offset_xyz=inverse @ (np.asarray(target.origin_xyz,dtype=np.float64)-np.asarray(native_field.grid.origin_xyz,dtype=np.float64))
+        permutation=np.asarray([[0,0,1],[0,1,0],[1,0,0]],dtype=np.float64)
+        matrix_zyx=permutation @ matrix_xyz @ permutation
+        offset_zyx=permutation @ offset_xyz
+        sampled_values=ndimage.affine_transform(
+            native_field.values_zyx,matrix_zyx,offset=offset_zyx,
+            output_shape=target.shape_zyx,output=np.float32,order=1,
+            mode='constant',cval=float(max(grid.spacing_xyz)*4),prefilter=False)
+        if not (float(sampled_values.min())<0<float(sampled_values.max())):
+            raise ValueError('Interpolated signed-distance field has no zero crossing; use a finer target spacing')
+        field=type(native_field)(sampled_values,target,(0,0,0),profile.sigma_mm,
+            int(native_field.estimated_peak_bytes)+int(sampled_values.size)*12)
+        del native_field
     else:
-        field=cuda_compute.signed_distance(sampled,target,profile.sigma_mm,max_host_bytes=max_working_bytes)
+        sampled=resample_binary_mask(crop,crop_grid,target)
+        if not np.any(sampled) or np.all(sampled):
+            raise ValueError('Resampling produced an empty or full target; use a finer target spacing')
+        if cuda_compute is None:
+            field=build_signed_distance_field(sampled,target,sigma_mm=profile.sigma_mm,max_working_bytes=max_working_bytes)
+        else:
+            field=cuda_compute.signed_distance(sampled,target,profile.sigma_mm,max_host_bytes=max_working_bytes)
     stage(4,'Extracting zero-level surface')
     surface=_extract(field.values_zyx,field.grid,0.0)
     if profile.mesh_iterations:
@@ -256,7 +323,7 @@ def reconstruct_sdf_surface(mask_zyx: np.ndarray, grid: PatientGrid, *,
     total=int(np.count_nonzero(reconstructed))+int(np.count_nonzero(expected))
     # Labelling a large source crop requires a full int32 array per pass.
     # Do not allocate it unboundedly; topology QA remains explicitly incomplete.
-    component_qa_available = cuda_compute is not None or expected.size <= min(8_000_000, max_working_bytes // 4)
+    component_qa_available = cuda_compute is not None or expected.size <= min(12_000_000, max_working_bytes // 4)
     if cuda_compute is not None:
         stage(5,'Counting all source-grid components on CUDA')
         original_components,reconstructed_components=cuda_compute.component_counts(expected,reconstructed,
@@ -291,7 +358,7 @@ def reconstruct_sdf_surface(mask_zyx: np.ndarray, grid: PatientGrid, *,
         'source_spacing_xyz_mm':list(grid.spacing_xyz),'target_spacing_xyz_mm':list(target.spacing_xyz),
         'source_origin_lps_mm':list(grid.origin_xyz),'source_basis_xyz_mm':grid.basis_xyz.tolist(),
         'target_origin_lps_mm':list(target.origin_xyz),'target_basis_xyz_mm':target.basis_xyz.tolist(),
-        'coordinate_system':'LPS mm','source_voxel_count':foreground,
+        'coordinate_system':'LPS mm','field_resampling_method':('native physical EDT sampled trilinearly onto isotropic grid' if native_grid_sdf else ('CUDA isotropic-mask EDT' if cuda_compute is not None else 'bounded isotropic-mask EDT fallback')),'source_voxel_count':foreground,
         'source_mask_volume_mm3':source_volume,
         'source_boundary_faces':boundary,'estimated_sdf_peak_bytes':field.estimated_peak_bytes,
         'reference_crop_voxels':int(crop.size),'reference_axis_transitions':transitions,

@@ -1,0 +1,550 @@
+ORGAN ANALYSIS & 3D VISUALIZATION MODULE
+Technical Implementation Prompt and Development Guide
+For a PySide6 DICOM Viewer with a separate local MONAI AI service
+
+======================================================================
+1. PROJECT OBJECTIVE
+======================================================================
+
+Implement an advanced Organ Analysis and 3D Visualization module within
+the existing PySide6 DICOM Viewer.
+
+The module should allow users to select individual anatomical organs
+from CT/MRI examinations, isolate and reconstruct them in 3D, identify
+and visualize associated lesions or tumours, and interactively explore
+the anatomy using synchronized Multiplanar Reconstruction (MPR).
+
+The system must integrate with the existing local MONAI AI service.
+
+The objective is to provide functionality comparable to advanced
+radiology workstations, with emphasis on anatomical visualization,
+lesion localization, segmentation, quantitative measurements and
+clinical review.
+
+======================================================================
+2. CORE FUNCTIONAL REQUIREMENTS
+======================================================================
+
+Implement three principal operating modes.
+
+A. ANATOMICAL MODE
+
+Allow users to:
+- Select individual anatomical structures.
+- Retrieve corresponding segmentation masks.
+- Isolate selected organs from the original CT/MRI volume.
+- Hide or display surrounding anatomical structures.
+- Display organs in their original anatomical positions.
+- Display isolated organs against a neutral background.
+- Adjust organ transparency, colour and visibility.
+- Rotate, pan and zoom 3D reconstructions.
+- Display multiple anatomical structures simultaneously.
+
+Initial supported structures:
+
+Abdominal anatomy:
+- Liver
+- Spleen
+- Pancreas
+- Right and left kidneys
+- Adrenal glands
+- Gallbladder
+- Urinary bladder
+- Aorta
+- Inferior vena cava
+
+Thoracic anatomy:
+- Right and left lungs
+- Heart
+- Trachea
+- Main bronchi
+- Thoracic aorta
+- Pulmonary arteries
+
+Other anatomy:
+- Brain
+- Vertebral column
+- Pelvic bones
+- Major anatomical vessels
+
+Use MONAI-compatible segmentation workflows and TotalSegmentator
+where appropriate.
+
+B. PATHOLOGY MODE
+
+Implement lesion detection and segmentation as a separate workflow
+from anatomical organ segmentation.
+
+Requirements:
+1. Identify suspicious lesions within selected organs.
+2. Generate independent lesion segmentation masks.
+3. Display lesions as overlays on original CT/MRI slices.
+4. Generate 3D lesion surface reconstructions.
+5. Assign unique identifiers to individual lesions.
+6. Allow manual correction of AI-generated lesion masks.
+7. Allow radiologist/user confirmation of suspected lesions.
+8. Distinguish AI-generated findings from manually confirmed findings.
+
+Each lesion should have a record containing:
+- Lesion ID
+- Associated organ
+- Anatomical location
+- Maximum diameter
+- Anteroposterior diameter
+- Transverse diameter
+- Craniocaudal diameter
+- Estimated volume in cm3
+- Segmentation confidence, where available
+- Detection method
+- Review status
+
+Important: Do not assume TotalSegmentator provides comprehensive
+tumour detection. Integrate pathology-specific models separately.
+Support manual annotation when automated lesion detection is
+unavailable.
+
+C. SURGICAL PLANNING MODE
+
+Provide advanced anatomical exploration features:
+- Display lesions in relation to neighbouring structures.
+- Visualize major vessels and ducts.
+- Measure lesion-to-vessel distances.
+- Display organ boundaries and lesion margins.
+- Explore possible anatomical resection regions.
+- Support transparent and semi-transparent anatomical surfaces.
+- Allow interactive clipping and sectional visualization.
+
+Do not automatically generate treatment recommendations or infer
+surgical resectability.
+
+======================================================================
+3. SYNCHRONIZED MULTIPLANAR RECONSTRUCTION
+======================================================================
+
+Implement a four-viewport visualization interface:
+
+1. Axial MPR.
+2. Coronal MPR.
+3. Sagittal MPR.
+4. Interactive 3D organ reconstruction.
+
+All four viewports must share the same patient physical coordinate
+system.
+
+Required functionality:
+- Synchronized crosshairs.
+- Linked cursor positions.
+- Interactive slice navigation.
+- Scroll-wheel slice navigation.
+- Adjustable window width and window level.
+- Zoom and pan.
+- Cross-reference lines.
+- Oblique MPR.
+- Adjustable reconstruction plane orientation.
+- Lesion overlays in all three orthogonal planes.
+- Selected-organ overlays.
+- Independent visibility controls for organs and lesions.
+
+When a lesion is selected in the 3D viewport, automatically position
+all three MPR viewports at the corresponding anatomical location.
+
+When the user clicks a lesion in an MPR viewport, highlight the
+corresponding lesion in the 3D viewport.
+
+Ensure synchronization uses physical coordinates rather than assuming
+identical voxel indices across different image orientations.
+
+======================================================================
+4. ORGAN ISOLATION AND 3D RECONSTRUCTION
+======================================================================
+
+Implement an organ isolation pipeline.
+
+Processing workflow:
+1. Load the DICOM series.
+2. Reconstruct a 3D image volume.
+3. Preserve image origin, spacing and direction cosines.
+4. Obtain the anatomical segmentation mask.
+5. Extract the selected organ.
+6. Generate a 3D surface using Marching Cubes or an equivalent method.
+7. Apply appropriate smoothing while preserving anatomical boundaries.
+8. Generate a renderable surface mesh.
+9. Display the mesh in the VTK viewport.
+
+Additional functionality:
+- Surface smoothing controls.
+- Mesh transparency.
+- Surface opacity.
+- Colour customization.
+- Anatomical clipping.
+- Mesh visibility.
+- Background customization.
+- Surface quality controls.
+- Reset camera.
+- Save/export reconstructed organ meshes.
+
+Avoid excessive smoothing that alters lesion boundaries or anatomical
+dimensions.
+
+======================================================================
+5. LESION VISUALIZATION
+======================================================================
+
+Implement a dedicated lesion visualization layer.
+
+Each lesion must have its own independent segmentation mask and 3D
+representation.
+
+Suggested visualization scheme:
+- Selected organ: Orange.
+- Lesion 1: Red.
+- Lesion 2: Yellow.
+- Major arteries: Red.
+- Major veins: Blue.
+- Biliary structures: Green.
+- Surrounding anatomy: Semi-transparent grey.
+
+Colours should be configurable.
+
+Features:
+- Toggle lesion visibility.
+- Select individual lesions.
+- Highlight selected lesions.
+- Display lesion measurements.
+- Show lesion boundaries in MPR.
+- Display lesion surface meshes in 3D.
+- Toggle organ transparency.
+- Hide surrounding structures.
+- Display all lesions simultaneously.
+- Export lesion measurements and segmentation results.
+
+Allow users to distinguish between detected, segmented, manually
+edited and confirmed lesions.
+
+======================================================================
+6. QUANTITATIVE MEASUREMENTS
+======================================================================
+
+Implement physical measurement functionality.
+
+Calculate:
+- Maximum lesion diameter.
+- Three orthogonal lesion dimensions.
+- Segmented lesion volume.
+- Organ volume.
+- Distance between lesions.
+- Distance from selected anatomical landmarks.
+- Distance from major vessels.
+
+Use physical voxel spacing when calculating all measurements.
+
+For voxel-based volume:
+
+Lesion volume = Number of lesion voxels x Physical voxel volume.
+
+Convert the result to cubic centimetres.
+
+Ensure measurements remain correct when image orientation, voxel
+spacing or slice thickness varies.
+
+======================================================================
+7. USER INTERFACE DESIGN
+======================================================================
+
+Create a dedicated Organ Analysis workspace integrated into the
+existing PySide6 application.
+
+Recommended layout:
+
+LEFT SIDEBAR:
+- Anatomical structure tree.
+- Organ selection.
+- Segmentation status.
+- Lesion list.
+- Visibility controls.
+- Colour controls.
+
+CENTRAL WORKSPACE:
+- Axial MPR.
+- Coronal MPR.
+- Sagittal MPR.
+- Interactive 3D reconstruction.
+
+RIGHT SIDEBAR:
+- Selected organ information.
+- Lesion details.
+- Quantitative measurements.
+- Segmentation properties.
+- Visualization settings.
+- AI processing status.
+
+BOTTOM PANEL:
+- Processing progress.
+- Segmentation logs.
+- AI inference status.
+- Measurement results.
+- Warnings and errors.
+
+Use a professional radiology workstation appearance.
+
+Maintain a clean light-theme interface with restrained colours,
+clear typography and efficient clinical workflows.
+
+Do not compromise the existing DICOM viewer's interface or
+functionality.
+
+======================================================================
+8. TECHNICAL STACK
+======================================================================
+
+Component                  Recommended technology
+---------------------------------------------------------------
+Desktop interface          PySide6
+DICOM handling             pydicom
+Image volume reconstruction SimpleITK
+Numerical processing       NumPy
+Medical image processing   SimpleITK / SciPy
+AI inference               MONAI
+Anatomical segmentation    TotalSegmentator
+3D visualization           VTK
+Qt/VTK integration         QVTKRenderWindowInteractor
+Surface reconstruction     VTK Marching Cubes
+Image resampling           SimpleITK / VTK
+Data exchange              JSON / NIfTI / NRRD as appropriate
+
+Keep AI inference in the existing separate local MONAI service.
+
+Do not move computationally intensive segmentation or inference
+into the PySide6 UI thread.
+
+======================================================================
+9. SPATIAL COORDINATE MANAGEMENT
+======================================================================
+
+This is a critical architectural requirement.
+
+Establish a centralized spatial geometry manager.
+
+It must preserve:
+- Image origin.
+- Voxel spacing.
+- Direction cosines.
+- Image orientation.
+- Patient coordinate system.
+- Physical coordinates.
+- Slice positions.
+
+Support conversion between:
+- Voxel coordinates (I, J, K).
+- Physical patient coordinates.
+- VTK world coordinates.
+- MPR display coordinates.
+
+Use DICOM patient coordinates consistently and explicitly manage
+LPS/RAS coordinate conversions where required.
+
+All segmentation masks and reconstructed meshes must remain
+spatially registered to the source examination.
+
+Do not assume image array order automatically corresponds to
+anatomical orientation.
+
+Validate image geometry after every resampling or transformation
+operation.
+
+======================================================================
+10. AI SERVICE INTEGRATION
+======================================================================
+
+Integrate the module with the existing local MONAI AI service.
+
+Suggested service operations:
+- SEGMENT_ORGAN
+- DETECT_LESIONS
+- SEGMENT_LESION
+- GENERATE_ORGAN_MESH
+- GENERATE_LESION_MESH
+- CALCULATE_ORGAN_VOLUME
+- CALCULATE_LESION_VOLUME
+
+The desktop application should submit jobs asynchronously and receive:
+- Job identifier.
+- Processing status.
+- Segmentation output location.
+- Model information.
+- Inference metadata.
+- Error information.
+
+Support cancellation where technically possible.
+
+The UI must remain responsive throughout inference.
+
+Allow users to review AI outputs before accepting them into the
+examination.
+
+======================================================================
+11. DATA MANAGEMENT AND EXPORT
+======================================================================
+
+Support:
+- Saving segmentation masks.
+- Saving organ surface meshes.
+- Saving lesion surface meshes.
+- Saving lesion measurement records.
+- Exporting measurements as CSV or JSON.
+- Exporting 3D models in STL, OBJ or PLY.
+- Saving derived segmentation objects in DICOM SEG where supported.
+- Maintaining links between derived objects and source DICOM series.
+
+Preserve source DICOM images without modification.
+
+Maintain provenance for all derived data, including the model used,
+processing date and manual modifications.
+
+======================================================================
+12. PERFORMANCE REQUIREMENTS
+======================================================================
+
+The module should support large CT/MRI volumes.
+
+Implement:
+- Asynchronous processing.
+- Background inference.
+- Lazy loading where appropriate.
+- Memory-conscious volume handling.
+- GPU acceleration when available.
+- Mesh caching.
+- Segmentation caching.
+- Efficient VTK rendering.
+- Progressive visualization where appropriate.
+
+Avoid unnecessary reconstruction of 3D surfaces when only
+visualization settings change.
+
+Support graceful operation when GPU acceleration is unavailable.
+
+======================================================================
+13. VALIDATION AND QUALITY ASSURANCE
+======================================================================
+
+Before considering the module complete, verify:
+
+1. Correct DICOM volume reconstruction.
+2. Correct patient orientation.
+3. Correct physical voxel spacing.
+4. Accurate organ isolation.
+5. Correct lesion positioning.
+6. Synchronized MPR and 3D coordinates.
+7. Accurate physical measurements.
+8. Correct mesh-to-image registration.
+9. Stable performance with large studies.
+10. Reliable saving and reloading of segmentation results.
+
+Use synthetic volumes with known geometry and measurements to test
+coordinate transformations and volumetry.
+
+Include validation using CT/MRI datasets with expert-reviewed
+segmentation annotations.
+
+AI-generated findings must be clearly labelled as unverified until
+reviewed.
+
+======================================================================
+14. IMPLEMENTATION PHASES
+======================================================================
+
+Develop incrementally.
+
+PHASE 1: Spatial foundation
+- DICOM volume reconstruction.
+- Coordinate management.
+- Voxel spacing validation.
+- MPR synchronization.
+
+PHASE 2: Anatomical segmentation
+- MONAI service integration.
+- TotalSegmentator integration.
+- Organ selection.
+- Organ isolation.
+
+PHASE 3: 3D visualization
+- VTK integration.
+- Surface reconstruction.
+- Mesh interaction.
+- Anatomical transparency.
+
+PHASE 4: Lesion analysis
+- Lesion detection integration.
+- Independent lesion segmentation.
+- 3D lesion reconstruction.
+- Lesion measurement.
+
+PHASE 5: Advanced MPR
+- Synchronized four-viewport interface.
+- Oblique MPR.
+- Cross-reference lines.
+- Lesion localization.
+
+PHASE 6: Surgical planning
+- Vascular visualization.
+- Anatomical distance measurements.
+- Clipping and sectional visualization.
+- Anatomical relationship exploration.
+
+PHASE 7: Export and validation
+- DICOM SEG support.
+- Mesh export.
+- Measurement export.
+- Regression and performance testing.
+
+======================================================================
+15. FINAL DEVELOPMENT INSTRUCTIONS
+======================================================================
+
+Before implementing anything:
+
+1. Inspect the existing project architecture.
+2. Identify existing DICOM loading, volume reconstruction, MPR and
+   MONAI integration components.
+3. Reuse existing functionality wherever possible.
+4. Avoid creating duplicate DICOM processing pipelines.
+5. Define clear interfaces between the UI, spatial geometry manager,
+   visualization layer and AI service.
+6. Implement each phase incrementally.
+7. Preserve existing functionality.
+8. Write maintainable, modular and testable code.
+9. Provide meaningful error handling.
+10. Document new classes, modules and dependencies.
+
+Do not create a superficial visual mockup in place of working
+functionality.
+
+The final result should be a functional, interactive Organ Analysis
+and 3D Visualization workstation integrated into the existing
+PySide6 DICOM viewer.
+
+Prioritize anatomical accuracy, spatial consistency, responsiveness
+and clinical reviewability.
+
+======================================================================
+16. RECOMMENDED FIRST DEVELOPMENT MILESTONE
+======================================================================
+
+Start with the liver rather than attempting all organs simultaneously.
+
+The first working demonstration should:
+
+1. Load an abdominal CT examination.
+2. Run liver segmentation.
+3. Select the liver from the anatomical structure tree.
+4. Isolate it from surrounding anatomy.
+5. Generate its 3D surface.
+6. Display synchronized axial, coronal and sagittal views.
+7. Allow the user to click anywhere on the 3D liver and locate that
+   position in all three MPR views.
+
+Once this works reliably, add lesion segmentation.
+
+This first milestone validates the spatial geometry manager,
+segmentation pipeline, 3D reconstruction and MPR synchronization
+before the project expands to more complex pathology workflows.

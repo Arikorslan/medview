@@ -1,7 +1,7 @@
 """Physical-space loading and display-only preparation for organ NIfTIs.
 
 All patient coordinates in this module are LPS millimeters, matching SimpleITK,
-DICOM, the MedView MPR geometry, and the VTK renderer. Source masks are retained
+DICOM, the MedView MPR geometry, and mesh reconstruction/export. Source masks are retained
 unchanged for clinical counts/volumetry; registration, resampling, optional
 refinement, and isotropic conversion produce separate display-only arrays.
 """
@@ -121,7 +121,7 @@ class OrganMaskData:
         smoothing_passband: float = 0.1,
         decimation: float = 0.0,
     ) -> dict[str, Any]:
-        """Build the immutable-by-convention payload consumed by VolumeViewWidget."""
+        """Build a geometry-preserving payload for mesh export and downstream processing."""
         return {
             "organ_id": self.organ_id,
             "name": self.name,

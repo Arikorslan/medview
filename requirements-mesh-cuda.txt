@@ -1,0 +1,4 @@
+# Optional NVIDIA CUDA compute backend for mesh SDF reconstruction.
+# The desktop UI can install this package using its explicit "Install CUDA 12.x support" action.
+# Requires a compatible NVIDIA driver; graphics rendering support alone does not provide CUDA.
+cupy-cuda12x[ctk]

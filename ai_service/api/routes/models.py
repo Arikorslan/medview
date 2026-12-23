@@ -12,11 +12,16 @@ router = APIRouter()
 _install_lock = Lock()
 
 
+def _model_payload(model) -> dict:
+    """Return registry metadata, including adapter and validation status."""
+    return model.to_dict()
+
+
 @router.get("/models", response_model=ModelsResponse)
 def list_models(request: Request) -> ModelsResponse:
     reg = request.app.state.registry
     reg.refresh_install_status()
-    return ModelsResponse(models=[ModelInfo(**m.to_dict()) for m in reg.list_models()])
+    return ModelsResponse(models=[ModelInfo(**_model_payload(m)) for m in reg.list_models()])
 
 
 @router.get("/models/{model_id}", response_model=ModelInfo)
@@ -25,7 +30,7 @@ def get_model(model_id: str, request: Request) -> ModelInfo:
     m = reg.get(model_id)
     if not m:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    return ModelInfo(**m.to_dict())
+    return ModelInfo(**_model_payload(m))
 
 
 @router.post("/models/{model_id}/load", response_model=ModelInfo)
@@ -35,7 +40,7 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
     if not m:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if m.input_requirements.get("medview_inference_ready") is False:
-        raise HTTPException(status_code=400, detail="This bundle is download-only: its MedView inference adapter is not implemented.")
+        raise HTTPException(status_code=400, detail="This bundle is download-only because MedView has no input/inference adapter for it yet.")
     # For now, "load" marks as ready. Real bundle preloading can be added.
     if m.bundle_id and not m.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{m.bundle_id}' is not installed.")
@@ -49,7 +54,7 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
             ),
         )
     reg.set_loaded(model_id, True)
-    return ModelInfo(**m.to_dict())
+    return ModelInfo(**_model_payload(m))
 
 
 @router.post("/models/{model_id}/unload", response_model=ModelInfo)
@@ -59,7 +64,7 @@ def unload_model(model_id: str, request: Request) -> ModelInfo:
     if not m:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     reg.set_loaded(model_id, False)
-    return ModelInfo(**m.to_dict())
+    return ModelInfo(**_model_payload(m))
 
 
 @router.post("/models/{model_id}/install", response_model=ModelInfo)
@@ -86,7 +91,7 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
         # Built-in non-bundle models are already available.
         m.installed = True
         reg.save()
-        return ModelInfo(**m.to_dict())
+        return ModelInfo(**_model_payload(m))
 
     models_dir = Path(request.app.state.config.models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +101,7 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
     with _install_lock:
         if bundle_dir.is_dir() and any(bundle_dir.iterdir()):
             m.installed = True
-            return ModelInfo(**m.to_dict())
+            return ModelInfo(**_model_payload(m))
         try:
             from monai.bundle import download  # type: ignore
         except Exception as e:
@@ -130,4 +135,4 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
         if not m or not m.installed:
             raise HTTPException(status_code=500, detail="Bundle download was not registered")
         reg.save()
-        return ModelInfo(**m.to_dict())
+        return ModelInfo(**_model_payload(m))

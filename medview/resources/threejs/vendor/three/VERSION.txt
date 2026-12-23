@@ -1,3 +1,0 @@
-three.js 0.187.0 (npm package three@0.187.0)
-MedView local adaptation: bare `three` imports in the four vendored addon modules
-are changed to relative paths so embedded Chromium does not depend on import maps.

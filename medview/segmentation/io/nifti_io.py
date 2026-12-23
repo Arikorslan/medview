@@ -107,6 +107,23 @@ def save_nifti(path: str | Path, volume_zyx: np.ndarray, *, geometry: dict | Non
         raise RuntimeError(f"Cannot save NIfTI (install SimpleITK or nibabel): {e}") from e
 
 
+def _attach_medview_sidecars(path: Path, meta: dict[str, Any]) -> None:
+    """Attach optional MedView JSON sidecars without making them mandatory."""
+    candidates = (Path(str(path) + ".summary.json"), Path(str(path) + ".json"))
+    for sidecar in candidates:
+        if not sidecar.is_file():
+            continue
+        try:
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                if "medview_export_summary" in payload and isinstance(payload.get("labels"), list):
+                    meta["medview_summary"] = payload
+                elif "geometry" in payload or "metadata" in payload:
+                    meta["sidecar"] = payload
+        except (OSError, TypeError, ValueError) as exc:
+            _LOGGER.debug("Could not read optional NIfTI sidecar %s: %s", sidecar, exc)
+
+
 def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
     """Load NIfTI as (volume_zyx, meta)."""
     path = Path(path)
@@ -129,13 +146,15 @@ def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
             "coordinate_system": "LPS",
             "physical_coordinate_system": "LPS",
         }
-        # recover medview metadata if present
+        # Recover embedded metadata and MedView export summary sidecar so label
+        # names/colors can be restored when a multi-label mask is re-imported.
         try:
             md = img.GetMetaData("medview_metadata_json")
             if md:
                 meta["medview_metadata"] = json.loads(md)
         except (RuntimeError, TypeError, ValueError) as exc:
             _LOGGER.debug("Could not read optional MedView NIfTI metadata: %s", exc)
+        _attach_medview_sidecars(path, meta)
         return arr, meta
     except Exception:
         _LOGGER.debug("SimpleITK NIfTI read failed; trying nibabel.", exc_info=True)
@@ -187,12 +206,7 @@ def load_nifti(path: str | Path) -> tuple[np.ndarray, dict[str, Any]]:
             "nifti_spatial_unit": str(spatial_unit or "unknown"),
             "spacing_zyx_mm": [float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0])],
         }
-        sidecar = Path(str(path) + ".json")
-        if sidecar.exists():
-            try:
-                meta["sidecar"] = json.loads(sidecar.read_text(encoding="utf-8"))
-            except (OSError, TypeError, ValueError) as exc:
-                _LOGGER.debug("Could not read optional NIfTI sidecar metadata: %s", exc)
+        _attach_medview_sidecars(path, meta)
         return arr.astype(np.float32), meta
     except Exception as e:
         raise RuntimeError(f"Cannot load NIfTI (install SimpleITK or nibabel): {e}") from e

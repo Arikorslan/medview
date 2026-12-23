@@ -28,8 +28,6 @@ python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -U pip
 python -m pip install -r requirements.txt
-# Optional experimental Three.js / Qt WebEngine organ preview:
-python -m pip install -r requirements-threejs.txt
 python -m pip install -U nuitka ordered-set zstandard
 ```
 
@@ -39,8 +37,6 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -U pip
 python -m pip install -r requirements.txt
-# Optional experimental Three.js / Qt WebEngine organ preview:
-python -m pip install -r requirements-threejs.txt
 python -m pip install -U nuitka ordered-set zstandard
 ```
 
@@ -50,8 +46,6 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
 python -m pip install -r requirements.txt
-# Optional experimental Three.js / Qt WebEngine organ preview:
-python -m pip install -r requirements-threejs.txt
 python -m pip install -U nuitka ordered-set zstandard
 # Nuitka on Linux may also require: patchelf ccache (distro packages)
 # Ubuntu/Debian: sudo apt-get install -y patchelf ccache
@@ -97,9 +91,9 @@ The EXE is built with:
 - PySide6 plugin enabled
 - GUI mode (no console window)
 - App icon: `medview/resources/app_icon.ico`
-- Bundled resources: `medview/resources`, `sample_data` (includes the local Three.js modules and viewer page)
+- Bundled resources: `medview/resources`, `sample_data`
 - Included packages: `medview`, `pydicom`, `numpy`, `highdicom` (and optional `pynetdicom` if installed)
-- If `requirements-threejs.txt` is installed before building, verify the packaged PySide6 WebEngine/WebChannel runtime, QtWebEngineProcess/resources and the embedded viewer's loopback asset server in the produced binary.
+- Optional NIfTI/mesh dependencies are not required for the core DICOM, MPR, or TotalSegmentator segmentation workflows.
 
 ## 4) Optional: standalone folder build (easier to debug)
 
@@ -143,8 +137,6 @@ Notes:
 - W/L, pan, zoom, measurements
 - MPR tab (axial/coronal/sagittal)
 - Segmentation tab (draw/rotate/flip, export mask)
-- If Three.js extras are installed: open **3D Slicer → Organ surfaces → Open Three.js preview · Experimental**, confirm WebChannel readiness, then verify the reported WebGL/ANGLE renderer. Do not accept software rendering as hardware validation.
-- On target Windows/NVIDIA hardware, verify WebGL renderer details identify the expected GPU before validating a real TotalSegmentator liver NIfTI and linked MPR coordinates.
 - PACS dialog opens (if `pynetdicom` installed)
 - AI service panel opens (AI service itself runs as separate Python process; see `AI_SERVICE.md`)
 

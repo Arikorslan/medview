@@ -104,7 +104,7 @@ class VolumeGeometry:
     def direction_matrix_xyz(self) -> np.ndarray:
         """Direction matrix with voxel x/y/z axes as columns.
 
-        This layout is shared by VTK and ITK: physical coordinates are
+        This layout follows the image-index convention used by ITK: physical coordinates are
         ``origin + direction_matrix_xyz @ (spacing_xyz * index_xyz)``. The
         matrix may be non-orthogonal for a gantry-tilted/sheared slice stack.
         """

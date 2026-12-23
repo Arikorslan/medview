@@ -34,7 +34,7 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
     if not model:
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model_id}")
     if model.input_requirements.get("medview_inference_ready") is False:
-        raise HTTPException(status_code=400, detail="This bundle is download-only: its MedView inference adapter is not implemented.")
+        raise HTTPException(status_code=400, detail="This bundle is download-only because MedView has no input/inference adapter for it yet.")
     if model.backend not in {"threshold", "monai_bundle", "totalsegmentator"}:
         raise HTTPException(status_code=400, detail=f"Unsupported model backend: {model.backend}")
     if model.backend == "monai_bundle" and not model.installed:

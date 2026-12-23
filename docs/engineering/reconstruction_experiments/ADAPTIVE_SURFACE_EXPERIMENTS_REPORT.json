@@ -1,0 +1,186 @@
+{
+  "field_audit": {
+    "source_shape_zyx": [
+      376,
+      512,
+      512
+    ],
+    "source_spacing_xyz_mm": [
+      0.586,
+      0.586,
+      0.8
+    ],
+    "source_origin_lps_mm": [
+      -149.707,
+      -149.707,
+      -1269.0
+    ],
+    "source_direction_xyz": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "source_voxels": 1447478,
+    "crop_shape_zyx": [
+      119,
+      221,
+      262
+    ],
+    "target_shape_zyx": [
+      151,
+      205,
+      247
+    ],
+    "target_spacing_xyz_mm": [
+      0.586,
+      0.586,
+      0.586
+    ],
+    "target_origin_lps_mm": [
+      -95.209,
+      -78.80100000000002,
+      -1058.493
+    ],
+    "sigma_mm": 0.8,
+    "native_sdf_bytes_estimate": 276194112,
+    "linear_sdf_minmax_mm": [
+      -26.386926651000977,
+      96.56087493896484
+    ],
+    "cubic_sdf_minmax_mm": [
+      -26.419565200805664,
+      96.56101989746094
+    ],
+    "cubic_nonfinite_count": 0,
+    "linear_boundary": {
+      "min_mm": 0.3786255419254303,
+      "max_mm": 96.56087493896484,
+      "zero_or_negative_samples": 0
+    },
+    "cubic_boundary": {
+      "min_mm": 0.37862467765808105,
+      "max_mm": 96.56101989746094,
+      "zero_or_negative_samples": 0
+    },
+    "cubic_sign_difference_voxels": 1144,
+    "interpolation": "linear order=1, or cubic spline order=3 with prefilter; both use identical native smoothed SDF and affine grid mapping",
+    "adaptive_selected_edges": 46518
+  },
+  "variants": {
+    "lewiner_linear": {
+      "dice": 0.9904553837325668,
+      "mean_dihedral_deg": 3.4926511029869483,
+      "rms_dihedral_deg": 5.02616843818566,
+      "p95_dihedral_deg": 10.729034693601823,
+      "edges_over_15deg_percent": 1.3169095833870759,
+      "average_symmetric_surface_distance_mm": 0.1735857535730322,
+      "hd95_symmetric_mm": 0.5305382455370242,
+      "sampled_hausdorff_max_mm": 1.7964216110958175,
+      "directed_mean_mm": [
+        0.14707905932490625,
+        0.2000924478211581
+      ],
+      "directed_p95_mm": [
+        0.3947471860767221,
+        0.5305382455370242
+      ],
+      "sampling_note": "Deterministic 50k points sampled uniformly by triangle area per mesh; nearest-triangle distances are exact at samples, HD95 and max are Monte Carlo surface estimates.",
+      "relative_volume_difference_percent": -0.17884829591734322,
+      "surface_area_mm2": 38100.85894964347,
+      "mesh_volume_mm3": 396935.34019803937,
+      "source_voxel_volume_mm3": 397646.5242304,
+      "connected_components": 1,
+      "watertight": true,
+      "euler_number": 2,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "vertices": 155062,
+      "triangles": 310120,
+      "bounds_lps_mm": [
+        [
+          -94.91716395681904,
+          -78.510414160265,
+          -1057.9372516606416
+        ],
+        [
+          47.95543845887045,
+          40.45250775537954,
+          -971.6087405385865
+        ]
+      ],
+      "glb_path": "/home/user/surface_experiments_adaptive/lewiner_linear.glb"
+    },
+    "adaptive_curvature_refine_projected": {
+      "dice": 0.9904553837325668,
+      "mean_dihedral_deg": 4.377223562803033,
+      "rms_dihedral_deg": 6.982396682734378,
+      "p95_dihedral_deg": 13.078866049707086,
+      "edges_over_15deg_percent": 3.1496492672811516,
+      "average_symmetric_surface_distance_mm": 0.17400974221425158,
+      "hd95_symmetric_mm": 0.5294487051535924,
+      "sampled_hausdorff_max_mm": 1.718924375239,
+      "directed_mean_mm": [
+        0.14778268367289027,
+        0.20023680075561293
+      ],
+      "directed_p95_mm": [
+        0.3993987724123265,
+        0.5294487051535924
+      ],
+      "sampling_note": "Deterministic 50k points sampled uniformly by triangle area per mesh; nearest-triangle distances are exact at samples, HD95 and max are Monte Carlo surface estimates.",
+      "relative_volume_difference_percent": -0.1798447001888426,
+      "surface_area_mm2": 38107.751018121606,
+      "mesh_volume_mm3": 396931.37803108647,
+      "source_voxel_volume_mm3": 397646.5242304,
+      "connected_components": 1,
+      "watertight": true,
+      "euler_number": 2,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "vertices": 201580,
+      "triangles": 403156,
+      "bounds_lps_mm": [
+        [
+          -94.91942316675421,
+          -78.51222396023846,
+          -1057.9176093492424
+        ],
+        [
+          47.96443150118363,
+          40.45334127807822,
+          -971.5687192058651
+        ]
+      ],
+      "glb_path": "/home/user/surface_experiments_adaptive/adaptive_curvature_refine_projected.glb"
+    }
+  },
+  "baseline_name": "lewiner_linear",
+  "pairwise_to_baseline": {
+    "adaptive_curvature_refine_projected": {
+      "average_symmetric_surface_distance_mm": 0.0020915068071512867,
+      "hd95_symmetric_mm": 0.007913096861805934,
+      "sampled_hausdorff_max_mm": 0.075668751993868,
+      "directed_mean_mm": [
+        0.002093250880527626,
+        0.0020897627337749473
+      ],
+      "directed_p95_mm": [
+        0.007913096861805934,
+        0.00783823195342535
+      ],
+      "sampling_note": "Deterministic 50k points sampled uniformly by triangle area per mesh; nearest-triangle distances are exact at samples, HD95 and max are Monte Carlo surface estimates."
+    }
+  }
+}

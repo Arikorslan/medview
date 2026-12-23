@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QPoint, Signal, QTimer
+from PySide6.QtCore import Qt, QPoint, QSize, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QSizePolicy, QComboBox, QSpinBox, QPushButton, QSplitter, QFrame,
@@ -825,33 +825,35 @@ class MPRWorkstation(QWidget):
         title.setStyleSheet("font-size: 14px; font-weight: 700; color: #e8f3ff;")
         tb.addWidget(title)
 
-        tb.addWidget(QLabel("Mode:"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["MPR", "MIP", "MinIP", "AIP/Mean"])
         self.mode_combo.setToolTip("Slab projection mode")
-        self.mode_combo.setMaximumWidth(95)
+        self.mode_combo.setMaximumWidth(82)
         tb.addWidget(self.mode_combo)
 
-        tb.addWidget(QLabel("Slab:")) 
         self.slab_spin = QDoubleSpinBox()
         self.slab_spin.setRange(0.0, 200.0)
         self.slab_spin.setDecimals(1)
         self.slab_spin.setSingleStep(0.5)
         self.slab_spin.setValue(0.0)
         self.slab_spin.setToolTip("Slab thickness in mm (0 = single-slice MPR)")
-        self.slab_spin.setMaximumWidth(80)
+        self.slab_spin.setSuffix(" mm")
+        self.slab_spin.setMaximumWidth(84)
         tb.addWidget(self.slab_spin)
 
-        tb.addWidget(QLabel("Interp:"))
         self.interp_combo = QComboBox()
         self.interp_combo.addItems(available_interpolations())
         self.interp_combo.setCurrentText("linear")
-        self.interp_combo.setMaximumWidth(80)
+        self.interp_combo.setMaximumWidth(72)
+        self.interp_combo.setToolTip("Interpolation method")
         tb.addWidget(self.interp_combo)
 
         # Keep detailed window/level adjustment in a compact popover while
         # retaining the same sliders and their existing signal connections.
         self.wl_menu_button = QToolButton()
+        self.wl_menu_button.setIcon(app_icons.icon_wl())
+        self.wl_menu_button.setIconSize(QSize(18, 18))
+        self.wl_menu_button.setFixedSize(30, 30)
         self.wl_menu_button.setAccessibleName("Window and level")
         self.wl_menu_button.setToolTip("Adjust window center and width")
         self.wl_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -872,31 +874,54 @@ class MPRWorkstation(QWidget):
         self.wl_menu_button.setMenu(wl_menu)
         tb.addWidget(self.wl_menu_button)
 
-        self.chk_crosshair = QCheckBox("Xhair")
+        self.chk_crosshair = QCheckBox()
+        self.chk_crosshair.setIcon(app_icons.icon_crosshair())
         self.chk_crosshair.setChecked(True)
+        self.chk_crosshair.setToolTip("Show/hide linked crosshairs")
+        self.chk_crosshair.setAccessibleName("Crosshair")
         tb.addWidget(self.chk_crosshair)
-        self.chk_link_wl = QCheckBox("Link W/L")
+        self.chk_link_wl = QCheckBox()
+        self.chk_link_wl.setIcon(app_icons.icon_link())
         self.chk_link_wl.setChecked(True)
-        self.chk_link_wl.setToolTip("Synchronize window/level across viewports (global)")
+        self.chk_link_wl.setToolTip("Synchronize window/level across viewports")
+        self.chk_link_wl.setAccessibleName("Link window and level")
         tb.addWidget(self.chk_link_wl)
-        self.chk_lock_crosshair = QCheckBox("Lock")
+        self.chk_lock_crosshair = QCheckBox()
+        self.chk_lock_crosshair.setIcon(app_icons.icon_lock())
         self.chk_lock_crosshair.setChecked(False)
         self.chk_lock_crosshair.setToolTip("Lock crosshair (prevent click/drag moves)")
+        self.chk_lock_crosshair.setAccessibleName("Lock crosshair")
         tb.addWidget(self.chk_lock_crosshair)
 
-        self.btn_reset = QPushButton("Reset")
+        self.btn_reset = QToolButton()
+        self.btn_reset.setIcon(app_icons.icon_reset())
+        self.btn_reset.setIconSize(QSize(18, 18)); self.btn_reset.setFixedSize(30, 30)
+        self.btn_reset.setAccessibleName("Reset MPR")
         self.btn_reset.setToolTip("Reset crosshair and oblique orientation")
         tb.addWidget(self.btn_reset)
-        self.btn_export = QPushButton("Export")
+        self.btn_export = QToolButton()
+        self.btn_export.setIcon(app_icons.icon_export())
+        self.btn_export.setIconSize(QSize(18, 18)); self.btn_export.setFixedSize(30, 30)
+        self.btn_export.setAccessibleName("Export MPR")
+        self.btn_export.setToolTip("Export current MPR image")
         tb.addWidget(self.btn_export)
-        self.btn_add_landmark = QPushButton("+Landmark")
-        self.btn_add_landmark.setToolTip("Add a localisation landmark at the current crosshair (patient-space)")
+        self.btn_add_landmark = QToolButton()
+        self.btn_add_landmark.setIcon(app_icons.icon_landmark())
+        self.btn_add_landmark.setIconSize(QSize(18, 18)); self.btn_add_landmark.setFixedSize(30, 30)
+        self.btn_add_landmark.setAccessibleName("Add landmark")
+        self.btn_add_landmark.setToolTip("Add a localisation landmark at the current crosshair")
         self.btn_add_landmark.clicked.connect(self._add_landmark)
         tb.addWidget(self.btn_add_landmark)
-        self.btn_export_landmarks = QPushButton("Export LMs")
+        self.btn_export_landmarks = QToolButton()
+        self.btn_export_landmarks.setIcon(app_icons.icon_export())
+        self.btn_export_landmarks.setIconSize(QSize(18, 18)); self.btn_export_landmarks.setFixedSize(30, 30)
+        self.btn_export_landmarks.setAccessibleName("Export landmarks")
+        self.btn_export_landmarks.setToolTip("Export localisation landmarks")
         self.btn_export_landmarks.clicked.connect(self._export_landmarks)
         tb.addWidget(self.btn_export_landmarks)
         self.btn_toggle_panel = QToolButton()
+        self.btn_toggle_panel.setIcon(app_icons.icon_panel_right())
+        self.btn_toggle_panel.setIconSize(QSize(18, 18)); self.btn_toggle_panel.setFixedSize(30, 30)
         self.btn_toggle_panel.setAccessibleName("MPR properties panel")
         self.btn_toggle_panel.setCheckable(True)
         self.btn_toggle_panel.setChecked(False)
@@ -963,9 +988,6 @@ class MPRWorkstation(QWidget):
         self._view_layout = ResizableViews([[self.axial, self.coronal], [self.sagittal, self.oblique]])
         self._vp_container = self._view_layout
         splitter.addWidget(self._view_layout)
-
-        # VTK 3D view removed in this build
-        self.volume_view = None
 
         # Right properties panel
         right = QFrame()
@@ -1433,13 +1455,6 @@ class MPRWorkstation(QWidget):
                 stop_thread(handle.thread, timeout_ms=0)
             except Exception:
                 pass
-        view = getattr(self, "volume_view", None)
-        if view is not None:
-            try:
-                view.shutdown_background()
-            except Exception:
-                pass
-
     def closeEvent(self, event):
         self.shutdown_background()
         super().closeEvent(event)
@@ -1536,30 +1551,8 @@ class MPRWorkstation(QWidget):
         self._refresh_all()
 
     def _on_fourth_changed(self, mode: str):
-        # swap 4th viewport between oblique widget and 3D volume widget
-        if mode == "3D Volume":
-            if self.volume_view is None:
-                self.oblique.setVisible(True)
-                self.oblique.title_label.setText("3D Volume")
-                self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
-                self._refresh_all()
-                return
-            if self.volume_view.parent() is None:
-                self._view_layout.rows[1].insertWidget(1, self.volume_view)
-            self.oblique.setVisible(False)
-            self.volume_view.setVisible(True)
-            # volume_view is always None in this build (VTK 3D removed), so the
-            # above branch only runs if a volume_view is ever re-attached; the
-            # former _sync_3d_volume() helper was dead code referencing an
-            # undefined vtk_available() and has been removed.
-        else:
-            if self.volume_view is not None:
-                self.volume_view.setVisible(False)
-                if self.volume_view.parent() is not None:
-                    self.volume_view.setParent(None)
-                    self.volume_view.setParent(self)
-                    self.volume_view.setVisible(False)
-            self.oblique.setVisible(True)
+        """Keep the fourth MPR panel on its 2D oblique/CPR image view."""
+        self.oblique.setVisible(True)
         self._refresh_all()
 
     def _on_measure_changed(self, mode: str):
@@ -1908,9 +1901,6 @@ class MPRWorkstation(QWidget):
                 self.oblique.info_label.setText(
                     "Define a centreline (CPR Centreline Points mode) then click Finish/Build CPR."
                 )
-            elif request["mode4"] == "3D Volume" and self.volume_view is None:
-                self.oblique.title_label.setText("3D Volume")
-                self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
         except Exception:
             pass
 
@@ -2258,9 +2248,6 @@ class MPRWorkstation(QWidget):
                                 f"Sampling spacing: {min(engine.geometry.spacing_row, engine.geometry.spacing_col, engine.geometry.spacing_slice):.2f} mm\n"
                                 "Cross-section: perpendicular to local tangent (simplified straightened CPR)."
                             )
-                    elif result["mode4"] == "3D Volume" and self.volume_view is None:
-                        self.oblique.title_label.setText("3D Volume")
-                        self.oblique.info_label.setText("VTK 3D volume is unavailable in this environment.")
                     self.bottom_coord.setText(f"Patient: {engine.patient_coord_label()}")
                     self.bottom_thickness.setText(
                         f"Thickness: {engine.slab_thickness_mm:.1f} mm ({request['mode_text']})"

@@ -12,7 +12,8 @@ def test_anisotropic_physical_distance_and_padding_origin():
     p=np.asarray(field.padding_zyx)
     center=np.asarray([4,5,6])+p
     # Outside the cuboid along x: two voxel-centre distances at 0.7 mm.
-    assert field.values_zyx[tuple(center+[0,0,3])] == pytest.approx(-1.4,abs=1e-6)
+    # The documented convention is negative-inside, positive-outside.
+    assert field.values_zyx[tuple(center+[0,0,3])] == pytest.approx(1.4,abs=1e-6)
     np.testing.assert_allclose(field.grid.point_lps(p[::-1]),grid.point_lps((0,0,0)))
     np.testing.assert_array_equal(mask,before)
     assert field.estimated_peak_bytes>0
@@ -49,6 +50,6 @@ def test_unsmoothed_field_keeps_isolated_and_thin_structures():
     field=build_signed_distance_field(mask,grid,sigma_mm=0)
     pad=np.array(field.padding_zyx)
     for coord in ([4,4,4],[9,8,9]):
-        assert field.values_zyx[tuple(np.array(coord)+pad)]>0
+        assert field.values_zyx[tuple(np.array(coord)+pad)]<0
     with pytest.raises(ValueError,match='memory'):
         build_signed_distance_field(mask,grid,sigma_mm=1e300)

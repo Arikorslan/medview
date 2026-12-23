@@ -7,7 +7,7 @@ import pytest
 import trimesh
 from medview.segmentation.colored_glb import color_glb
 from medview.segmentation.organ_reconstruction import PatientGrid
-from medview.segmentation.threejs_mesh_service import MeshBuildOptions,build_organ_glb
+from medview.segmentation.mesh_reconstruction import MeshBuildOptions,build_organ_glb
 
 
 def _json(payload):
@@ -62,39 +62,3 @@ def test_boundary_warning_remains_visible_with_detail_guard(tmp_path):
     assert any('artificial caps' in x for x in asset.metadata['warnings'])
 
 
-def test_viewer_exports_current_display_color_via_button(tmp_path):
-    import os,subprocess,sys
-    from pathlib import Path
-    pytest.importorskip('PySide6.QtWebEngineCore')
-    root=Path(__file__).resolve().parents[1]; target=tmp_path/'organ.glb'
-    code=r'''
-import json,sys,numpy as np
-from pathlib import Path
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication,QFileDialog
-from medview.widgets.threejs_view import ThreeJSViewWidget
-from medview.segmentation.organ_reconstruction import PatientGrid
-app=QApplication([]);v=ThreeJSViewWidget();v.resize(900,650);v.show()
-QFileDialog.getSaveFileName=lambda *a,**k:(sys.argv[1],'glTF binary (*.glb)')
-r={'error':[],'webgl':None};v.viewerError.connect(lambda e:r['error'].append(e));v.rendererStatus.connect(lambda s:r.update(webgl=json.loads(s).get('webgl')))
-def finish():
- r['exists']=Path(sys.argv[1]).exists();print(json.dumps(r),flush=True);app.quit()
-def loaded(*_):
- def check(s):
-  r['ui']=json.loads(s);QTimer.singleShot(500,finish)
- v.web_view.page().runJavaScript("""(()=>{const color=document.querySelector('.organ-color');color.value='#33aa77';color.dispatchEvent(new Event('input',{bubbles:true}));const s=document.querySelector('.smooth-slider');document.querySelector('.export-glb').click();return JSON.stringify({slider:s.value,buttons:document.querySelectorAll('[data-camera],[data-navigation],#reset-camera').length});})()""",check)
-v.meshLoaded.connect(loaded)
-mask=np.zeros((24,24,24),np.uint8);mask[5:19,5:19,5:19]=1
-grid=PatientGrid(mask.shape,(1,1,1),(5,7,9),np.eye(3))
-QTimer.singleShot(400,lambda:v.add_organ_mask(mask,grid,organ_id='a',name='Test',color='#cc8866',opacity=.8))
-QTimer.singleShot(20000,finish);app.exec();v.shutdown_background()
-'''
-    env=dict(os.environ,HOME=str(tmp_path),QT_QPA_PLATFORM='offscreen',QTWEBENGINE_DISABLE_SANDBOX='1',QTWEBENGINE_CHROMIUM_FLAGS='--no-sandbox --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader',PYTHONPATH=os.pathsep.join([str(root),str(root/'ai_service')]))
-    p=subprocess.run([sys.executable,'-c',code,str(target)],cwd=root,env=env,text=True,capture_output=True,timeout=27)
-    assert p.returncode==0,p.stderr
-    result=json.loads([x for x in p.stdout.splitlines() if x.startswith('{')][-1])
-    if result['webgl'] is False:pytest.skip('Headless WebGL unavailable')
-    assert result['webgl'] is True and result['exists'] and not result['error'],result
-    assert result['ui']=={'slider':'22','buttons':0}
-    gltf,_=_json(target.read_bytes());material=gltf['materials'][gltf['meshes'][0]['primitives'][0]['material']]
-    assert material['pbrMetallicRoughness']['baseColorFactor']==pytest.approx([0.0331048,0.4019778,0.184475,.8],abs=1e-6)

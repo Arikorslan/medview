@@ -52,6 +52,24 @@ class ResizableViews(QWidget):
         self.vertical.setSizes([1] * len(rows))
         layout.addWidget(self.vertical)
 
+    def replace_view(self, old_view: QWidget, new_view: QWidget) -> bool:
+        """Replace one viewport without rebuilding its draggable grid."""
+        for row in self.rows:
+            for index in range(row.count()):
+                if row.widget(index) is old_view:
+                    row.replaceWidget(index, new_view)
+                    try:
+                        view_index = self._views.index(old_view)
+                        self._views[view_index] = new_view
+                    except ValueError:
+                        pass
+                    if self._maximized is old_view:
+                        self._maximized = new_view
+                    old_view.setParent(None)
+                    new_view.show()
+                    return True
+        return False
+
     @staticmethod
     def _splitter(orientation):
         splitter = _ThinSplitter(orientation)

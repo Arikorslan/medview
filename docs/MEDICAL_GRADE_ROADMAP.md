@@ -171,7 +171,7 @@ unit errors are the highest-severity bug class — worse than a crash.
 - [ ] **Measurement persistence** (DICOM SR / SEG-linked) — measurements currently live only in-session and
       are not in the saved `.seg.npz` session (the session payload contains labels + geometry only).
 - [ ] PET: **SUV** calculation (needs RadiopharmaceuticalInformationSequence, dose, weight, time).
-- [ ] MPR: oblique, CPR, slab MIP in 3D window; volume clipping (VTK is already installed in this env).
+- [ ] Continue validating oblique/CPR/slab MPR in the existing 2D workstation. In-app 3D rendering is out of scope for this build.
 - [ ] Annotation types: arrow, text, freehand, Cobb angle, multi-segment distance, histogram, line profile.
 
 ### P2 — interoperability & enterprise
@@ -207,7 +207,7 @@ Measured facts from the current tree (December 2026):
 | `mpr2d` inline panel decodes **all** slices synchronously on first open | `_ensure_mpr2d_volume` | Move to the same background indexing used for loading |
 | Dependencies are lower-bounded only (`PySide6>=6.5`, `pydicom>=3.0.1`, `numpy>=1.24`, `highdicom>=0.29`) | `requirements.txt` | Pin exact versions for reproducible builds; record them in the About/diagnostics output and in a SBOM |
 | No CI configuration, no `pyproject.toml`, no linter/type config found | repo root | Add `pyproject.toml` + ruff + mypy (core modules) + GitHub Actions running `pytest` (offscreen) on Linux/Windows |
-| `FEATURE_STATUS.md` is stale vs code (e.g. segmentation and DICOM SEG shown as ⬜ "not implemented" but are implemented) | docs | ✅ Updated in scan round #2: segmentation section, oblique MPR, CPR, 3D rendering/surface rows and anonymisation rows reconciled with the code. Auto-checking docs against capability flags remains open |
+| `FEATURE_STATUS.md` is stale vs code (e.g. segmentation and DICOM SEG shown as ⬜ "not implemented" but are implemented) | docs | ✅ Updated segmentation, MPR, mesh-export, and anonymisation rows; in-app 3D rendering has since been removed. |
 
 Also worth keeping as-is: the background-thread retention helper (`background.py::retain_thread`) is a good
 pattern — it prevented exactly the class of Qt crash that bites medical apps in the field.
@@ -217,7 +217,7 @@ pattern — it prevented exactly the class of Qt crash that bites medical apps i
 ## 5. Tech stack recommendations
 
 **Keep (already in use and appropriate):** Python 3.12, PySide6 6.12 (Qt), pydicom 3.x, NumPy, SciPy and
-scikit-image (installed), VTK 9.x (installed — wire it into 3D), pynetdicom 3.0, SQLite.
+scikit-image (optional mesh reconstruction), pynetdicom 3.0, SQLite. In-app 3D rendering is intentionally absent.
 
 **Add as hard dependencies (not optional):**
 - `highdicom` — DICOM SEG and SR (TID 1500) export/import; the code already calls it.

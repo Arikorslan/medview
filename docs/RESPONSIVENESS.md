@@ -20,13 +20,11 @@ This note records the worker-thread conventions used to keep volume, MPR, segmen
 
 `medview/volume_preparation.py` prepares image stacks, volume arrays, geometry/spacing, and value ranges off-thread. `series_model.py` and the main/MPR UI install the prepared result after the worker completes. Keep DICOM decoding, stacking, and whole-volume scans out of GUI callbacks.
 
-### MPR and 3D views
+### MPR and image views
 
-Advanced/oblique/slab MPR plane extraction, screenshot preparation, volume conversion, isosurface/mask surface extraction, and cine frame preparation are worker-side. Standard orthogonal crosshair/slice navigation uses a 16 ms frame-coalesced direct-slice path for planes up to 1.5 megapixels: it updates only slices whose indices changed and does not reinstall/rescale unchanged planes. Larger planes, oblique rotations, and projection modes retain the background renderer. Generation tokens ensure that an older worker result cannot replace a newer crosshair, volume, or mask. Create `QPixmap`s and update widgets/renderers in GUI callbacks only; a worker may prepare numerical arrays and VTK data objects, but must not render a Qt/VTK window.
+Advanced/oblique/slab MPR plane extraction, screenshot preparation, volume conversion, and cine frame preparation run in workers. Standard orthogonal crosshair/slice navigation uses a 16 ms frame-coalesced direct-slice path for planes up to 1.5 megapixels: it updates only slices whose indices changed and does not reinstall/rescale unchanged planes. Larger planes, oblique rotations, and projection modes retain the background worker path. Generation tokens ensure that an older worker result cannot replace a newer crosshair or volume. Create `QPixmap`s and update widgets in GUI callbacks only.
 
 The main window retains one `PreparedVolume` for the currently selected series and shares its array/geometry with inline MPR, the Advanced MPR workspace, and Segmentation. If workspaces are opened together, the first completed preparation can cancel the other workspace's redundant decode/stack job and install the shared result. The cache is invalidated on series changes to bound retained volume memory. Segmentation's cached-volume constructor also avoids a duplicate initial three-view render.
-
-`VolumeViewWidget.set_mask_surface_async()` takes a strict call-time copy by default. The internal `snapshot_in_worker=True` opt-in moves the large copy off the GUI thread and is intended only for versioned producers that issue a newer request after every source mutation. A newer request cancels/supersedes an overlapping snapshot, and only the latest generation may install. The worker-copy opt-in cannot detect in-place source mutations by itself: if a producer mutates a source without issuing a newer request, the copy can observe mixed data. Use the default strict snapshot for arbitrary callers.
 
 ### Segmentation, imports, history, and exports
 

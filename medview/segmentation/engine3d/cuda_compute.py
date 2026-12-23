@@ -1,7 +1,7 @@
 """Optional NVIDIA CUDA volume operations for the experimental SDF pipeline.
 
 CuPy is optional; importing this module never initializes a CUDA context. These
-operations must run in a worker, not on the Qt GUI thread. WebGL availability
+operations must run in a worker, not on the Qt GUI thread. Graphics availability
 is not evidence of CUDA compute support. No automatic CPU fallback is performed.
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ class CUDACompute:
         except CUDAUnavailable:
             raise
         except ImportError as exc:
-            raise CUDAUnavailable('CUDA reconstruction needs a compatible CuPy installation; WebGL alone is not CUDA.') from exc
+            raise CUDAUnavailable('CUDA reconstruction needs a compatible CuPy installation; graphics support alone is not CUDA.') from exc
         except Exception as exc:
             raise CUDAUnavailable(f'CUDA device could not be initialized: {exc}') from exc
 
@@ -112,10 +112,10 @@ class CUDACompute:
                 # float32 occurs only after subtraction, as in the CPU path.
                 gpu_inside=ndi.distance_transform_edt(gpu_mask,sampling=tuple(spacing),float64_distances=True)
                 gpu_outside=ndi.distance_transform_edt(~gpu_mask,sampling=tuple(spacing),float64_distances=True)
-                gpu_inside-=gpu_outside
-                del gpu_outside;gpu_outside=None
-                gpu_field=gpu_inside.astype(cp.float32)
+                gpu_outside-=gpu_inside
                 del gpu_inside;gpu_inside=None
+                gpu_field=gpu_outside.astype(cp.float32)
+                del gpu_outside;gpu_outside=None
                 if sigma:
                     gpu_field=ndi.gaussian_filter(gpu_field,sigma=tuple(sigma/spacing),mode='nearest')
                 cp.cuda.get_current_stream().synchronize()

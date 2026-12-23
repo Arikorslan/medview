@@ -13,6 +13,7 @@ from typing import Optional
 from PySide6.QtCore import Qt, QSize, QTimer, QObject, Signal, QThread, QSettings
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QWidget,
     QFileDialog,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QSlider,
     QSpinBox,
+    QDoubleSpinBox,
     QTabWidget,
     QSizePolicy,
     QFrame,
@@ -251,7 +253,6 @@ class MainWindow(QMainWindow):
         self._mpr_dialog: Optional[MPRWorkstation] = None
         self._mpr_tab_series_id = None
         self._pacs_dialog: Optional[PacsDialog] = None
-        self._slicer3d_window = None
         self._segmentation_window: Optional[SegmentationDialog] = None
         self._segmentation_window_series_id = None
         self._seg_tab_widget = None
@@ -318,7 +319,7 @@ class MainWindow(QMainWindow):
 
         central_layout.addWidget(slice_bar)
 
-        # Center tabs: 2D view + MPR/3D + Segmentation
+        # Center tabs: 2D view + MPR + Segmentation (optional Three.js preview lives inside Segmentation)
         self.center_tabs = QTabWidget()
         self.center_tabs.setDocumentMode(True)
         # Navigation remains available from the icon rail; hide duplicate tabs.
@@ -344,15 +345,6 @@ class MainWindow(QMainWindow):
         self._seg_tab_layout.addWidget(self._seg_placeholder)
         self.center_tabs.addTab(self._seg_tab_container, app_icons.icon_ellipse_roi(), "Segmentation")
 
-        self._slicer_tab_container = QWidget()
-        self._slicer_tab_layout = QVBoxLayout(self._slicer_tab_container)
-        self._slicer_tab_layout.setContentsMargins(0, 0, 0, 0)
-        self._slicer_placeholder = QLabel("Open a multi-slice study and select a segment to use the 3D workspace.")
-        self._slicer_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._slicer_tab_layout.addWidget(self._slicer_placeholder)
-        self._slicer_tab_widget = None
-        self._slicer_tab_series_id = None
-        self.center_tabs.addTab(self._slicer_tab_container, app_icons.icon_3d(), "3D + Slices")
         self.center_tabs.currentChanged.connect(self._on_center_tab_changed)
 
         # Left navigation rail
@@ -381,7 +373,6 @@ class MainWindow(QMainWindow):
         self.rail_btn_2d = rail_btn("2D", app_icons.icon_series(), "2D View")
         self.rail_btn_mpr = rail_btn("MPR", app_icons.icon_mpr(), "MPR Workstation")
         self.rail_btn_seg = rail_btn("Segment", app_icons.icon_ellipse_roi(), "Segmentation")
-        self.rail_btn_3d = rail_btn("3D", app_icons.icon_3d(), "3D + linked slices")
         self.rail_btn_pacs = rail_btn("PACS", app_icons.icon_open_file(), "PACS Query/Retrieve")
         rail_layout.addStretch(1)
         self.rail_btn_panels = rail_btn("Panels", app_icons.icon_metadata(), "Reset/show side panels")
@@ -391,7 +382,7 @@ class MainWindow(QMainWindow):
         # tab-like ones are exclusive among themselves
         self._rail_tab_group = QButtonGroup(self)
         self._rail_tab_group.setExclusive(True)
-        for b in (self.rail_btn_2d, self.rail_btn_mpr, self.rail_btn_seg, self.rail_btn_3d):
+        for b in (self.rail_btn_2d, self.rail_btn_mpr, self.rail_btn_seg):
             self._rail_tab_group.addButton(b)
         self.rail_btn_2d.setChecked(True)
 
@@ -399,7 +390,6 @@ class MainWindow(QMainWindow):
         self.rail_btn_2d.clicked.connect(lambda: self.center_tabs.setCurrentIndex(0))
         self.rail_btn_mpr.clicked.connect(lambda: self.center_tabs.setCurrentIndex(1))
         self.rail_btn_seg.clicked.connect(lambda: self.center_tabs.setCurrentIndex(2))
-        self.rail_btn_3d.clicked.connect(lambda: self.center_tabs.setCurrentIndex(3))
         self.rail_btn_pacs.clicked.connect(self.open_pacs)
         self.rail_btn_panels.clicked.connect(self._reset_layout)
 
@@ -634,7 +624,7 @@ class MainWindow(QMainWindow):
 
         self.act_segmentation = QAction("Segmentation...", self)
         self.act_segmentation.setShortcut(QKeySequence("Ctrl+G"))
-        self.act_segmentation.setStatusTip("Open segmentation workspace (threshold, region grow, mask, 3D preview)")
+        self.act_segmentation.setStatusTip("Open segmentation workspace (threshold, region grow, TotalSegmentator, and masks)")
         self.act_segmentation.triggered.connect(self.open_segmentation)
 
 
@@ -966,6 +956,7 @@ class MainWindow(QMainWindow):
 
         layout.addStretch(1)
         return w
+
 
     def _show_settings_tab(self):
         # Settings tab is the last tab in left dock tabs
@@ -1415,7 +1406,6 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'rail_btn_2d'): self.rail_btn_2d.setIcon(app_icons.icon_series())
             if hasattr(self, 'rail_btn_mpr'): self.rail_btn_mpr.setIcon(app_icons.icon_mpr())
             if hasattr(self, 'rail_btn_seg'): self.rail_btn_seg.setIcon(app_icons.icon_ellipse_roi())
-            if hasattr(self, 'rail_btn_3d'): self.rail_btn_3d.setIcon(app_icons.icon_3d())
             if hasattr(self, 'rail_btn_pacs'): self.rail_btn_pacs.setIcon(app_icons.icon_open_file())
             if hasattr(self, 'rail_btn_panels'): self.rail_btn_panels.setIcon(app_icons.icon_metadata())
 
@@ -1439,7 +1429,6 @@ class MainWindow(QMainWindow):
                 if ct.count() > 0: ct.setTabIcon(0, app_icons.icon_series())
                 if ct.count() > 1: ct.setTabIcon(1, app_icons.icon_mpr())
                 if ct.count() > 2: ct.setTabIcon(2, app_icons.icon_ellipse_roi())
-                if ct.count() > 3: ct.setTabIcon(3, app_icons.icon_3d())
         except Exception:
             pass
 
@@ -3387,8 +3376,6 @@ class MainWindow(QMainWindow):
         self.viewport.set_overlays_visible(checked)
         self.status_left.setText("Overlays: ON" if checked else "Overlays: OFF")
 
-    def open_3d_slicer(self) -> None:
-        notifications.information(self, "3D viewer removed", "The VTK 3D viewer section is currently disabled in this build.")
 
     # ------------------------------------------------------------------ AI service (local MONAI)
     def _ensure_ai_service_manager(self):
@@ -3553,7 +3540,7 @@ class MainWindow(QMainWindow):
         else:
             self.status_left.setText(
                 f"Segmentation ready ({len(series.images)} slices). "
-                "Use threshold/region grow and 3D preview."
+                "Use threshold/region grow, TotalSegmentator, and 2D mask tools."
             )
 
     def _on_segmentation_mask_changed(self, mask, source_series: SeriesNode | None = None) -> None:
@@ -3564,21 +3551,6 @@ class MainWindow(QMainWindow):
             id(source_series) if source_series is not None else
             (id(self._current_series) if self._current_series is not None else None)
         )
-        workspace = getattr(self, '_slicer_tab_widget', None)
-        if workspace is not None and getattr(self, '_slicer_tab_series_id', None) == self._segmentation_mask_series_id:
-            workspace.mark_stale()
-        # Update 3D slicer if open; its mesh extraction is handled asynchronously.
-        try:
-            if self._slicer3d_window is not None and self._slicer3d_window.isVisible() and mask is not None:
-                self._slicer3d_window.set_mask(mask)
-        except Exception:
-            pass
-
-    def open_skull_reconstruction(self) -> None:
-        self.open_3d_slicer()
-
-    def open_trunk_3d_view(self) -> None:
-        self.open_3d_slicer()
 
     # ------------------------------------------------------------------ PACS
     def open_pacs(self) -> None:
@@ -3672,16 +3644,12 @@ class MainWindow(QMainWindow):
                 self.rail_btn_mpr.setChecked(True)
             elif index == 2:
                 self.rail_btn_seg.setChecked(True)
-            elif index == 3:
-                self.rail_btn_3d.setChecked(True)
         except Exception:
             pass
         if hasattr(self, '_mpr_tab_container') and w is self._mpr_tab_container:
             self._ensure_mpr_tab()
         elif hasattr(self, '_seg_tab_container') and w is self._seg_tab_container:
             self._ensure_seg_tab()
-        elif hasattr(self, '_slicer_tab_container') and w is self._slicer_tab_container:
-            self._ensure_slicer_tab()
 
     def _invalidate_mpr_tab(self) -> None:
         dialog = getattr(self, '_mpr_dialog', None)
@@ -3702,21 +3670,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'center_tabs') and hasattr(self, '_mpr_tab_container'):
             if self.center_tabs.currentWidget() is self._mpr_tab_container:
                 self._ensure_mpr_tab()
-        self._invalidate_slicer_tab()
         self._invalidate_seg_tab()
-        if getattr(self, '_slicer_tab_container', None) is not None and self.center_tabs.currentWidget() is self._slicer_tab_container:
-            QTimer.singleShot(0, self._ensure_slicer_tab)
 
-    def _invalidate_slicer_tab(self) -> None:
-        widget = getattr(self, '_slicer_tab_widget', None)
-        self._slicer_tab_widget = None
-        self._slicer_tab_series_id = None
-        if widget is not None:
-            widget.shutdown_background()
-            self._slicer_tab_layout.removeWidget(widget)
-            widget.deleteLater()
-        if getattr(self, '_slicer_placeholder', None) is not None:
-            self._slicer_placeholder.show()
 
     def _invalidate_seg_tab(self) -> None:
         dialog = getattr(self, '_seg_tab_widget', None)
@@ -3795,64 +3750,7 @@ class MainWindow(QMainWindow):
                 self._mpr_placeholder.show()
             self.status_left.setText(f"MPR error: {exc}")
 
-    def _ensure_slicer_tab(self) -> None:
-        series = self._current_series
-        if not series or len(series.images) < 2:
-            self._slicer_placeholder.setText("The 3D workspace requires a multi-slice image series.")
-            return
-        if self._slicer_tab_widget is not None and self._slicer_tab_series_id == id(series):
-            return
-        self._ensure_seg_tab()
-        seg = self._seg_tab_widget
-        prepared = getattr(seg, '_prepared_volume', None) if seg is not None else None
-        if prepared is None:
-            self._slicer_placeholder.setText("Preparing the source image volume; the 3D workspace will open when ready.")
-            if seg is not None and not getattr(seg, '_threejs_workspace_volume_hook', False):
-                seg._threejs_workspace_volume_hook = True
-                seg.volumeReady.connect(lambda _prepared, source=series: self._ensure_slicer_tab()
-                    if not self._closing and self._current_series is source and self.center_tabs.currentWidget() is self._slicer_tab_container else None)
-            return
-        try:
-            from .widgets.threejs_workspace import ThreeJSWorkspace
-            workspace = ThreeJSWorkspace(prepared, self._slicer_tab_container,
-                wc=getattr(seg, '_wc', None), ww=getattr(seg, '_ww', None))
-            workspace.snapshotRequested.connect(self._snapshot_active_for_slicer_tab)
-            self._slicer_tab_widget = workspace
-            self._slicer_tab_series_id = id(series)
-            self._slicer_placeholder.hide()
-            self._slicer_tab_layout.addWidget(workspace)
-            self.status_left.setText("3D workspace ready. Update from the active segmentation.")
-        except Exception as exc:
-            self._slicer_placeholder.setText(f"Could not open the Three.js workspace: {exc}")
-            self._slicer_placeholder.show()
 
-    def _snapshot_active_for_slicer_tab(self) -> None:
-        workspace = self._slicer_tab_widget
-        seg = self._seg_tab_widget
-        series = self._current_series
-        if workspace is None or seg is None or seg.mask is None or seg._prepared_volume is not workspace.prepared:
-            if workspace is not None:
-                workspace.status.setText("Select a segment in the current Segmentation workspace first.")
-            return
-        mask = seg.mask
-        model = seg.seg_model
-        label = int(getattr(model, 'active_label', 1)) if model is not None else 1
-        segment = model.segments.get(label) if model is not None else None
-        name = str(getattr(segment, 'name', 'Selected segment'))
-        color = workspace.three._color_hex(getattr(segment, 'color', '#3296ff'))
-        opacity = float(getattr(segment, 'opacity', .75))
-        def ready(snapshots):
-            if (self._closing or self._current_series is not series or self._slicer_tab_widget is not workspace
-                    or self._seg_tab_widget is not seg or seg.mask is not mask or seg.seg_model is not model
-                    or (model is not None and int(model.active_label) != label)):
-                if self._slicer_tab_widget is workspace:
-                    workspace.status.setText("Selection changed while preparing the snapshot; please retry.")
-                return
-            try:
-                workspace.install_snapshot(snapshots['mask'], name=name, color=color, opacity=opacity)
-            except (ValueError, RuntimeError, MemoryError) as exc:
-                workspace.status.setText(f"Could not prepare the 3D snapshot: {exc}")
-        seg._snapshot_arrays_for_export({'mask': mask}, ready, operation='3D workspace snapshot')
 
     def _ensure_seg_tab(self) -> None:
         series = self._current_series
@@ -3929,12 +3827,6 @@ class MainWindow(QMainWindow):
                     mask, source_series=source_series
                 )
             )
-            if hasattr(dialog, 'segment_combo'):
-                dialog.segment_combo.currentIndexChanged.connect(
-                    lambda _index, source=series, source_dialog=dialog:
-                    self._slicer_tab_widget.mark_stale()
-                    if self._current_series is source and self._seg_tab_widget is source_dialog
-                    and self._slicer_tab_widget is not None else None)
             dialog.volumeReady.connect(
                 lambda prepared, source_series=series: self._remember_prepared_volume(
                     prepared, source_series
@@ -3944,7 +3836,7 @@ class MainWindow(QMainWindow):
                 lambda _prepared, source_series=series, source_dialog=dialog: (
                     self.status_left.setText(
                         f"Segmentation ready ({len(source_series.images)} slices). "
-                        "Use threshold/region grow and 3D preview."
+                        "Use threshold/region grow, TotalSegmentator, and 2D mask tools."
                     )
                     if self._current_series is source_series
                     and self._seg_tab_widget is source_dialog
@@ -3960,7 +3852,7 @@ class MainWindow(QMainWindow):
             else:
                 self.status_left.setText(
                     f"Segmentation ready ({len(series.images)} slices). "
-                    "Use threshold/region grow and 3D preview."
+                    "Use threshold/region grow, TotalSegmentator, and 2D mask tools."
                 )
         except Exception as exc:
             self._seg_tab_widget = None
@@ -4016,10 +3908,10 @@ class MainWindow(QMainWindow):
             "<p>A PySide6 DICOM viewer (research/demo).</p>"
             "<p><b>Features:</b> local DICOM loading (threaded), series browsing, window/level, "
             "pan/zoom, slice scrolling + cine playback, editable measurements (length/angle/rect/ellipse), "
-            "ROI stats, flip/rotate, MPR (2D/embedded), advanced 3D slicer (MPR + VTK volume), "
-            "segmentation workspace (threshold/region grow/mask/3D preview), "
+            "ROI stats, flip/rotate, 2D MPR, "
+            "segmentation workspace (threshold/region grow/TotalSegmentator/masks), " 
             "PACS query/retrieve, PNG/JPEG/DICOM export, anonymize, metadata inspection.</p>"
-            "<p><b>Stack:</b> Python, PySide6, pydicom, numpy, VTK (optional 3D), scipy/skimage (segmentation).</p>"
+            "<p><b>Stack:</b> Python, PySide6, pydicom, numpy, scipy/skimage (segmentation and mesh export).</p>"
             "<p><i>Not for clinical/diagnostic use.</i></p>",
         )
 
@@ -4055,7 +3947,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         # Dialogs/workspaces with their own background threads.
-        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "_slicer_tab_widget", "_pacs_dialog"):
+        for name in ("_segmentation_window", "_seg_tab_widget", "_mpr_dialog", "_pacs_dialog"):
             w = getattr(self, name, None)
             if w is not None and hasattr(w, "shutdown_background"):
                 try:

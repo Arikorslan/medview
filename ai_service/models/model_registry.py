@@ -156,25 +156,16 @@ DEFAULT_MODELS: list[ModelRecord] = [
 ]
 
 
-# Catalog entries are downloadable but deliberately not runnable until their
-# bundle-specific input, checkpoint loading, labels and geometry are tested.
-_DOWNLOADABLE_MODELS = (
-    ("multi_organ_segmentation", "Multi-organ abdomen", "CT", "Eight abdominal structures"),
-    ("swin_unetr_btcv_segmentation", "Swin UNETR abdominal organs", "CT", "13 abdominal structures"),
-    ("wholeBody_ct_segmentation", "Whole-body CT", "CT", "104 anatomical structures"),
-    ("pancreas_ct_dints_segmentation", "Pancreas and tumor", "CT", "Pancreas and pancreatic tumors"),
-    ("pediatric_abdominal_ct_segmentation", "Pediatric abdominal organs", "CT", "Liver, spleen and pancreas"),
-    ("vista3d", "VISTA-3D", "CT", "Interactive and automatic anatomy segmentation"),
-    ("brats_mri_segmentation", "BraTS brain tumor", "MR", "Requires four registered MRI sequences"),
-)
-for _id, _name, _modality, _description in _DOWNLOADABLE_MODELS:
-    DEFAULT_MODELS.append(ModelRecord(
-        id=_id, name=f"{_name} (MONAI Bundle)", bundle_id=_id,
-        task=_description, modality=_modality, backend="monai_bundle",
-        description=_description + "; download available, inference adapter not yet implemented.",
-        input_requirements={"modality": _modality, "medview_inference_ready": False},
-        license="See bundle license and data terms", source="MONAI Model Zoo",
-    ))
+# Keep the active MONAI catalog intentionally limited to the spleen bundle.
+# The other CT bundle adapters remain in code for future re-enablement, but are
+# not advertised or accepted from a stale user registry for now.
+ACTIVE_MONAI_BUNDLE_IDS = {"spleen_ct_segmentation"}
+DEFERRED_MONAI_MODEL_IDS = {
+    "vista3d", "brats_mri_segmentation",
+    "multi_organ_segmentation", "swin_unetr_btcv_segmentation",
+    "wholeBody_ct_segmentation", "pancreas_ct_dints_segmentation",
+    "pediatric_abdominal_ct_segmentation",
+}
 
 
 class ModelRegistry:
@@ -192,12 +183,27 @@ class ModelRegistry:
                 for item in data.get("models", []):
                     if not isinstance(item, dict) or "id" not in item:
                         continue
+                    if item["id"] in DEFERRED_MONAI_MODEL_IDS:
+                        continue
+                    # Do not resurrect removed MONAI bundle entries from an old
+                    # persisted registry. Spleen remains the sole active bundle.
+                    stored_backend = item.get("backend") or ("monai_bundle" if item.get("bundle_id") else "")
+                    if stored_backend == "monai_bundle" and item["id"] not in ACTIVE_MONAI_BUNDLE_IDS:
+                        continue
                     base = self._models.get(item["id"])
                     if base:
                         merged = base.to_dict()
                         merged.update(item)
-                        if base.input_requirements.get("medview_inference_ready") is False:
-                            merged["input_requirements"] = dict(base.input_requirements)
+                        # Registry persistence may contain stale readiness flags
+                        # from an older download-only release. Adapter/input
+                        # capabilities in the shipped registry are authoritative.
+                        stored_requirements = item.get("input_requirements", {})
+                        if not isinstance(stored_requirements, dict):
+                            stored_requirements = {}
+                        merged["input_requirements"] = {
+                            **stored_requirements,
+                            **base.input_requirements,
+                        }
                         self._models[item["id"]] = ModelRecord(**merged)
                     else:
                         # only accept minimal known fields

@@ -220,231 +220,6 @@ print("OK")
     assert "OK" in result.stdout
 
 
-def test_volume_and_mask_mesh_work_are_background_and_coalesced(tmp_path):
-    code = r'''
-import threading
-import time
-import numpy as np
-import vtk
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
-from PySide6.QtWidgets import QApplication, QWidget
-import medview.widgets.volume_view as volume_module
-from medview.widgets.volume_view import VolumeViewWidget
-
-app = QApplication([])
-real_convert = volume_module._numpy_to_vtk_image
-conversion_threads = []
-def track_convert(*args, **kwargs):
-    conversion_threads.append(QThread.currentThread() == app.thread())
-    return real_convert(*args, **kwargs)
-volume_module._numpy_to_vtk_image = track_convert
-
-class Check:
-    def isChecked(self):
-        return True
-
-class FakeCpuRenderer:
-    has_volume = True
-    def set_binary_mask(self, mask, *_args, **_kwargs):
-        return int(np.count_nonzero(mask))
-    def set_isosurface(self, *_args, **_kwargs): pass
-    def clear_surface(self): pass
-    def clear_segmentation(self): pass
-    def shutdown(self): pass
-    def request_render(self): pass
-
-class Harness(QWidget):
-    statusMessage = Signal(str)
-    volumeReady = Signal()
-    maskSurfaceReady = Signal(int)
-
-    _require_gui_thread = VolumeViewWidget._require_gui_thread
-    _cancel_handle = VolumeViewWidget._cancel_handle
-    _request_cancel = staticmethod(VolumeViewWidget._request_cancel)
-    _invalidate_surface_requests = VolumeViewWidget._invalidate_surface_requests
-    _remove_surface_actor = VolumeViewWidget._remove_surface_actor
-    _remove_mask_actor = VolumeViewWidget._remove_mask_actor
-    _validated_mask_array = VolumeViewWidget._validated_mask_array
-    set_volume_async = VolumeViewWidget.set_volume_async
-    set_mask_surface_async = VolumeViewWidget.set_mask_surface_async
-    _start_pending_mask_surface = VolumeViewWidget._start_pending_mask_surface
-    _start_pending_surface = VolumeViewWidget._start_pending_surface
-    set_isosurface_async = VolumeViewWidget.set_isosurface_async
-    shutdown_background = VolumeViewWidget.shutdown_background
-
-    def __init__(self):
-        super().__init__()
-        self._vtk_ok = True
-        self._cpu_backend_active = False
-        self._cpu_renderer = FakeCpuRenderer()
-        self._qt_context_probe_timer = QTimer(self)
-        self._renderer = vtk.vtkRenderer()
-        self._image_data = None
-        self._volume = None
-        self._volume_generation = 0
-        self._mask_generation = 0
-        self._surface_generation = 0
-        self._volume_task = None
-        self._mask_surface_task = None
-        self._segment_surface_task = None
-        self._surface_task = None
-        self._organ_surface_task = None
-        self._cpu_overlay_task = None
-        self._cpu_overlay_generation = 0
-        self._pending_organ_specs = {}
-        self._running_organ_specs = {}
-        self._organ_sources = {}
-        self._organ_actors = {}
-        self._organ_mesh_cache = {}
-        self._pending_mask_request = None
-        self._pending_segment_surface_request = None
-        self._pending_surface_request = None
-        self._mask_actor = None
-        self._mask_mapper = None
-        self._mask_pipeline = None
-        self._surface_actor = None
-        self._surface_mapper = None
-        self._surface_pipeline = None
-        self._clip_planes = None
-        self._volume_buffer = None
-        self._scalar_range = (0.0, 1.0)
-        self._spacing_xyz = (1.0, 1.0, 1.0)
-        self.chk_mask = Check()
-        self._closing = False
-        self.installed_thread_is_gui = None
-        self.installed_range = None
-        self.counts = []
-        self.maskSurfaceReady.connect(self.counts.append)
-
-    def _render(self):
-        pass
-
-    def _install_volume_data(self, image_data, buffer, volume, spacing, modality, scalar_range, **_geometry):
-        self.installed_thread_is_gui = QThread.currentThread() == app.thread()
-        self._image_data = image_data
-        self._volume_buffer = buffer
-        self._volume_np = volume
-        self._volume = volume
-        self.installed_range = tuple(scalar_range)
-
-h = Harness()
-volume = np.zeros((32, 32, 32), dtype=np.float32)
-zz, yy, xx = np.ogrid[:32, :32, :32]
-volume[(zz - 16) ** 2 + (yy - 16) ** 2 + (xx - 16) ** 2 < 12 ** 2] = 100.0
-h.set_volume_async(volume, (0.8, 0.8, 1.5))
-deadline = time.time() + 8
-while h._volume_task is not None and time.time() < deadline:
-    app.processEvents(); time.sleep(0.003)
-app.processEvents()
-assert h.installed_thread_is_gui is True
-assert h.installed_range == (0.0, 100.0), h.installed_range
-assert conversion_threads and conversion_threads[0] is False, conversion_threads
-
-first = np.zeros((32, 32, 32), dtype=np.uint8); first[8:24, 8:24, 8:24] = 1
-latest = np.zeros_like(first); latest[14:17, 14:17, 14:17] = 1
-# No event processing between calls: the second request replaces the first
-# pending result and must be the only one installed.
-h.set_mask_surface_async(first, (0.8, 0.8, 1.5))
-h.set_mask_surface_async(latest, (0.8, 0.8, 1.5))
-deadline = time.time() + 10
-while time.time() < deadline:
-    app.processEvents(); time.sleep(0.003)
-    if h._mask_surface_task is None and h._pending_mask_request is None:
-        break
-app.processEvents()
-assert h.counts == [27], h.counts
-assert h._mask_actor is not None
-assert len(conversion_threads) >= 2 and all(value is False for value in conversion_threads), conversion_threads
-
-# Bone isosurface filters also run without touching a Qt/VTK render window.
-h.set_isosurface_async(50.0)
-deadline = time.time() + 10
-while time.time() < deadline:
-    app.processEvents(); time.sleep(0.003)
-    if h._surface_task is None and h._pending_surface_request is None:
-        break
-app.processEvents()
-assert h._surface_actor is not None
-
-# Versioned producers snapshot large masks on a worker. If the source mutates
-# between snapshot chunks, a newer request cancels the mixed copy and installs
-# only the complete latest mask.
-h._start_pending_mask_surface = VolumeViewWidget._start_pending_mask_surface.__get__(h, Harness)
-mask_shape = (33, 256, 512)  # 8 MiB chunks produce two copy steps.
-allocation_started = threading.Event()
-continue_copy = threading.Event()
-real_empty = volume_module.np.empty
-snapshot_copy_threads = []
-def gate_snapshot_allocation(shape, *args, **kwargs):
-    if tuple(shape) == mask_shape:
-        snapshot_copy_threads.append(QThread.currentThread() == app.thread())
-        if QThread.currentThread() != app.thread():
-            allocation_started.set()
-            if not continue_copy.wait(8):
-                raise RuntimeError("timed out waiting to begin mask snapshot")
-    return real_empty(shape, *args, **kwargs)
-volume_module.np.empty = gate_snapshot_allocation
-changing_mask = np.zeros(mask_shape, dtype=np.uint16)
-changing_mask[2:5, 40:50, 40:50] = 1
-h._volume_np = changing_mask  # keep the large concurrency fixture grid-aligned
-handle = h.set_mask_surface_async(
-    changing_mask, (1.0, 1.0, 1.0), snapshot_in_worker=True
-)
-deadline = time.time() + 8
-while not allocation_started.is_set() and time.time() < deadline:
-    app.processEvents(); time.sleep(0.002)
-assert allocation_started.is_set(), "worker did not start the mask snapshot"
-
-class MutateDuringSnapshot(QObject):
-    def __init__(self):
-        super().__init__()
-        self.did_mutate = False
-
-    @Slot(int, int, str)
-    def on_progress(self, _value, _total, text):
-        if self.did_mutate or "Snapshotting segmentation mask (2/2)" not in text:
-            return
-        self.did_mutate = True
-        changing_mask[2:5, 40:50, 40:50] = 0
-        changing_mask[32, 100:110, 100:110] = 1
-        h.set_mask_surface_async(
-            changing_mask, (1.0, 1.0, 1.0), snapshot_in_worker=True
-        )
-
-mutator = MutateDuringSnapshot()
-handle.worker.progress_detail.connect(
-    mutator.on_progress, Qt.ConnectionType.BlockingQueuedConnection
-)
-continue_copy.set()
-# Only the first allocation is gated; the replacement request must proceed.
-volume_module.np.empty = real_empty
-deadline = time.time() + 30
-while time.time() < deadline:
-    app.processEvents(); time.sleep(0.003)
-    if h._mask_surface_task is None and h._pending_mask_request is None:
-        break
-app.processEvents()
-assert mutator.did_mutate, "source mutation did not overlap worker snapshotting"
-assert h.counts[-1] == 100, h.counts
-assert 400 not in h.counts, h.counts
-assert snapshot_copy_threads and all(value is False for value in snapshot_copy_threads), snapshot_copy_threads
-
-# Arbitrary API callers still get a strict request-time snapshot by default.
-h._mask_surface_task = None
-stable_source = np.ones((4, 4, 4), dtype=np.uint8)
-h._volume_np = stable_source
-h._start_pending_mask_surface = lambda: h._pending_mask_request
-captured_request = h.set_mask_surface_async(stable_source, (1.0, 1.0, 1.0))
-stable_source[:] = 0
-assert int(np.count_nonzero(captured_request[0])) == 64
-h.shutdown_background()
-h.close()
-app.processEvents()
-print("OK")
-'''
-    result = _run_offscreen(tmp_path, code)
-    assert result.returncode == 0, result.stderr[-4000:]
-    assert "OK" in result.stdout
 
 
 def test_segmentation_quick_and_full_statistics_run_in_worker_and_close_cancels(tmp_path):
@@ -528,98 +303,6 @@ print("OK")
     assert "OK" in result.stdout
 
 
-def test_slicer3d_mpr_refresh_runs_off_thread_and_keeps_latest_request(tmp_path):
-    code = r'''
-import threading
-import time
-from types import SimpleNamespace
-import numpy as np
-from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import QApplication, QWidget
-import medview.widgets.slicer3d_window as slicer_module
-from medview.mpr.volume_geometry import VolumeGeometry
-from medview.volume_preparation import PreparedVolume
-
-app = QApplication([])
-
-class FakeVolumeView(QWidget):
-    volumeReady = Signal()
-    maskSurfaceReady = Signal(int)
-    statusMessage = Signal(str)
-    _vtk_ok = False
-    def set_volume_async(self, *args, **kwargs):
-        return None
-    def shutdown_background(self):
-        pass
-    def set_camera_view(self, *_args):
-        pass
-
-slicer_module.VolumeViewWidget = FakeVolumeView
-shape = (8, 12, 14)
-volume = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
-geometry = VolumeGeometry(shape=shape, spacing_row=1.2, spacing_col=0.8, spacing_slice=2.0)
-images = [SimpleNamespace(
-    window_center=40.0,
-    window_width=400.0,
-    modality="CT",
-    series_description="test",
-    body_part_examined="HEAD",
-    dataset=SimpleNamespace(ImagePositionPatient=[0.0, 0.0, float(i)], ProtocolName=""),
-) for i in range(shape[0])]
-prepared = PreparedVolume(
-    images=images,
-    volume=volume,
-    geometry=geometry,
-    spacing_row=1.2,
-    spacing_col=0.8,
-    spacing_slice=2.0,
-    slice_spacing_report={},
-    decode_errors=[],
-    min_value=float(volume.min()),
-    max_value=float(volume.max()),
-)
-
-real_normalize = slicer_module._normalize_to_u8
-normalization_threads = []
-started = threading.Event()
-def track_normalize(array, wc, ww):
-    normalization_threads.append(QThread.currentThread() == app.thread())
-    if not started.is_set():
-        started.set()
-        time.sleep(0.06)
-    return real_normalize(array, wc, ww)
-slicer_module._normalize_to_u8 = track_normalize
-
-window = slicer_module.Slicer3DWindow(images, prepared_volume=prepared)
-deadline = time.time() + 4
-while not started.is_set() and time.time() < deadline:
-    app.processEvents(); time.sleep(0.002)
-assert started.is_set(), "slicer MPR worker did not start"
-window.axial.slider.setValue(6)
-window.coronal.slider.setValue(5)
-window.sagittal.slider.setValue(7)
-window.mode_combo.setCurrentText("MIP")
-window.slab_spin.setValue(5)
-deadline = time.time() + 10
-while time.time() < deadline:
-    app.processEvents(); time.sleep(0.003)
-    if (window._mpr_refresh_task is None
-            and window._mpr_pending_request is None
-            and not window._mpr_debounce_timer.isActive()):
-        break
-app.processEvents()
-assert normalization_threads and not any(normalization_threads), normalization_threads
-assert window.axial.index_label.text() == "7 / 8", window.axial.index_label.text()
-assert window.coronal.index_label.text() == "6 / 12", window.coronal.index_label.text()
-assert window.sagittal.index_label.text() == "8 / 14", window.sagittal.index_label.text()
-window.shutdown_background()
-window.close()
-app.processEvents()
-print("OK")
-'''
-    result = _run_offscreen(tmp_path, code)
-    assert result.returncode == 0, result.stderr[-4000:]
-    assert "OK" in result.stdout
 
 
 def test_legacy_mpr_dialog_refresh_is_worker_backed(tmp_path):
@@ -785,71 +468,6 @@ print("OK")
     assert "OK" in result.stdout
 
 
-def test_ready_volume_is_shared_with_open_mpr_and_segmentation_workspaces(tmp_path):
-    code = r'''
-from types import SimpleNamespace
-import numpy as np
-from PySide6.QtWidgets import QApplication
-from medview.main_window import MainWindow
-from medview.mpr.volume_geometry import VolumeGeometry
-from medview.volume_preparation import PreparedVolume
-from medview.widgets.mpr_workstation import MPRWorkstation
-from medview.widgets.segmentation_dialog import SegmentationDialog
-
-app = QApplication([])
-window = MainWindow()
-series = SimpleNamespace(images=[object(), object()])
-window._current_series = series
-shape = (4, 6, 8)
-volume = np.zeros(shape, dtype=np.float32)
-images = [
-    SimpleNamespace(
-        window_center=40.0,
-        window_width=400.0,
-        modality="CT",
-        series_description="shared test",
-        photometric="MONOCHROME2",
-        voi_lut_function="LINEAR",
-        dataset=None,
-    )
-    for _ in range(shape[0])
-]
-prepared = PreparedVolume(
-    images=images,
-    volume=volume,
-    geometry=VolumeGeometry(shape=shape),
-    spacing_row=1.0,
-    spacing_col=1.0,
-    spacing_slice=1.0,
-    slice_spacing_report={},
-    decode_errors=[],
-    min_value=0.0,
-    max_value=0.0,
-)
-mpr = MPRWorkstation([], defer_volume_build=True)
-seg = SegmentationDialog([], standalone=False, defer_volume_build=True)
-window._mpr_dialog = mpr
-window._mpr_tab_series_id = id(series)
-window._seg_tab_widget = seg
-window._seg_tab_series_id = id(series)
-
-window._remember_prepared_volume(prepared, series)
-assert window._prepared_volume_for_series(series) is prepared
-assert mpr.engine is not None and mpr.engine.volume is volume
-assert seg.volume is volume and seg._prepared_volume is prepared
-assert mpr._volume_prepare_task is None
-assert seg._volume_prepare_task is None
-
-mpr.shutdown_background()
-seg.shutdown_background()
-seg.close()
-window.close()
-app.processEvents()
-print("OK")
-'''
-    result = _run_offscreen(tmp_path, code)
-    assert result.returncode == 0, result.stderr[-4000:]
-    assert "OK" in result.stdout
 
 
 def test_surface_export_uses_call_time_label_and_mask_snapshots(tmp_path):
@@ -1044,6 +662,7 @@ root = Path(os.environ["HOME"])
 paths = {
     "Export Mask": root / "mask.npy",
     "Export NIfTI": root / "mask.nii.gz",
+    "Export Active Segment Mask": root / "active_segment.nii.gz",
     "Export NRRD": root / "mask.nrrd",
     "Export labels (.npy)": root / "labels.npy",
     "Save Segmentation Session": root / "session.seg.npz",
@@ -1054,6 +673,7 @@ def capture_task(title, _label, fn, **_kwargs):
     captured[title] = fn
 dialog._run_io_with_progress = capture_task
 nifti_seen = []
+active_nifti_seen = []
 nrrd_seen = []
 nifti_module.export_labelmap_nifti = lambda _path, labels, **_kwargs: nifti_seen.append(np.array(labels, copy=True))
 nrrd_module.save_nrrd = lambda _path, labels, **_kwargs: nrrd_seen.append(np.array(labels, copy=True))
@@ -1079,6 +699,22 @@ work = wait_work("Export NIfTI")
 dialog.seg_model.labels[:] = 0
 work()
 assert len(nifti_seen) == 1 and int(nifti_seen[0].sum()) == 120, int(nifti_seen[0].sum())
+
+# Active-segment export is a binary mask, not the full labelmap, and uses the
+# same geometry-preserving NIfTI writer and immutable worker snapshot.
+dialog.seg_model.labels[:] = 0
+dialog.seg_model.labels[1:3, 1:3, 1:3] = 1
+dialog.seg_model.labels[3:4, 3:5, 3:5] = 2
+dialog.seg_model.active_label = 1
+dialog.mask[:] = 0
+dialog.mask[1:3, 1:3, 1:3] = 1
+dialog._export_active_segment_nifti()
+work = wait_work("Export Active Segment")
+dialog.seg_model.labels[:] = 0
+work()
+assert len(nifti_seen) == 2
+active = nifti_seen[-1]
+assert set(np.unique(active)) == {0, 1} and int(active.sum()) == 8, (np.unique(active), active.sum())
 
 dialog.mask[:] = 1
 dialog.seg_model.labels[:] = 1

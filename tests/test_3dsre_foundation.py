@@ -9,7 +9,7 @@ pytest.importorskip("skimage")
 pytest.importorskip("trimesh")
 from medview.segmentation.engine3d import SegmentationRegistry
 from medview.segmentation.organ_reconstruction import PatientGrid
-from medview.segmentation.threejs_mesh_service import MeshBuildOptions, _load_nifti_lps
+from medview.segmentation.mesh_reconstruction import MeshBuildOptions, _load_nifti_lps
 
 
 def _save(path, data, affine=None, qform=None):

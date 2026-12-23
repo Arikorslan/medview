@@ -22,6 +22,8 @@ main.show()
 app.processEvents()
 assert main.browser_dock.isHidden()
 assert not main.center_tabs.tabBar().isVisible()
+assert main.center_tabs.count() == 3
+assert all("3D" not in main.center_tabs.tabText(i) for i in range(main.center_tabs.count()))
 assert len(main.application_menu_button.menu().actions()) >= 5
 assert len(main.measure_menu_button.menu().actions()) == 4
 assert main.application_menu_button.toolTip()
@@ -39,7 +41,7 @@ seg.show()
 app.processEvents()
 assert seg._left_panel.isHidden() and seg._right_panel.isHidden()
 assert seg._view_layout.width() * seg._view_layout.height() / (seg.width() * seg.height()) > 0.90
-for button in (seg.btn_toggle_left, seg.btn_toggle_right, seg.btn_undo, seg.btn_redo, seg.btn_preview_3d):
+for button in (seg.btn_toggle_left, seg.btn_toggle_right, seg.btn_undo, seg.btn_redo):
     assert button.toolTip() and button.accessibleName() and not button.icon().isNull()
 seg.btn_toggle_left.click()
 seg.btn_toggle_right.click()

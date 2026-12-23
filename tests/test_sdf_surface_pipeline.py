@@ -7,6 +7,18 @@ from medview.segmentation.organ_reconstruction import PatientGrid
 from medview.segmentation.engine3d.sdf_surface import SDFProfile, PROFILES, reconstruct_sdf_surface
 
 
+def test_adaptive_smoothing_scales_with_physical_mask_size_without_mutation():
+    from medview.segmentation.engine3d.sdf_surface import adaptive_smoothing_sigma_mm
+    small=np.zeros((30,30,30),np.uint8);small[12:18,12:18,12:18]=1
+    large=np.zeros_like(small);large[5:25,5:25,5:25]=1
+    grid=PatientGrid(small.shape,(.8,.8,.8),(0,0,0),np.eye(3))
+    before=small.copy()
+    sigma_small=adaptive_smoothing_sigma_mm(small,grid)
+    sigma_large=adaptive_smoothing_sigma_mm(large,grid)
+    assert .4<=sigma_small<sigma_large<=1.0
+    np.testing.assert_array_equal(small,before)
+
+
 def test_anisotropic_rotated_sphere_extracts_and_retains_patient_position():
     shape=(25,45,45);z,y,x=np.ogrid[:25,:45,:45]
     mask=(((x-22)*.7)**2+((y-22)*.7)**2+((z-12)*2.1)**2<=8**2).astype('uint8')
@@ -16,6 +28,7 @@ def test_anisotropic_rotated_sphere_extracts_and_retains_patient_position():
     result=reconstruct_sdf_surface(mask,grid,profile=PROFILES['high_quality'])
     report=result.report
     assert report['target_spacing_xyz_mm']==pytest.approx([.7]*3)
+    assert report['field_resampling_method']=='native physical EDT sampled trilinearly onto isotropic grid'
     assert result.surface.is_watertight and result.surface.is_winding_consistent
     np.testing.assert_allclose(result.surface.bounds.mean(axis=0),grid.point_lps((22,22,12)),atol=.8)
     assert report['voxel_center_dice']>.9
@@ -80,7 +93,7 @@ def test_resource_limit_and_invalid_input_are_reported():
 def test_named_pair_export_manifest_transform_and_material(tmp_path):
     import json,struct
     from medview.segmentation.engine3d.sdf_export import export_sdf_pair
-    from medview.segmentation.threejs_mesh_service import LPS_TO_GLTF_Y_UP
+    from medview.segmentation.mesh_reconstruction import LPS_TO_GLTF_Y_UP
     mask=np.zeros((20,20,20),np.uint8);mask[5:15,5:15,5:15]=1
     grid=PatientGrid(mask.shape,(1,1,1),(23,-31,41),np.eye(3))
     result=reconstruct_sdf_surface(mask,grid,profile=SDFProfile('test',0))
@@ -173,31 +186,32 @@ def test_chunked_field_sampling_matches_single_full_volume_resampling():
     actual=_sample_reference_grid(field,target,target.shape_zyx)
     reverse=np.eye(3)[::-1]; matrix=reverse@np.linalg.solve(field.grid.basis_xyz,target.basis_xyz)@reverse
     shift=reverse@np.linalg.solve(field.grid.basis_xyz,np.asarray(target.origin_xyz)-np.asarray(field.grid.origin_xyz))
-    expected=ndimage.affine_transform(field.values_zyx,matrix,offset=shift,output_shape=target.shape_zyx,order=1,mode='constant',cval=-1,prefilter=False)>=0
+    expected=ndimage.affine_transform(field.values_zyx,matrix,offset=shift,output_shape=target.shape_zyx,order=1,mode='constant',cval=1,prefilter=False)<=0
     np.testing.assert_array_equal(actual,expected)
 
 
 def test_viewer_adapter_rejects_detected_small_component_loss():
-    from medview.segmentation.engine3d.sdf_viewer_adapter import build_sdf_viewer_assets
+    from medview.segmentation.engine3d.sdf_mesh_builder import build_sdf_mesh_assets
     mask=np.zeros((30,30,30),np.uint8);mask[5:20,5:20,5:20]=1;mask[24,24,24]=1
     before=mask.copy();grid=PatientGrid(mask.shape,(1,1,1),(0,0,0),np.eye(3))
     with pytest.raises(ValueError,match='topology or component change'):
-        build_sdf_viewer_assets(mask,grid,organ_id='a',name='Organ',profile_name='high_quality',sigma_mm=2)
+        build_sdf_mesh_assets(mask,grid,organ_id='a',name='Organ',profile_name='high_quality',sigma_mm=2)
     np.testing.assert_array_equal(mask,before)
 
 
 def test_reference_reuse_requires_matching_source_and_geometry():
-    from medview.segmentation.engine3d.sdf_viewer_adapter import build_sdf_viewer_assets
+    from medview.segmentation.engine3d.sdf_mesh_builder import build_sdf_mesh_assets
     mask=np.zeros((18,18,18),np.uint8);mask[5:13,5:13,5:13]=1
     grid=PatientGrid(mask.shape,(1,1,1),(0,0,0),np.eye(3))
     kw=dict(organ_id='a',name='Organ',profile_name='preview',sigma_mm=0)
-    first,raw=build_sdf_viewer_assets(mask,grid,**kw)
-    second,_=build_sdf_viewer_assets(mask,grid,reference_glb=raw,reference_fingerprint=first.metadata['source_fingerprint'],**kw)
+    first,raw=build_sdf_mesh_assets(mask,grid,**kw)
+    assert not any('reduced from' in warning for warning in first.metadata['sdf_qa']['warnings'])
+    second,_=build_sdf_mesh_assets(mask,grid,reference_glb=raw,reference_fingerprint=first.metadata['source_fingerprint'],**kw)
     assert second.metadata['sdf_qa']['reference_reused_from_glb']
     mask[5,5,5]=0
-    third,_=build_sdf_viewer_assets(mask,grid,reference_glb=raw,reference_fingerprint=first.metadata['source_fingerprint'],**kw)
+    third,_=build_sdf_mesh_assets(mask,grid,reference_glb=raw,reference_fingerprint=first.metadata['source_fingerprint'],**kw)
     assert third.metadata['source_fingerprint']!=first.metadata['source_fingerprint']
     assert not third.metadata['sdf_qa']['reference_reused_from_glb']
     moved=PatientGrid(mask.shape,(1,1,1),(12,0,0),np.eye(3))
-    fourth,_=build_sdf_viewer_assets(mask,moved,reference_glb=raw,reference_fingerprint=third.metadata['source_fingerprint'],**kw)
+    fourth,_=build_sdf_mesh_assets(mask,moved,reference_glb=raw,reference_fingerprint=third.metadata['source_fingerprint'],**kw)
     assert not fourth.metadata['sdf_qa']['reference_reused_from_glb']

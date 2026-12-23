@@ -313,6 +313,19 @@ def _stop_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _is_windows_missing_part_error(return_code: int, output_lines) -> bool:
+    """Recognize TotalSegmentator/nnU-Net's Windows split-part file race."""
+    if os.name != "nt" or int(return_code) == 0:
+        return False
+    text = "\\n".join(str(line) for line in output_lines).casefold()
+    return (
+        "filenotfounderror" in text
+        and "nnunet_tmp_" in text
+        and "s01.nii.gz" in text
+        and "parts" in text
+    )
+
+
 def _run_cli(
     command: list[str],
     *,
@@ -502,10 +515,46 @@ def run_totalsegmentator(
             is_cancelled=is_cancelled,
         )
         elapsed = time.monotonic() - started
+        fast_fallback_reason = ""
         if cancelled():
             raise RuntimeError("Job cancelled by user")
+        if _is_windows_missing_part_error(return_code, tail) and not fast:
+            # Upstream nnU-Net's full-resolution, five-model split can lose a
+            # temporary s01 part on Windows. Retry once with TotalSegmentator's
+            # official 3 mm fast model, which produces the same class set at a
+            # lower spatial resolution. Expose this change in job progress and
+            # provenance rather than silently claiming a full-resolution run.
+            fast_fallback_reason = (
+                "Full-resolution TotalSegmentator hit the Windows nnU-Net temporary-part "
+                "FileNotFoundError; retried with the upstream --fast 3 mm model."
+            )
+            report(0.28, fast_fallback_reason + " The result has lower spatial resolution.")
+            try:
+                output_mask_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            fallback_log_path = backend_dir / "totalsegmentator-fast-fallback.log"
+            fallback_command = [*command, "--fast"]
+            fallback_started = time.monotonic()
+            return_code, tail = _run_cli(
+                fallback_command,
+                work_dir=backend_dir,
+                log_path=fallback_log_path,
+                env=env,
+                progress=progress,
+                is_cancelled=is_cancelled,
+            )
+            elapsed += time.monotonic() - fallback_started
+            log_path = fallback_log_path
+            fast = True
+            if cancelled():
+                raise RuntimeError("Job cancelled by user")
+            if return_code == 0:
+                report(0.80, "Fast-mode retry succeeded; all task labels are present at lower spatial resolution.")
         if return_code != 0:
             detail = " | ".join(tail[-12:])[-2400:] or "(no CLI output)"
+            if fast_fallback_reason:
+                detail = f"Full-resolution Windows attempt failed and Fast retry also failed. {detail}"
             raise RuntimeError(
                 f"TotalSegmentator exited with code {return_code}. Log: {log_path}. Output: {detail}"
             )
@@ -553,6 +602,7 @@ def run_totalsegmentator(
         "input_meta": in_meta,
         "reference_meta": reference_meta,
         "mask_meta": mask_meta,
+        "windows_fast_fallback_reason": fast_fallback_reason or None,
         "parameters": {
             "fast": fast,
             "roi_subset": roi_subset,
@@ -578,8 +628,13 @@ def run_totalsegmentator(
         "runtime_seconds": round(elapsed, 3),
         "resampled_to_input_grid": resampled,
     })
+    warnings = []
     if resampled:
-        stats["warning"] = "Output was restored to the input physical grid with nearest-neighbor interpolation. Verify alignment visually."
+        warnings.append("Output was restored to the input physical grid with nearest-neighbor interpolation. Verify alignment visually.")
+    if fast_fallback_reason:
+        warnings.append(fast_fallback_reason + " Verify small structures carefully; the original full-resolution attempt did not complete.")
+    if warnings:
+        stats["warning"] = " ".join(warnings)
 
     return InferenceOutput(
         mask_path=str(mask_path),

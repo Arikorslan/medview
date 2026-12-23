@@ -8,6 +8,15 @@ from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 from medview.ai.service_manager import AIServiceConfig, AIServiceManager
 
 
+def test_service_config_tracks_documented_endpoint_environment(monkeypatch):
+    monkeypatch.setenv("MEDVIEW_AI_HOST", "127.0.0.1")
+    monkeypatch.setenv("MEDVIEW_AI_PORT", "8877")
+    cfg = AIServiceConfig()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8877
+    assert cfg.base_url == "http://127.0.0.1:8877/api/v1"
+
+
 def test_service_start_probe_does_not_block_the_gui_thread():
     app = QCoreApplication.instance() or QCoreApplication([])
     manager = AIServiceManager(AIServiceConfig())

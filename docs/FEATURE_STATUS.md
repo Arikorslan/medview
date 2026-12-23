@@ -55,17 +55,17 @@ Legend:
 - 🟡 Persistent annotations and DICOM-compatible exports (in-session + PNG export ✅; persistent annotation files/DICOM SR/PR ⬜)
 
 ## 4. Advanced Image Reconstruction
+
+An optional on-demand Three.js surface preview is integrated in the Segmentation workspace. Reconstruction remains a display derivative; the editable mask is authoritative. Install `requirements-3d.txt` for the Qt WebEngine host.
 - ✅ Multiplanar Reconstruction (MPR) (orthogonal, numpy-based)
 - ✅ Axial, coronal and sagittal reconstruction
 - ✅ Oblique MPR (in-plane rotation + coronal/sagittal tilt via the MPR workstation oblique viewport)
-- 🟡 3D organ preview (Segmentation → **3D Organ View** opens axial/coronal/sagittal MPR plus a VTK 3D volume and separately colored surfaces for every non-empty visible label; active segment styling drives the MPR overlay, and a pick on the composite visible surface maps patient LPS back to the source volume and moves all three MPR sliders. Multi-label surfaces are extracted asynchronously in one discrete VTK pass. Origin, spacing and direction are propagated to VTK. Requires optional VTK; renders existing labels and does not automatically segment organs or detect lesions; the main-window 3D tab remains unwired.)
 - ✅ Maximum Intensity Projection (MIP)
 - ✅ Minimum Intensity Projection (MinIP)
 - ✅ Average Intensity Projection (AIP)
 - ✅ Slab reconstruction (slab thickness control)
 - 🟡 Curved Planar Reconstruction (CPR) (centreline-point CPR workflow in the MPR workstation oblique viewport; basic — validate)
 - 🟡 Volume cropping and clipping ⬜
-- 🟡 3D surface rendering (interactive VTK surface in the Segmentation 3D Organ View; STL/OBJ/PLY/VTK export via marching cubes remains an optional scikit-image/SciPy path)
 
 ## 5. Segmentation and Image Processing
 - ✅ Manual segmentation with brush and eraser (slice + 3D brush, freehand/polygon/rectangle/ellipse fill, undo/redo with compressed budgeted history)
@@ -73,7 +73,7 @@ Legend:
 - ✅ Region growing and connected component analysis (seed region growing, connected components)
 - ✅ Watershed segmentation (gradient watershed on seeded ROI; morphological Chan–Vese active contour also available)
 - ✅ Multiple segmentation labels and masks (per-label visibility, opacity, lock, rename, merge/delete, colour)
-- ✅ 3D surface generation (STL / OBJ / PLY / VTK export via marching cubes when scipy/skimage available)
+- ✅ Mesh generation/export (STL / OBJ / PLY / VTK; exported meshes are not rendered in-app)
 - ✅ Segmentation volume calculations (mm³ / cm³, voxel counts, bounding box, centroid in patient space — uses the volume geometry)
 - 🟡 DICOM SEG import and export (export/import implemented with highdicom; per-segment algorithm provenance MANUAL/SEMIAUTOMATIC/AUTOMATIC recorded in export and preserved on import; frame mapping by SOP UID or ImagePositionPatient)
 - 🟡 AI-assisted segmentation (local service; MONAI spleen-bundle target plus optional TotalSegmentator CT `total` / MR `total_mr`; fake-CLI tests cover routing/cancellation/labels; real model weights and clinical performance not validated)
@@ -164,7 +164,7 @@ Legend:
 - 🟡 Spatial orientation and positioning validation (synthetic LPS/gantry-tilt tests; reference-DICOM coverage pending)
 - 🟡 Measurement accuracy testing (manual/smoke checks done)
 - 🟡 MPR correspondence testing (synthetic linked-pick and overlay regression tests; reference-viewer validation pending)
-- 🟡 Automated synthetic tests cover patient-space VTK affine/gantry tilt, clipping bounds, LPS camera sides, active-mask MPR overlay, multi-label surface extraction/color lookup, async installation, surface picking and linked crosshair mapping; reference-viewer and clinical validation remain outstanding
+- ✅ Automated tests cover segmentation geometry, mask immutability, patient-space metadata, MPR transforms, and mesh export; no in-app 3D rendering tests remain
 - ⬜ Compressed image compatibility testing matrix
 - ⬜ Multi-frame testing
 - ⬜ Large-study performance testing
@@ -178,8 +178,8 @@ Legend:
 - ✅ DICOM parsing: pydicom
 - 🟡 DICOM compression: GDCM/pylibjpeg (optional integration supported via environment)
 - 🟡 Medical image processing: SimpleITK (not yet integrated)
-- 🟡 2D/3D rendering: NumPy for MPR; optional VTK is integrated in the Segmentation 3D Organ View, but not in the main-window 3D tab
-- ⬜ 3D convenience layer: PyVista
+- ✅ 2D rendering/MPR
+- 🟡 Optional in-app 3D surface preview: Three.js via Qt WebEngine (active-segment preview; no VTK renderer)
 - ✅ Numerical processing: NumPy (SciPy optional/not required yet)
 - ⬜ Segmentation: scikit-image (available in environment; not yet wired into UI)
 - 🟡 Database: SQLite (planned for persistent study index/audit; not yet wired)
@@ -198,4 +198,4 @@ Legend:
 
 ## Notes on "all features met"
 The codebase now includes working implementations for the core viewer workflow and several advanced features (lazy loading/LRU, MPR+MIP/MinIP/AIP, PACS C-ECHO/C-FIND/C-GET/C-MOVE/C-STORE, anonymization, exports, icon UI).
-Some items in the full professional spec (the main-window 3D tab, DICOMweb, SR export, RBAC/audit DB, hanging protocols, reference-viewer QA, and regulatory-grade GSDF/calibration) are **not fully implemented yet** and require additional development and formal validation. The Segmentation → 3D Organ View can display current visible label surfaces together, but this prototype has not been validated for clinical use and does not automatically detect lesions. Status entries above were reconciled with the code in the deep-scan round #2 pass — see [scan_reports/SCAN_ROUND2_FINDINGS.md](scan_reports/SCAN_ROUND2_FINDINGS.md).
+The in-app 3D renderer has been removed. Mesh reconstruction/export remains a separate file-output path. Other missing items (DICOMweb, SR export, RBAC/audit DB, hanging protocols, reference-viewer QA, and regulatory-grade GSDF/calibration) require additional development and formal validation. Status entries above were reconciled with the code in the deep-scan round #2 pass — see [scan_reports/SCAN_ROUND2_FINDINGS.md](scan_reports/SCAN_ROUND2_FINDINGS.md).

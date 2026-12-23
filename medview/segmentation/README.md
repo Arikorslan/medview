@@ -12,6 +12,7 @@ This package holds segmentation data structures, algorithms, analysis, and IO he
   - `nrrd_io.py` (NRRD)
   - `dicom_seg.py` (DICOM SEG; best-effort, requires highdicom/pydicom)
   - `mesh_export.py` (mesh/contour export helpers)
+- `mesh_reconstruction.py` — independent NIfTI mask → patient-space mesh/GLB reconstruction and export (not an in-app viewer). The default binary-mask Marching Cubes path is unchanged; callers may opt into physical-space SDF zero-level extraction with `MeshBuildOptions(surface_method="sdf", sdf_sigma_mm=...)`. SDF sigma affects derived mesh output only and must be compared with the unchanged source mask/slices; it is not a mask-editing operation or clinical accuracy guarantee. Mesh reconstruction/export does not open a 3D rendering window; inspect exported files with an external tool if needed.
 - `ai/` — segmentation+AI bridge/placeholders.
 
 ## Guidelines

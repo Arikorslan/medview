@@ -14,7 +14,7 @@ This guide explains the MedView codebase structure, runtime architecture, and ho
 MedView is a desktop DICOM viewer (PySide6) with:
 - 2D DICOM viewing (W/L, pan/zoom, cine, measurements)
 - MPR workstation (axial/coronal/sagittal, oblique support in engine)
-- Segmentation workspace (manual/semi-auto tools, mask import/export, 3D preview window)
+- Segmentation workspace (manual/semi-auto tools, TotalSegmentator, mask import/export, 2D MPR review)
 - PACS networking (pynetdicom; optional)
 - Optional **local AI segmentation service** (FastAPI + MONAI/PyTorch and optional TotalSegmentator) that runs as a separate process
 
@@ -82,8 +82,7 @@ medview/                          # project root
       wl_panel.py                 # window/level panel
       metadata_panel.py           # DICOM tag table
       mpr_dialog.py               # legacy/simple MPR dialog
-      mpr_workstation.py          # MPR workstation (current embedded tab)
-      slicer3d_window.py          # 3D/MPR view window (mask/volume preview)
+      mpr_workstation.py          # 2D orthogonal/oblique/CPR workstation
       segmentation_dialog.py      # segmentation workspace (large, central UI)
       pacs_dialog.py              # PACS UI
       body_localizer.py           # body localizer widget
@@ -198,30 +197,9 @@ direction matrix **transposed** (axis directions are *columns*:
 `SetDirection` or building a NIfTI affine — passing the row-layout directly
 silently mis-orients coronal/sagittal/oblique volumes.
 
-### 3.4 Liver-first 3D organ preview
+### 3.4 Mesh reconstruction and export
 
-The Segmentation toolbar's **3D Organ View** opens `Slicer3DWindow` with the
-shared `PreparedVolume` (no duplicate DICOM decode/stack), the active segment
-mask for MPR, and the full multi-label segmentation map for 3D surfaces.
-`VolumeGeometry.direction_matrix_xyz`, the source LPS origin, and
-`(col, row, slice)` spacing are passed to VTK for both the CT and label image.
-A single `vtkDiscreteFlyingEdges3D` pass extracts every non-empty visible label;
-a categorical RGBA lookup table applies each segment's color and opacity. MPR
-preparation and mesh generation stay off the UI thread, while Qt/VTK actors and
-image widgets are updated on the GUI thread.
-
-The three MPR panes composite the active segment in its configured style. The
-3D view can show all visible labeled structures together; clicking a rendered
-surface is picked in patient coordinates (LPS mm), transformed with
-`VolumeGeometry.patient_to_voxel()`, and used to set the axial, coronal and
-sagittal indices. This renders existing labels; it does not automatically
-segment organs or detect lesions and is not a surgical-planning/resectability
-workflow. AI masks continue through the separate local service and remain
-candidates for user review.
-
----
-
-## 4) Main GUI modules (where to change what)
+Mesh reconstruction is an offline/file-output operation, separate from the in-app segmentation renderer (which is not included in this build). It must consume validated masks and patient-space geometry without mutating source labels. Mesh files can be exported for inspection in external software.
 
 ### `medview/app.py`
 - App startup, global icon, QApplication setup.

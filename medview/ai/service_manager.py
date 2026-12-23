@@ -11,6 +11,7 @@ from typing import Optional
 import os
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
@@ -21,6 +22,21 @@ class AIServiceConfig:
     port: int = 8765
     python_executable: str = ""
     project_root: str = ""
+
+    def __post_init__(self) -> None:
+        # Keep the GUI pointed at the same local endpoint as a manually started
+        # service configured through the documented environment variables.
+        if self.host == "127.0.0.1":
+            self.host = os.environ.get("MEDVIEW_AI_HOST", self.host).strip() or self.host
+        if self.port == 8765:
+            raw_port = os.environ.get("MEDVIEW_AI_PORT", "").strip()
+            if raw_port:
+                try:
+                    port = int(raw_port)
+                    if 1 <= port <= 65535:
+                        self.port = port
+                except ValueError:
+                    pass
 
     @property
     def base_url(self) -> str:
@@ -64,13 +80,22 @@ class AIServiceManager(QObject):
         return sys.executable
 
     def _is_service_reachable(self) -> bool:
-        try:
-            import urllib.request
-            req = urllib.request.Request(self.config.base_url + "/health", method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
+        """Probe health with short retries to avoid spawning a duplicate service
+        after one transient timeout while an existing API is busy or starting.
+        This always runs in the manager's background probe thread.
+        """
+        import urllib.request
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(self.config.base_url + "/health", method="GET")
+                with urllib.request.urlopen(req, timeout=1.25) as resp:
+                    if resp.status == 200:
+                        return True
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(0.35)
+        return False
 
     def start_service(self) -> bool:
         if self.is_running():

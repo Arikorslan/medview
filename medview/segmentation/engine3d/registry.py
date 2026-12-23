@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from ..organ_reconstruction import PatientGrid, grid_from_nifti_metadata, grids_match
-from ..threejs_mesh_service import MeshBuildOptions, OrganMeshAsset, _load_nifti_lps, build_organ_glb
+from ..mesh_reconstruction import MeshBuildOptions, OrganMeshAsset, _load_nifti_lps, build_organ_glb
 
 
 @dataclass(frozen=True, slots=True)

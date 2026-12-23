@@ -257,6 +257,8 @@ def _run_cancellable_subprocess(
     timeout_s: float,
     is_cancelled: Callable[[], bool] | None = None,
     progress: Callable[[float, str], None] | None = None,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, list[str]]:
     """Run a long CLI without blocking cancellation checks or filling a pipe."""
     kwargs: dict[str, Any] = {}
@@ -278,6 +280,8 @@ def _run_cancellable_subprocess(
             text=True,
             encoding="utf-8",
             errors="replace",
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
             **kwargs,
         )
         try:
@@ -316,7 +320,7 @@ class InferenceOutput:
     stats: dict[str, Any]
 
 
-ENGINE_VERSION = "2026-12-14-official-monai-spleen-workflow-v3"
+ENGINE_VERSION = "2026-12-14-official-monai-spleen-ct-adapters-v4"
 
 class InferenceEngine:
     def __init__(self, models_dir: Path):
@@ -447,9 +451,6 @@ class InferenceEngine:
     ) -> InferenceOutput:
         """Development-only pipeline test (NOT AI)."""
         parameters = parameters or {}
-        adapter = get_adapter(model_id)
-        if adapter:
-            parameters = adapter.prepare_parameters(parameters)
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         def report(p: float, msg: str) -> None:
@@ -521,6 +522,111 @@ class InferenceEngine:
             stats=self._mask_stats(mask),
         )
 
+    def _run_supported_ct_bundle_cli(
+        self,
+        *,
+        model_id: str,
+        bundle_dir: Path,
+        config_file: Path,
+        input_path: Path,
+        output_dir: Path,
+        device: str,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path:
+        """Run a catalog CT bundle through its official initialized CLI workflow.
+
+        Every invocation gets an empty output directory; only a NIfTI produced
+        by this invocation is accepted. Bundle config transforms (including
+        inverse spatial transforms) remain authoritative.
+        """
+        from ..models.supported_ct_bundles import SUPPORTED_CT_BUNDLES
+
+        if model_id not in SUPPORTED_CT_BUNDLES:
+            raise ValueError(f"No supported CT bundle adapter for {model_id}")
+        config_text = config_file.read_text(encoding="utf-8")
+        if "run:" not in config_text and '"run"' not in config_text:
+            raise ValueError(f"Bundle config {config_file.name} has no official run workflow")
+        if "initialize:" not in config_text and '"initialize"' not in config_text:
+            raise ValueError(f"Bundle config {config_file.name} has no checkpoint initialization workflow")
+        model_dir = bundle_dir / "models"
+        checkpoint = "dynunet_FT.pt" if model_id == "pediatric_abdominal_ct_segmentation" else "model.pt"
+        required = [checkpoint]
+        if model_id in {"multi_organ_segmentation", "pancreas_ct_dints_segmentation"}:
+            required.append("search_code_18590.pt")
+        missing = [name for name in required if not (model_dir / name).is_file()]
+        if missing:
+            raise FileNotFoundError(f"Bundle {model_id} is missing checkpoint file(s): {missing}")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        raw_output = Path(tempfile.mkdtemp(prefix=f"monai_{model_id}_", dir=str(output_dir)))
+        meta_file = bundle_dir / "configs" / "metadata.json"
+        logging_file = bundle_dir / "configs" / "logging.conf"
+        command = [
+            sys.executable, "-m", "monai.bundle", "run",
+            "--config_file", str(config_file),
+            "--bundle_root", str(bundle_dir),
+        ]
+        if meta_file.is_file():
+            command.extend(["--meta_file", str(meta_file)])
+        if logging_file.is_file():
+            command.extend(["--logging_file", str(logging_file)])
+
+        # These bundle datasets use either a path list or Decathlon-style
+        # dictionaries; preserve each config's expected shape.
+        decathlon_style = model_id in {
+            "multi_organ_segmentation", "pancreas_ct_dints_segmentation",
+            "pediatric_abdominal_ct_segmentation",
+        }
+        data = [{"image": str(input_path)}] if decathlon_style else [str(input_path)]
+        command.extend([
+            "--device", device,
+            "--datalist", json.dumps(data),
+            "--output_dir", str(raw_output),
+            "--dataloader#num_workers", "0",
+        ])
+        if device.startswith("cuda"):
+            command.extend(["--evaluator#amp", "true"])
+        else:
+            command.extend(["--evaluator#amp", "false", "--inferer#sw_batch_size", "1"])
+
+        env = os.environ.copy()
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("MKL_NUM_THREADS", "1")
+        if model_id == "pediatric_abdominal_ct_segmentation":
+            # This bundle imports its bundled utility module from `scripts`.
+            old_path = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = str(bundle_dir) + (os.pathsep + old_path if old_path else "")
+
+        log_path = output_dir / f"{model_id}_monai_cli.log"
+        if progress:
+            progress(0.4, f"Running {model_id} official bundle workflow on {device}")
+        code, tail = _run_cancellable_subprocess(
+            command,
+            log_path=log_path,
+            timeout_s=60 * 60,
+            is_cancelled=is_cancelled,
+            progress=progress,
+            cwd=bundle_dir if model_id == "pediatric_abdominal_ct_segmentation" else None,
+            env=env,
+        )
+        if code != 0:
+            detail = " | ".join(tail[-12:])[-2400:] or "(no CLI output)"
+            raise RuntimeError(
+                f"MONAI {model_id} workflow failed (exit {code}); see {log_path}: {detail}"
+            )
+        candidates = [
+            p for p in raw_output.rglob("*")
+            if p.is_file() and (p.name.lower().endswith(".nii.gz") or p.name.lower().endswith(".nii"))
+        ]
+        if len(candidates) != 1:
+            listing = [str(p.relative_to(raw_output)) for p in candidates[:12]]
+            raise RuntimeError(
+                f"{model_id} workflow must produce exactly one NIfTI mask in its fresh output folder; "
+                f"found {len(candidates)}: {listing}. See {log_path}"
+            )
+        return candidates[0]
+
     def run_bundle(
         self,
         *,
@@ -535,6 +641,8 @@ class InferenceEngine:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> InferenceOutput:
         parameters = parameters or {}
+        from ..models.supported_ct_bundles import SUPPORTED_CT_BUNDLES
+        supported_ct_bundle = model_id in SUPPORTED_CT_BUNDLES
         adapter = get_adapter(model_id)
         if adapter:
             parameters = adapter.prepare_parameters(parameters)
@@ -563,17 +671,14 @@ class InferenceEngine:
             raise ValueError(f"Input shape {list(input_shape)} does not match geometry manifest {expected_shape}")
 
         spleen_bundle = model_id == "spleen_ct_segmentation" and bundle_id == "spleen_ct_segmentation"
-        if spleen_bundle:
+        if spleen_bundle or supported_ct_bundle:
             modality = str(geometry.get("modality") or in_meta.get("modality") or "").strip().upper()
             if modality != "CT":
-                raise ValueError(
-                    "The MONAI spleen bundle is CT-specific. Export/select a CT volume "
-                    "with modality=CT before running this model."
-                )
-            # The CLI reloads the image in its own process. Keep only shape and
-            # metadata in the service worker rather than holding a second full
-            # 3D CT array while the network is running.
-            del volume
+                raise ValueError(f"The MONAI {model_id} bundle is CT-specific; received modality={modality or 'unknown'}.")
+            # CLI reloads the image. Keep the source array only until an NPY/NPZ
+            # input has been converted to NIfTI; then release it before inference.
+            if spleen_bundle:
+                del volume
 
         if cancelled():
             raise RuntimeError("Job cancelled by user")
@@ -589,12 +694,15 @@ class InferenceEngine:
         # PyTorch/MONAI into the long-lived service worker as well; on CPU this
         # can waste hundreds of MiB and starve the actual inference process.
         device = str(device or "auto").strip().lower()
-        if spleen_bundle:
+        if spleen_bundle or supported_ct_bundle:
+            cuda_available = _torch_cuda_available_in_subprocess()
             if device == "auto":
-                device = "cuda:0" if _torch_cuda_available_in_subprocess() else "cpu"
-            elif device.startswith("cuda") and not _torch_cuda_available_in_subprocess():
-                device = "cpu"
-            report(0.1, "Using isolated MONAI CLI runtime")
+                device = "cuda:0" if cuda_available else "cpu"
+            elif device.startswith("cuda") and not cuda_available:
+                raise RuntimeError("CUDA was requested but the AI-service Python environment cannot access a CUDA GPU")
+            if supported_ct_bundle and SUPPORTED_CT_BUNDLES[model_id]["requires_cuda"] and not device.startswith("cuda"):
+                raise RuntimeError(f"{model_id} uses CUDA-bound DiNTS checkpoint/config code and currently requires a CUDA device")
+            report(0.1, f"Using isolated MONAI CLI runtime on {device}")
         else:
             # Lazy imports retained for generic in-process bundle support.
             report(0.1, "Loading AI runtime")
@@ -631,10 +739,46 @@ class InferenceEngine:
         if cancelled():
             raise RuntimeError("Job cancelled by user")
 
+        bundle_input_path = in_path
+        if supported_ct_bundle:
+            if in_path.suffix.lower() in {".npz", ".npy"}:
+                from ..imaging.volume_io import save_volume_nifti
+                staged_dir = out_dir / "bundle_input"
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                staged_path = staged_dir / "input_volume.nii.gz"
+                input_grid = _merged_physical_geometry(in_meta, geometry)
+                spacing_xyz = input_grid.get("spacing_xyz_mm", [1.0, 1.0, 1.0])
+                spacing_zyx = list(reversed(spacing_xyz))
+                result_path = save_volume_nifti(
+                    staged_path,
+                    np.asarray(volume, dtype=np.float32),
+                    spacing_zyx_mm=spacing_zyx,
+                    origin_xyz_mm=input_grid.get("origin_xyz_mm", [0.0, 0.0, 0.0]),
+                    direction=input_grid.get("direction"),
+                )
+                if Path(result_path).suffix.lower() != ".gz" or not str(result_path).lower().endswith(".nii.gz"):
+                    raise RuntimeError("Experimental MONAI bundles require NIfTI input; SimpleITK did not create a NIfTI staging file")
+                bundle_input_path = Path(result_path)
+            del volume
+
         spleen_output_path = None
+        supported_ct_output_path = None
         ran = False
         errors: list[str] = []
-        if spleen_bundle:
+        if supported_ct_bundle:
+            report(0.35, f"Running initialized MONAI {model_id} inference")
+            supported_ct_output_path = self._run_supported_ct_bundle_cli(
+                model_id=model_id,
+                bundle_dir=bundle_dir,
+                config_file=config_file,
+                input_path=bundle_input_path,
+                output_dir=out_dir,
+                device=device,
+                progress=progress,
+                is_cancelled=is_cancelled,
+            )
+            ran = True
+        elif spleen_bundle:
             report(0.35, "Running initialized MONAI spleen inference")
             spleen_output_path = self._run_spleen_bundle_cli(
                 bundle_dir=bundle_dir,
@@ -846,10 +990,10 @@ class InferenceEngine:
             raise RuntimeError("Job cancelled by user")
 
         report(0.85, "Collecting output mask")
-        if spleen_bundle:
-            # The official bundle adapter already required this exact output in
-            # a fresh per-run directory; never fall back to stale eval outputs.
-            candidates = [spleen_output_path] if spleen_output_path is not None else []
+        if spleen_bundle or supported_ct_bundle:
+            # These official adapters accept only output from a fresh run folder.
+            exact_path = spleen_output_path if spleen_bundle else supported_ct_output_path
+            candidates = [exact_path] if exact_path is not None else []
         else:
             candidates = []
             candidates.extend(self._find_output_mask_candidates(out_dir, in_path))
@@ -888,6 +1032,13 @@ class InferenceEngine:
                         raise ValueError(
                             f"Official spleen output contains labels {sorted(observed_labels)}; "
                             "expected only 0=background and 1=spleen"
+                        )
+                if supported_ct_bundle:
+                    observed_labels = {int(value) for value in np.unique(cand_mask)}
+                    max_label = int(SUPPORTED_CT_BUNDLES[model_id]["max_label"])
+                    if any(value < 0 or value > max_label for value in observed_labels):
+                        raise ValueError(
+                            f"{model_id} output label IDs {sorted(observed_labels)[:20]} exceed expected 0..{max_label}"
                         )
                 mask = cand_mask
                 mask_meta = cand_meta
@@ -983,9 +1134,11 @@ class InferenceEngine:
             "mask_meta": mask_meta,
             "source_mask_stats": source_mask_stats,
             "resampled_to_input_grid": resampled,
-            "resampled_to_input_shape": resampled,
+            "resampled_to_input_shape": list(input_shape),
             "original_mask_shape_zyx": original_mask_shape,
             "engine_version": ENGINE_VERSION,
+            "validation_status": "adapter_available_unvalidated" if supported_ct_bundle else "supported",
+            "human_review_required": bool(supported_ct_bundle),
         }
         save_mask(final_mask_path, mask.astype(np.uint8), metadata=meta)
         meta_path = out_dir / f"{model_id}_mask_meta.json"
@@ -995,13 +1148,21 @@ class InferenceEngine:
         if not labels and adapter is not None:
             labels = dict(adapter.label_map)
         stats = self._mask_stats(mask)
+        warnings = []
+        if supported_ct_bundle:
+            warnings.append(
+                "This MONAI bundle has a working MedView inference adapter but has not completed independent "
+                "model/runtime validation; research use only and verify labels and alignment."
+            )
         if spleen_bundle:
             stats["source_mask_path"] = str(mask_path)
             stats["source_mask_stats"] = source_mask_stats
         if resampled:
             stats["resampled_from_zyx"] = original_mask_shape
             stats["resampled_to_zyx"] = list(mask.shape)
-            stats["warning"] = "Output mask was resampled to the input grid; verify alignment visually."
+            warnings.append("Output mask was resampled to the input grid; verify alignment visually.")
+        if warnings:
+            stats["warning"] = " ".join(warnings)
 
         return InferenceOutput(
             mask_path=str(final_mask_path),

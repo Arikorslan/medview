@@ -1,6 +1,6 @@
 """Numpy-based MPR (Multi-Planar Reconstruction) dialog.
 
-Builds a 3D volume from the currently loaded series and shows
+Builds a voxel volume from the currently loaded series and shows
 Axial / Coronal / Sagittal orthogonal views with independent sliders.
 Includes basic spacing-aware aspect ratio and crosshair synchronization.
 

@@ -95,7 +95,7 @@ def test_simulated_cuda_component_cancellation_releases_pool():
 
 
 def test_viewer_cuda_requests_native_resolution_and_never_silently_falls_back(monkeypatch):
-    from medview.segmentation.engine3d import sdf_viewer_adapter as adapter
+    from medview.segmentation.engine3d import sdf_mesh_builder as adapter
     gpu,_=_fake_cuda()
     monkeypatch.setattr(CUDACompute,'detect',classmethod(lambda cls:gpu))
     observed={}
@@ -106,6 +106,6 @@ def test_viewer_cuda_requests_native_resolution_and_never_silently_falls_back(mo
     mask=np.zeros((12,12,12),np.uint8);mask[2:9,2:9,2:9]=1
     grid=PatientGrid(mask.shape,(.7,1.2,2.0),(0,0,0),np.eye(3))
     with pytest.raises(CUDAUnavailable,match='budget exceeded'):
-        adapter.build_sdf_viewer_assets(mask,grid,organ_id='a',name='test',profile_name='preview',compute_backend='cuda')
+        adapter.build_sdf_mesh_assets(mask,grid,organ_id='a',name='test',profile_name='preview',compute_backend='cuda')
     assert observed['target_spacing_mm']==.7 and observed['cuda_compute'] is gpu
     assert observed['max_voxels']==24_000_000

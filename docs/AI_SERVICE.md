@@ -126,3 +126,35 @@ geometry have been implemented and tested. BraTS in particular needs four
 co-registered MRI sequences; VISTA-3D has additional interaction requirements.
 The spleen bundle remains the existing supported MONAI inference workflow.
 Download availability does not imply that a model is clinically validated.
+
+### Experimental GPU testing for the five download-only CT bundles
+
+The five CT bundles now have explicit launch adapters that execute the bundle's
+own MONAI `initialize`/`run` workflow in an isolated child process, pass one
+volume through the bundle's configured preprocessing/inverse transforms, route
+labels from bundle metadata, and accept output only from that job's fresh output
+directory. This code is **experimental**, not a completed model-validation
+claim. The catalog's `medview_inference_ready` flags remain false by default.
+
+To test these five bundles, install/start the AI service in an environment with
+a CUDA-enabled PyTorch build. In the AI panel, check **Allow experimental MONAI
+bundle testing (unvalidated)** and accept the warning. This switches the local
+service process into experimental mode without using a terminal. The switch is
+in-memory and defaults off whenever the service restarts. An optional advanced
+way to set it at service startup is `MEDVIEW_AI_ALLOW_UNVERIFIED_BUNDLE_INFERENCE=1`.
+
+This opt-in bypasses the download-only load/inference block for these five
+models only; it does not mark them validated. `multi_organ_segmentation` and
+`pancreas_ct_dints_segmentation` currently require CUDA because their supplied
+DiNTS config maps architecture weights directly to CUDA. `auto` selects the
+service environment's CUDA device when available; an explicit CUDA request fails
+closed if PyTorch cannot see it. Always begin with a non-clinical test volume,
+inspect the per-job `*_monai_cli.log`, verify output label IDs, compare all
+orthogonal slices against the source, and confirm shape/spacing/origin/direction.
+The service keeps the generated candidate mask separate; no source mask is
+modified.
+
+Uncheck the experimental switch after testing. Do not use the opt-in for
+clinical decisions. Bundle licenses, preprocessing assumptions and intended-use
+restrictions remain applicable. A successful test on one GPU/runtime does not
+certify the other bundles or other runtime versions.

@@ -16,9 +16,8 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - [GUI Responsiveness](docs/RESPONSIVENESS.md) — worker-thread patterns, stale-result safeguards, validation
 - [AI Service Guide](docs/AI_SERVICE.md) — local AI sidecar setup, API, safety notes
 - [Feature Status](docs/FEATURE_STATUS.md) — feature/spec status mapping
+- [Three.js Surface Preview](docs/THREEJS_SURFACE_PREVIEW.md) — optional segmentation mesh preview and installation
 - [Medical-Grade Roadmap](docs/MEDICAL_GRADE_ROADMAP.md) — accuracy-critical defects and remediation status
-- [Three.js Architecture](docs/THREEJS_ARCHITECTURE.md) — experimental GLB/WebGL renderer, coordinate contract and diagnostics
-- [Three.js Migration Plan](docs/THREEJS_MIGRATION.md) — staged acceptance gates; VTK remains until real-data validation
 - [Deep-Scan Reports](docs/scan_reports/README.md) — archived audit reports per scan round (findings, evidence, fixes)
 - [Scripts README](scripts/README.md) — build + AI helper scripts
 
@@ -98,9 +97,9 @@ MedView includes a real DICOM rendering pipeline (pydicom + NumPy) and an intera
 - 2D slice views (axial/coronal/sagittal) with drawing tools (brush/erase/region tools, etc.)
 - Segment management (multi-segment labelmap, visibility/opacity controls)
 - Mask import/export workflows (including NIfTI/NPZ/DICOM SEG paths supported by the codebase)
+- Mesh generation/export (GLB/STL/OBJ/PLY/VTK) remains independent; GLB can be previewed on demand in Three.js from the Segmentation workspace.
 - Slice label annotations: right-click to add a label, store in local SQLite DB, optional export to CSV/XLSX, hover tooltip when label display is enabled
-- **Multi-segment 3D organ workflow:** open a CT, create/import and review organ masks, then choose **3D Organ View**. The four-panel window shows axial, coronal and sagittal MPR plus the patient-space volume and every non-empty visible segment surface, colored and opacified by its segment settings. The active segment drives the MPR overlay; clicking a rendered segment surface moves the linked crosshairs to that patient LPS location. Only labels already present in the segmentation are rendered—this view does not automatically detect organs or lesions.
-- **3D rendering status:** Segmentation → **3D Organ View** retains the existing VTK-backed patient-space CT and segment workflow; it requires optional VTK (`pip install "vtk>=9.2"`) and a working OpenGL context/driver. The independent **Three.js preview · Experimental** uses Qt WebEngine/WebGL and the optional requirements in `requirements-threejs.txt`; from the segmentation workspace, **Load all 3D** queues every defined non-empty segment sequentially, while individual NIfTI organ masks can also be added. The viewer includes search, inferred anatomy categories, group visibility and category-wide color application, with per-organ colors still editable. Rendering and surface smoothing affect display meshes only, not source segmentation masks; smoothing may alter apparent boundaries/details, so compare with source slices. It does not replace VTK/MPR. The Three.js route has synthetic reconstruction tests, but real-data and Windows/NVIDIA hardware validation are still required before any VTK removal. No CPU/software renderer is silently substituted for a failed WebGL context.
+- **Rendering scope:** on-demand Three.js previews support the active segment or all currently visible segments; source masks remain authoritative. TotalSegmentator, editable masks/labels, 2D MPR, and independent reconstruction/export remain available.
 - AI results remain candidate masks for user review before acceptance. TotalSegmentator is used for anatomical segmentation where appropriate; it is **not** a comprehensive tumour detector. Lesion/pathology analysis is a separate future workflow, and the viewer does not infer treatment or resectability.
 
 ### PACS (DICOM Networking)
@@ -142,8 +141,6 @@ medview/
     FEATURE_STATUS.md           # Feature/spec status
     DIAGNOSTICS.md              # Diagnostic logs & troubleshooting
     MEDICAL_GRADE_ROADMAP.md    # Accuracy-critical defects & status
-    THREEJS_ARCHITECTURE.md     # Experimental GLB/WebGL architecture and coordinates
-    THREEJS_MIGRATION.md        # Staged validation plan; VTK-removal gates
     scan_reports/               # Archived deep-scan audit reports
       README.md                 #   index of scan rounds
       SCAN_ROUND2_FINDINGS.md   #   round #2 findings + fix table
@@ -193,7 +190,8 @@ medview/
 Optional:
 - `pynetdicom` (for PACS Query/Retrieve)
 - `pylibjpeg` (+ plugins) or `python-gdcm` (for compressed DICOM transfer syntaxes)
-- `requirements-threejs.txt` (NiBabel, SciPy, scikit-image, Trimesh and fast-simplification for the experimental GLB/WebGL organ preview)
+- `requirements-mesh.txt` (optional NIfTI and mesh reconstruction/export dependencies)
+- `requirements-3d.txt` (optional Three.js/WebEngine active-segment preview)
 
 ## Quick Start
 
@@ -219,8 +217,11 @@ python -m pip install pynetdicom
 # Compressed DICOM transfer syntaxes
 python -m pip install pylibjpeg pylibjpeg-libjpeg pylibjpeg-openjpeg
 
-# Experimental Three.js/WebGL organ preview
-python -m pip install -r requirements-threejs.txt
+# Optional mesh reconstruction/export dependencies
+python -m pip install -r requirements-mesh.txt
+
+# Optional Three.js surface preview in the Segmentation workspace
+python -m pip install -r requirements-3d.txt
 ```
 
 For full setup details (including AI environments and troubleshooting), see [docs/SETUP_ENVIRONMENT.md](docs/SETUP_ENVIRONMENT.md).

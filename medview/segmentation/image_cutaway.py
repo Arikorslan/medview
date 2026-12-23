@@ -6,7 +6,7 @@ from PySide6.QtCore import QByteArray,QBuffer,QIODevice
 from PySide6.QtGui import QImage
 from ..dicom_loader import apply_window_level_array
 from .organ_reconstruction import validate_grid
-from .threejs_mesh_service import LPS_TO_GLTF_Y_UP
+from .mesh_reconstruction import LPS_TO_GLTF_Y_UP
 
 
 def make_axial_cutaway(volume, mask, grid, z, *, center, width, photometric='MONOCHROME2', progress=None):
