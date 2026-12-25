@@ -304,7 +304,9 @@ def test_spleen_bundle_runs_initialized_cli_and_uses_only_exact_trans_output(tmp
     assert captured["timeout_s"] == 60 * 30
     meta = json.loads(Path(result.mask_meta_path).read_text(encoding="utf-8"))
     assert meta["source_mask_stats"]["total_labeled_voxels"] == 1
-    assert meta["engine_version"].startswith("2026-12-14-official-monai-spleen")
+    from shared.ai_protocol.version import ENGINE_VERSION
+
+    assert meta["engine_version"] == ENGINE_VERSION
 
 
 def test_spleen_bundle_rejects_non_ct_input_before_runtime_load(tmp_path):
@@ -411,3 +413,152 @@ def test_threshold_test_backend_rejects_nonfinite_and_reversed_bounds(tmp_path):
                 geometry=_geometry(),
                 parameters=parameters,
             )
+
+
+def test_spleen_bundle_stages_npz_input_as_nifti(tmp_path, monkeypatch):
+    """MedView exports .npz, which `monai.bundle`'s ITK reader cannot open.
+
+    The spleen adapter used to pass the .npz straight through, so the bundle
+    failed to load the image and no segmentation was produced. It must stage a
+    NIfTI file (as the catalogue CT bundles already did) and hand *that* path to
+    the CLI.
+    """
+    pytest.importorskip("SimpleITK")
+    import json
+
+    from ai_service.engine import inference_engine as engine_module
+    from ai_service.imaging.volume_io import save_volume_npz
+
+    # Non-unit, anisotropic spacing: it must survive the NPZ -> NIfTI staging.
+    geometry = _geometry(origin_xyz_mm=[10.0, 20.0, 30.0], spacing_zyx_mm=[2.0, 1.5, 0.8])
+    volume = np.zeros((3, 6, 8), dtype=np.float32)
+    volume[1, 2:4, 3:6] = 120.0
+    input_path = tmp_path / "input_volume.npz"
+    save_volume_npz(input_path, volume, {
+        "spacing_zyx_mm": geometry["spacing_zyx_mm"],
+        "origin_xyz_mm": geometry["origin_xyz_mm"],
+        "direction": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    })
+    assert input_path.suffix == ".npz"
+
+    models_dir = tmp_path / "models"
+    bundle_dir = models_dir / "spleen_ct_segmentation"
+    configs_dir = bundle_dir / "configs"
+    configs_dir.mkdir(parents=True)
+    (configs_dir / "inference.json").write_text(json.dumps({
+        "load_pretrain": True,
+        "initialize": ["load checkpoint"],
+        "run": ["evaluator.run"],
+        "checkpointloader": {"load_path": "models/model.pt"},
+        "output_postfix": "trans",
+        "output_ext": ".nii.gz",
+    }), encoding="utf-8")
+    checkpoint = bundle_dir / "models" / "model.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"fake checkpoint; the CLI is mocked")
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "monai", None)
+    monkeypatch.setattr(engine_module, "_torch_cuda_available_in_subprocess", lambda: False)
+
+    captured = {}
+
+    def fake_bundle_cli(command, *, log_path, timeout_s, is_cancelled=None, progress=None):
+        captured["command"] = list(command)
+
+        def value(name):
+            return command[command.index(name) + 1]
+
+        datalist = json.loads(value("--datalist"))
+        captured["datalist"] = datalist
+        assert len(datalist) == 1
+        staged = Path(datalist[0])
+        # The CLI must never be handed the NPZ the viewer produced.
+        assert staged.suffix != ".npz", staged
+        assert staged.name.endswith(".nii.gz"), staged
+        assert staged.is_file(), "staged NIfTI must exist before the child starts"
+
+        import SimpleITK as sitk
+        img = sitk.ReadImage(str(staged))
+        assert img.GetSize() == (8, 6, 3)          # x,y,z of a (3,6,8) volume
+        assert img.GetSpacing() == pytest.approx((0.8, 1.5, 2.0))   # x,y,z from spacing_zyx
+        assert img.GetOrigin() == pytest.approx((10.0, 20.0, 30.0))
+
+        raw_output_dir = Path(value("--output_dir"))
+        out = raw_output_dir / f"{staged.name[:-len('.nii.gz')]}_trans.nii.gz"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        arr = np.zeros(volume.shape, dtype=np.uint8)
+        arr[1, 2:4, 3:6] = 1          # a plausible spleen, not all-foreground
+        mask = sitk.GetImageFromArray(arr)
+        mask.CopyInformation(img)
+        sitk.WriteImage(mask, str(out))
+        return 0, []
+
+    monkeypatch.setattr(engine_module, "_run_cancellable_subprocess", fake_bundle_cli)
+
+    engine = engine_module.InferenceEngine(models_dir)
+    result = engine.run_bundle(
+        model_id="spleen_ct_segmentation",
+        bundle_id="spleen_ct_segmentation",
+        input_path=str(input_path),
+        output_dir=str(tmp_path / "job"),
+        geometry=geometry,
+        device="cpu",
+    )
+
+    assert captured["datalist"], "the bundle CLI was not invoked"
+    assert Path(result.mask_path).is_file()
+
+
+def test_spleen_bundle_refuses_to_run_when_nifti_staging_is_impossible(tmp_path, monkeypatch):
+    """No SimpleITK means no NIfTI: fail with the fix, not a bundle crash."""
+    import json
+
+    from ai_service.engine import inference_engine as engine_module
+    from ai_service.imaging.volume_io import save_volume_npz
+
+    geometry = _geometry()
+    input_path = tmp_path / "input_volume.npz"
+    save_volume_npz(input_path, np.zeros((3, 6, 8), dtype=np.float32), {
+        "spacing_zyx_mm": geometry["spacing_zyx_mm"],
+        "origin_xyz_mm": geometry["origin_xyz_mm"],
+        "direction": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    })
+
+    models_dir = tmp_path / "models"
+    configs_dir = models_dir / "spleen_ct_segmentation" / "configs"
+    configs_dir.mkdir(parents=True)
+    (configs_dir / "inference.json").write_text(json.dumps({
+        "load_pretrain": True, "initialize": ["x"], "run": ["y"],
+        "checkpointloader": {"load_path": "models/model.pt"},
+        "output_postfix": "trans", "output_ext": ".nii.gz",
+    }), encoding="utf-8")
+    ckpt = models_dir / "spleen_ct_segmentation" / "models" / "model.pt"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"x")
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "monai", None)
+    monkeypatch.setattr(engine_module, "_torch_cuda_available_in_subprocess", lambda: False)
+    # save_volume_nifti falls back to .npz when SimpleITK is missing.
+    from ai_service.imaging import volume_io as volume_io_module
+
+    monkeypatch.setattr(
+        volume_io_module, "save_volume_nifti",
+        lambda path, vol, **kw: save_volume_npz(Path(path).with_suffix(".npz"), vol, {}),
+    )
+    called = []
+    monkeypatch.setattr(engine_module, "_run_cancellable_subprocess",
+                        lambda *a, **k: (called.append(True), (0, []))[1])
+
+    engine = engine_module.InferenceEngine(models_dir)
+    with pytest.raises(RuntimeError, match="SimpleITK"):
+        engine.run_bundle(
+            model_id="spleen_ct_segmentation",
+            bundle_id="spleen_ct_segmentation",
+            input_path=str(input_path),
+            output_dir=str(tmp_path / "job"),
+            geometry=geometry,
+            device="cpu",
+        )
+    assert not called, "the bundle CLI must not start without a NIfTI input"

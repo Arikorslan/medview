@@ -7,7 +7,7 @@ real clinical data/PACS before clinical use.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 import numpy as np
 
 # DICOM Segment Algorithm Type values (Coded Entry 0062,0008)
@@ -246,12 +246,7 @@ def export_dicom_seg(
     except Exception:
         derivation_description = ""
 
-    # Pixel array for highdicom: list/array of per-frame masks or 4D? For binary segments,
-    # highdicom expects (frames, rows, cols) for single segment or (frames, rows, cols) with segment_number mapping.
-    # We'll create a simple multi-segment mask as (num_segments, slices, rows, cols) then pass.
-    mask_4d = np.zeros((len(present), labels.shape[0], labels.shape[1], labels.shape[2]), dtype=np.uint8)
-    for idx, label_val in enumerate(present):
-        mask_4d[idx] = (labels == label_val).astype(np.uint8)
+    pixel_payload = _segment_pixel_payload(labels, present)
 
     # highdicom expects pixel_array shaped (slices, rows, cols, segments?) depending on version;
     # use Segmentation constructor with omit_empty_frames=False for simplicity.
@@ -263,7 +258,6 @@ def export_dicom_seg(
         content_description = (f"MedView seg ({len(present)}): " + ",".join(ats))[:64]
     except Exception:
         content_description = None
-    pixel_payload = np.moveaxis(mask_4d, 0, -1).astype(np.uint8)  # (z, y, x, segments)
     segmentation_sources = src
     further_sources = None
     if resampled:
@@ -393,6 +387,28 @@ def export_dicom_seg(
             return str(path)
         except Exception:
             raise
+
+
+def _segment_pixel_payload(labels_zyx: np.ndarray, present: Sequence[int]) -> np.ndarray:
+    """Build the highdicom pixel payload as (slice, row, column, segment).
+
+    Constructed directly in its final layout instead of the previous
+    ``np.moveaxis(mask_4d, 0, -1).astype(np.uint8)`` sequence, which held *two*
+    full multi-segment volumes at once: ``moveaxis`` returns a view, and
+    ``astype`` copies even when the dtype already matches. At TotalSegmentator
+    scale (100+ structures over a 512^2 x 400 CT) that was a ~24 GB peak - a
+    guaranteed OOM, since every non-empty label becomes a segment.
+
+    Filling one channel at a time keeps the peak at ``(segments + 1) x volume``
+    (the comparison scratch is 1 byte/voxel and is reused). The result is
+    byte-identical to the old arrangement:
+    ``payload[z, y, x, idx] == (labels[z, y, x] == present[idx])``.
+    """
+    payload_shape = (*labels_zyx.shape, len(present))
+    payload = np.zeros(payload_shape, dtype=np.uint8)
+    for idx, label_val in enumerate(present):
+        payload[..., idx] = labels_zyx == label_val
+    return payload
 
 
 def _attach_derivation_description(seg, text: str) -> None:

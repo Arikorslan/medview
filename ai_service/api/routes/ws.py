@@ -5,6 +5,7 @@ import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from ...jobs.job_manager import JobManager
+from ...security import tokens_match
 
 router = APIRouter(tags=["ws"])
 
@@ -18,7 +19,7 @@ def mount_ws_routes(app, job_manager: JobManager, auth_token: str = ""):
             provided = websocket.headers.get("X-MedView-AI-Token") or ""
             if not provided:
                 provided = websocket.query_params.get("token") or ""
-            if provided != auth_token:
+            if not tokens_match(provided, auth_token):
                 await websocket.close(code=4401)
                 return
         await websocket.accept()

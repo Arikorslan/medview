@@ -39,6 +39,7 @@ When started from the GUI, MedView prefers `.venv-ai` or `MEDVIEW_AI_PYTHON`; ot
 | `spleen_ct_segmentation` | MONAI bundle | single-channel CT | bundle must be downloaded |
 | `totalsegmentator_total` | TotalSegmentator | single 3D CT | optional Python package; task weights may download on first run |
 | `totalsegmentator_total_mr` | TotalSegmentator | single 3D MR | optional Python package; task weights may download on first run |
+| `renal_masses_ct_nnunet_v2` | nnU-Net v2 (published checkpoint) | single 3D CT | published checkpoint must be installed (a few hundred MB) |
 
 The TotalSegmentator entries use upstream task `total` or `total_mr`; CT/MR mismatch is rejected when modality is present. The label map is read from the installed package/task metadata, not copied into MedView. Other TotalSegmentator tasks can be added after their modality, license, output and import behavior are reviewed.
 
@@ -94,6 +95,100 @@ The GUI can also download this registered MONAI bundle. The TotalSegmentator pac
 - For non-NIfTI 3D inputs, the service stages a NIfTI copy using SimpleITK. It never invokes a shell with user-supplied arguments.
 - TotalSegmentator's upstream package enables anonymous usage statistics by default. MedView creates a service-owned config under `<models_dir>/_totalsegmentator` and disables that setting by default. To explicitly opt in, set `MEDVIEW_AI_TOTALSEG_USAGE_STATS=1` in the service environment before starting it. MedView does not send the image volume to the statistics endpoint.
 - Model weights may be downloaded from upstream on first use; plan for network access and disk space. The download itself is distinct from inference.
+
+## nnU-Net v2 published checkpoints (renal masses, CT)
+
+The `renal_masses_ct_nnunet_v2` entry runs a *published* nnU-Net v2 checkpoint;
+nothing is trained inside MedView.
+
+- **Checkpoint**: `MIC-DKFZ/nnUNet_kits2021` on Hugging Face, dataset
+  `Dataset135_KiTS2021`, variant
+  `nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres`, fold `all`. Classes:
+  `1 kidney`, `2 kidney tumor`, `3 kidney cyst`. The training data is 300
+  contrast-enhanced abdominal CT cases from KiTS21 (official majority-vote
+  annotations).
+- **Weights are safetensors, so nnU-Net must be 2.9.0 or newer.** The published
+  `fold_all` folder contains `checkpoint_final.safetensors` (206 MB) and no
+  `.pth`; nnU-Net 2.8 and older cannot read that format. The service checks the
+  installed `nnunetv2` version before launching the CLI and, if it is too old,
+  fails with an upgrade instruction instead of a torch/pickle error. nnU-Net
+  2.9 also requires Python 3.11+.
+- **License**: the weights inherit the KiTS21 terms, **CC BY-NC-SA 4.0** —
+  non-commercial. Research use only; not a medical device and not clinically
+  validated. Review every label and its alignment before use.
+- **Runtime requirement**: `nnunetv2>=2.9.0` and `huggingface_hub` in the
+  AI-service environment: `python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-nnunet`
+  (Python 3.11+). Weights are **not** downloaded by that script.
+- **Install**: the AI tab's *Install* button calls
+  `POST /api/v1/models/renal_masses_ct_nnunet_v2/install`, which downloads only
+  the files one fold needs (`dataset.json`, `plans.json`, `fold_all/*`,
+  `splits_final.json`) rather than the repository's 2.9 GB of five folds plus
+  cross-validation outputs. The tree is built in a staging directory, verified
+  (weights non-empty, plans and labels present) and only then moved to
+  `<models_dir>/renal_masses_ct_nnunet_v2/`, which becomes `$nnUNet_results`.
+  Expected download: **~206 MB** for the one fold. An interrupted download leaves
+  nothing behind and is never reported as installed. Both
+  `checkpoint_final.safetensors` and the older `checkpoint_final.pth` satisfy the
+  "installed" test. To install by hand, place the same `nnUNet_results` tree at
+  that path; the entry becomes selectable as soon as a checkpoint, `plans.json`
+  and `dataset.json` all exist.
+- **Inference**: `nnUNetv2_predict` runs in a cancellable child process with
+  `nnUNet_results` pointed at the MedView install and `nnUNet_raw` /
+  `nnUNet_preprocessed` pointed at scratch folders inside the job directory. The
+  input is staged as `case_0000.nii.gz` (nnU-Net's channel-suffixed contract),
+  output is validated against the installed `dataset.json` label ids, restored
+  to the input physical grid if the spacing differs, and stored as a MedView
+  mask with provenance. Label ids the checkpoint does not define are refused
+  rather than imported.
+- **Pipeline**: selecting this model and importing a result offers to render the
+  tumour label as a 3D surface with the existing 3D preview. The offer is tied
+  to the registry field `input_requirements.medview_pipeline ==
+  "renal_mass_tumor"`, so other models are unaffected.
+
+## Troubleshooting: "nnU-Net inference exited with code 1"
+
+The job dialog prints the CLI, the log path and the tail of the log. The most
+common cause is the checkpoint name: nnU-Net never appends an extension to
+`-chk`, so a bare `checkpoint_final` fails with
+
+```
+FileNotFoundError: Checkpoint not found: .../fold_all/checkpoint_final
+```
+
+`nnunet_v2.checkpoint_filename()` therefore passes the installed file name with
+its extension (`checkpoint_final.safetensors` for the KiTS21 release,
+`checkpoint_final.pth` for older local models).
+
+If the log instead reports that the *model folder* is missing, the install
+directory is incomplete - reinstall the model so that
+`<models>/<model_id>/<Dataset>/<trainer>__<plans>__<config>/fold_<n>/` contains
+`checkpoint_final.*`, and the `plans.json`, `dataset.json` and
+`dataset_fingerprint.json` sit one level above `fold_<n>/`.
+
+## Troubleshooting: the spleen bundle produces no segmentation
+
+`monai.bundle` loads images with ITK, which cannot open the `.npz` that MedView
+exports. The spleen adapter now stages the volume as NIfTI (with the geometry
+from the job manifest) before the child process starts, and fails with an
+explicit "install SimpleITK" message when that is impossible - the same
+treatment the catalogue CT bundles always had. SimpleITK is installed by
+`scripts/ai/setup_ai_env.py`.
+
+## Troubleshooting: a model exists in the code but not in the dropdown
+
+The AI tab lists exactly what `GET /api/v1/models` returns; it does not filter.
+The service runs as a separate process, so if it was started before the code was
+updated it keeps serving the old registry from memory - typically visible as a
+model count that does not match the code, or models the current registry no
+longer ships.
+
+The status line now carries `engine=<version>`, and the viewer prints
+`STALE SERVICE - restart it` plus a warning when the running engine differs from
+the one this build expects (`shared/ai_protocol/version.py`, imported by both
+sides so the values cannot drift). Fix: **Stop Service**, then **Start Service**.
+If the engine line does not change, another process still holds port 8765
+(Windows: `netstat -ano | findstr :8765` then `taskkill /PID <pid> /F`), or the
+GUI was launched from an older copy of the project.
 
 ## Geometry and volume handoff
 

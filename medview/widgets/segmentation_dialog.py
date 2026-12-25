@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QToolButton,
     QToolTip,
     QVBoxLayout,
@@ -370,6 +369,20 @@ class _AIWorker(QObject):
             self.finished.emit(result)
         except Exception as e:
             self.failed.emit(str(e))
+
+
+def _expected_engine_version() -> str:
+    """Engine version this build expects the AI service to report.
+
+    Returns "" when the shared protocol package is unavailable, in which case no
+    staleness check is performed.
+    """
+    try:
+        from shared.ai_protocol.version import ENGINE_VERSION
+
+        return str(ENGINE_VERSION)
+    except Exception:
+        return ""
 
 
 class _MaskSliceView(QWidget):
@@ -1787,15 +1800,6 @@ class SegmentationDialog(QWidget):
         self.ai_status_label.setStyleSheet("color: #9fb3c8; font-size: 11px;")
         fai.addWidget(self.ai_status_label)
 
-        self.ai_bundle_review_notice = QLabel(
-            "Research models: inspect label IDs and alignment; outputs are not clinically validated."
-        )
-        self.ai_bundle_review_notice.setWordWrap(True)
-        self.ai_bundle_review_notice.setStyleSheet(
-            "color:#f1c27d;background:#2b2418;border:1px solid #71562a;border-radius:4px;padding:6px;font-size:11px;"
-        )
-        fai.addWidget(self.ai_bundle_review_notice)
-
         fai.addWidget(QLabel("Model:"))
         self.ai_model_combo = QComboBox()
         self.ai_model_combo.setToolTip("Select an AI model from the local AI service")
@@ -1854,11 +1858,6 @@ class SegmentationDialog(QWidget):
         import_row.addWidget(self.btn_ai_import)
         fai.addLayout(import_row)
 
-        self.ai_log = QTextEdit()
-        self.ai_log.setReadOnly(True)
-        self.ai_log.setMaximumHeight(140)
-        self.ai_log.setPlaceholderText("AI service log / status...")
-        fai.addWidget(self.ai_log)
         fai.addStretch(1)
         tool_tabs.addTab(tab_ai, "AI")
 
@@ -3328,19 +3327,13 @@ class SegmentationDialog(QWidget):
                 int(label), name, color,
                 bool(getattr(seg, "visible", True)), classify_segment_group(name),
             )
+        segment_catalog = {}
         if include_all:
-            # Render every non-background label present in the source labelmap,
-            # even if imported TotalSegmentator metadata omitted a definition.
-            present_labels = sorted(int(value) for value in np.unique(model_ref.labels) if int(value) != 0)
+            segment_catalog = {
+                int(label): segment_info(label, seg)
+                for label, seg in model_ref.segments.items()
+            }
             segments = []
-            for label in present_labels:
-                seg = model_ref.segments.get(label)
-                if seg is not None:
-                    segments.append(segment_info(label, seg))
-                else:
-                    from ..segmentation.rendering.threejs_groups import classify_segment_group
-                    name = f"Label {label}"
-                    segments.append((label, name, "#d88770", True, classify_segment_group(name)))
         elif include_visible:
             segments = [segment_info(label, seg) for label, seg in sorted(model_ref.segments.items())
                         if bool(getattr(seg, "visible", True))]
@@ -3350,7 +3343,7 @@ class SegmentationDialog(QWidget):
                 notifications.warning(self, "3D surface preview", "The active segment definition is unavailable.")
                 return
             segments = [segment_info(active_label, segment)]
-        if not segments:
+        if not include_all and not segments:
             notifications.information(self, "3D surface preview", "No segment definitions are available for preview.")
             return
         try:
@@ -3370,7 +3363,7 @@ class SegmentationDialog(QWidget):
         grid = grid_from_volume_geometry(self.geometry)
         options = preview_mesh_options(grid)
         self.btn_3d_preview.setEnabled(False)
-        total_steps = max(1, 5 * len(segments))
+        total_steps = 0 if include_all else max(1, 5 * len(segments))
 
         def work(progress=None):
             # Copy and reconstruct off-thread. A revision/stroke check on return
@@ -3380,9 +3373,32 @@ class SegmentationDialog(QWidget):
                 raise ValueError("Segmentation labelmap and patient geometry shapes differ")
             results = []
             reconstruction_failures = []
-            nonzero = set(int(value) for value in np.unique(labels) if int(value) != 0)
-            for index, (label, name, color, visible, group) in enumerate(segments):
-                if label not in nonzero:
+            if include_all:
+                from ..segmentation.rendering.threejs_groups import classify_segment_group
+
+                selected_segments = []
+                for value in np.unique(labels):
+                    label = int(value)
+                    if label == 0:
+                        continue
+                    segment = segment_catalog.get(label)
+                    if segment is None:
+                        name = f"Label {label}"
+                        segment = (label, name, "#d88770", True, classify_segment_group(name))
+                    selected_segments.append(segment)
+                nonzero = None
+            else:
+                selected_segments = segments
+                nonzero = set(int(value) for value in np.unique(labels) if int(value) != 0)
+
+            if not selected_segments:
+                return [], reconstruction_failures
+            worker_total_steps = max(1, 5 * len(selected_segments))
+            if include_all and progress:
+                progress(0, worker_total_steps, f"Found {len(selected_segments)} segment(s); building surfaces…")
+
+            for index, (label, name, color, visible, group) in enumerate(selected_segments):
+                if nonzero is not None and label not in nonzero:
                     continue
                 mask = np.ascontiguousarray(labels == label, dtype=np.uint8)
                 if not np.any(mask):
@@ -3390,7 +3406,11 @@ class SegmentationDialog(QWidget):
                 def report(value, maximum, text, offset=index):
                     if progress:
                         fraction = float(value) / max(1.0, float(maximum))
-                        progress(min(total_steps, int(offset * 5 + round(fraction * 5))), total_steps, text)
+                        progress(
+                            min(worker_total_steps, int(offset * 5 + round(fraction * 5))),
+                            worker_total_steps,
+                            text,
+                        )
                 try:
                     asset = build_preview_organ_glb(
                         mask, grid, organ_id=f"segment-{label}", name=name,
@@ -3416,6 +3436,14 @@ class SegmentationDialog(QWidget):
                     or (not include_visible and not include_all
                         and int(getattr(model_ref, "active_label", -1)) != active_label)):
                 self.status.setText("The segmentation changed during reconstruction; discard this stale preview and run it again.")
+                return
+            if include_all and not results:
+                self.status.setText("No segment definitions are available for preview.")
+                notifications.information(
+                    self,
+                    "3D surface preview",
+                    "No segment definitions are available for preview.",
+                )
                 return
             try:
                 preview = getattr(self, "_threejs_widget", None)
@@ -3467,7 +3495,11 @@ class SegmentationDialog(QWidget):
 
         title = ("Reconstruct All Segments" if include_all else
                  "Reconstruct Visible Surfaces" if include_visible else "Reconstruct Active Surface")
-        label_text = f"Building {len(segments)} segment surface(s)…"
+        label_text = (
+            "Scanning the labelmap and preparing 3D surfaces…"
+            if include_all
+            else f"Building {len(segments)} segment surface(s)…"
+        )
         self._threejs_task = run_background_task(
             self, title=title, label=label_text, fn=work, on_done=done,
             on_error=failed, on_cancel=cancelled, maximum=total_steps,
@@ -3842,9 +3874,18 @@ class SegmentationDialog(QWidget):
             and np.asarray(im.modality_pixels).ndim == 2
         ]
         if not loaded:
-            self.status.setText("No suitable images to build a volume.")
-            self._slice_spacing_report = None
-            self._update_geometry_warning()
+            # Slice buffers are released once a stacked volume duplicates them,
+            # so "nothing decoded" no longer means "nothing usable". Decode on
+            # demand rather than refusing to build the volume.
+            self.status.setText("Decoding slices to build the volume...")
+            try:
+                prepared = prepare_series_volume(self.images, decode_missing=True, min_slices=2)
+            except Exception as exc:
+                self.status.setText(f"Volume preparation failed: {exc}")
+                self._slice_spacing_report = None
+                self._update_geometry_warning()
+                return
+            self._install_prepared_volume(prepared)
             return
         rows, cols = int(loaded[0].rows), int(loaded[0].cols)
         compatible = [im for im in loaded if int(im.rows) == rows and int(im.cols) == cols]
@@ -5643,26 +5684,29 @@ class SegmentationDialog(QWidget):
             if full and labels_ref is not None:
                 kind = "labels"
 
-                def work(progress=None):
+                # Default-bind the loop variable so the closure cannot pick up
+                # a later iteration's value (B023).
+                def work(progress=None, _labels_ref=labels_ref):
                     return _pack_history_array_background(
-                        labels_ref, progress, copy_source=True, label="label-volume"
+                        _labels_ref, progress, copy_source=True, label="label-volume"
                     )
             elif mask_at_request is not None:
                 kind = "mask"
+                _mask_at_request = mask_at_request
 
-                def work(progress=None):
+                def work(progress=None, _mask=_mask_at_request):
                     return _pack_history_array_background(
-                        mask_at_request, progress, copy_source=True, label="active-mask"
+                        _mask, progress, copy_source=True, label="active-mask"
                     )
             elif labels_ref is not None:
                 kind = "mask"
                 captured_labels = labels_ref
                 captured_active = active_label
 
-                def work(progress=None):
+                def work(progress=None, _labels=captured_labels, _active=captured_active):
                     if progress:
                         progress(0, 0, "Building active-mask undo snapshot...")
-                    active = (captured_labels == captured_active).astype(np.uint8)
+                    active = (_labels == _active).astype(np.uint8)
                     return _pack_history_array_background(
                         active, progress, copy_source=False, label="active-mask"
                     )
@@ -5670,10 +5714,10 @@ class SegmentationDialog(QWidget):
                 kind = "mask"
                 captured_shape = volume_shape
 
-                def work(progress=None):
+                def work(progress=None, _shape=captured_shape):
                     if progress:
                         progress(0, 0, "Building empty-mask undo snapshot...")
-                    empty_mask = np.zeros(captured_shape, dtype=np.uint8)
+                    empty_mask = np.zeros(_shape, dtype=np.uint8)
                     return _pack_history_array_background(
                         empty_mask, progress, copy_source=False, label="empty-mask"
                     )
@@ -7049,11 +7093,20 @@ class SegmentationDialog(QWidget):
                  getattr(self, "_volume_images", None)) or []
             )
             if not volume_images:
-                volume_images = [
-                    im for im in (self.images or [])
-                    if getattr(im, "modality_pixels", None) is not None
-                    and np.asarray(getattr(im, "modality_pixels", None)).ndim == 2
-                ]
+                # SEG export only needs each source instance's dataset for
+                # geometry/provenance, not its decoded pixels - which may have
+                # been released once the volume was stacked. Keep one entry per
+                # distinct instance so multi-frame series do not repeat theirs.
+                seen_sources: set[str] = set()
+                for im in (self.images or []):
+                    ds = getattr(im, "dataset", None)
+                    if ds is None:
+                        continue
+                    key = str(getattr(ds, "SOPInstanceUID", "") or "") or f"obj:{id(ds)}"
+                    if key in seen_sources:
+                        continue
+                    seen_sources.add(key)
+                    volume_images.append(im)
             source_datasets = []
             for im in volume_images:
                 ds = getattr(im, 'dataset', None)
@@ -9207,16 +9260,16 @@ class SegmentationDialog(QWidget):
 
     # ------------------------------------------------------------------ AI service integration
     def _ai_log_msg(self, msg: str) -> None:
+        """Report AI service activity in the status bar.
+
+        The AI tab's log widget was removed from the UI, so the status bar is
+        now the only place these messages surface. Status-bar text is clipped
+        rather than wrapped.
+        """
         text = str(msg)
-        # Keep status bar short; full details may be shown in message boxes.
         short = text.strip().replace("\n", " ")
         if len(short) > 220:
             short = short[:217] + "..."
-        try:
-            if hasattr(self, 'ai_log'):
-                self.ai_log.append(text)
-        except Exception:
-            pass
         try:
             self.status.setText(short)
         except Exception:
@@ -9507,7 +9560,7 @@ class SegmentationDialog(QWidget):
             if hasattr(self, '_ai_ready_timer'):
                 self._ai_ready_timer.stop()
             self._ai_ready_generation = getattr(self, '_ai_ready_generation', 0) + 1
-            self._ai_log_msg("AI service did not become ready within 30 seconds. Check the log above for errors.")
+            self._ai_log_msg("AI service did not become ready within 30 seconds. Check the service console for errors.")
             self.ai_status_label.setText("Service: not ready (timeout). Check logs / start manually.")
             return
         try:
@@ -9596,10 +9649,13 @@ class SegmentationDialog(QWidget):
             pass
         try:
             bundle_id = info.get("bundle_id")
+            backend = info.get("backend")
+            is_nnunet = backend == "nnunet_v2"
+            installable = bool(bundle_id) or is_nnunet
             installed = bool(info.get("installed", False))
             requirements = info.get("input_requirements", {})
             ready = requirements.get("medview_inference_ready", True) is not False
-            self.btn_ai_install.setEnabled(bool(bundle_id and not installed and not self._ai_install_active))
+            self.btn_ai_install.setEnabled(bool(installable and not installed and not self._ai_install_active))
             self.btn_ai_load_selected.setEnabled(installed and ready)
             if not ready:
                 self.btn_ai_load_selected.setToolTip("Download only: this model's inference adapter is not yet available.")
@@ -9610,10 +9666,50 @@ class SegmentationDialog(QWidget):
                     "TotalSegmentator is an optional AI-environment package, not a MONAI bundle. "
                     "Use the AI Service Guide to install it; weights download on first inference."
                 )
+            elif is_nnunet:
+                self.btn_ai_install.setToolTip(
+                    "Download this published nnU-Net checkpoint (only the files one fold needs, "
+                    "hundreds of MB) into the AI service models directory."
+                )
             else:
                 self.btn_ai_install.setToolTip(
                     "Download the selected registered MONAI bundle into the AI service models directory."
                 )
+            self.btn_ai_install.setText(
+                "Install nnU-Net Checkpoint" if is_nnunet else "Install Selected MONAI Bundle"
+            )
+        except Exception:
+            pass
+
+    def _warn_stale_service(self, running: str, expected: str) -> None:
+        """Explain that the running service is older than this build.
+
+        The AI tab lists whatever GET /models returns, so an old service process
+        hides newly added models with no other symptom. Warn once per dialog
+        rather than on every Refresh.
+        """
+        if getattr(self, "_ai_stale_engine_warned", False):
+            return
+        self._ai_stale_engine_warned = True
+        self._ai_log_msg(
+            f"AI service engine {running} is older than this build ({expected}). "
+            "Restart the service to pick up newly added models."
+        )
+        try:
+            notifications.warning(
+                self,
+                "AI service is out of date",
+                "The running AI service is an older build than this MedView.\n\n"
+                f"Service engine: {running}\n"
+                f"This build expects: {expected}\n\n"
+                "Newly added models (such as Renal Masses) will not appear in the Model list "
+                "until the service restarts.\n\n"
+                "1. Click Stop Service, then Start Service.\n"
+                "2. If the engine line does not change, another MedView window or a "
+                "previously started service is still holding port 8765 "
+                "(Windows: netstat -ano | findstr :8765, then taskkill /PID <pid> /F).\n"
+                "3. Close any other MedView windows and start this one from the updated folder.",
+            )
         except Exception:
             pass
 
@@ -9640,12 +9736,27 @@ class SegmentationDialog(QWidget):
             monai_v = system.get("monai_version", "")
             total_segmentator_v = system.get("totalsegmentator_version", "")
             engine_v = system.get("engine_version", "")
+            # engine_version is shown in the always-visible status line: it is the
+            # only reliable way to tell whether the running service is the code
+            # on disk, which is the usual reason a newly added model is missing
+            # from the dropdown.
+            expected_engine = _expected_engine_version()
+            stale_engine = bool(engine_v) and bool(expected_engine) and engine_v != expected_engine
             status = (
-                f"Service: {health.get('status', 'ok')} | device={gpu.get('selected_device')} | "
-                f"cuda={gpu.get('cuda_available')} | torch={torch_v or 'no'} | monai={monai_v or 'no'} | "
+                f"Service: {health.get('status', 'ok')} | engine={engine_v or 'unknown'} | "
+                f"device={gpu.get('selected_device')} | cuda={gpu.get('cuda_available')} | "
+                f"torch={torch_v or 'no'} | monai={monai_v or 'no'} | "
                 f"TotalSegmentator={total_segmentator_v or 'no'} | models={len(models)}"
             )
-            self.ai_status_label.setText(status)
+            self.ai_status_label.setText(("STALE SERVICE - restart it | " if stale_engine else "") + status)
+            try:
+                self.ai_status_label.setStyleSheet(
+                    "color: #f1c27d; font-size: 11px;" if stale_engine else "color: #9fb3c8; font-size: 11px;"
+                )
+            except Exception:
+                pass
+            if stale_engine:
+                self._warn_stale_service(engine_v, expected_engine)
             previous_model = self.ai_model_combo.currentData()
             self.ai_model_combo.blockSignals(True)
             self.ai_model_combo.clear()
@@ -9723,8 +9834,9 @@ class SegmentationDialog(QWidget):
                 "see docs/AI_SERVICE.md. Its task weights download on first inference."
             )
             return
-        if not isinstance(model_info, dict) or not model_info.get("bundle_id"):
-            self._ai_log_msg("The selected model does not have a downloadable MONAI bundle.")
+        backend = model_info.get("backend") if isinstance(model_info, dict) else None
+        if not isinstance(model_info, dict) or not (model_info.get("bundle_id") or backend == "nnunet_v2"):
+            self._ai_log_msg("The selected model does not have a downloadable checkpoint.")
             return
         try:
             client = self._ai_ensure_client()
@@ -9738,7 +9850,10 @@ class SegmentationDialog(QWidget):
         self.btn_ai_install.setEnabled(False)
         self.ai_install_progress.setRange(0, 0)
         self.ai_install_progress.setFormat(f"Downloading {model_id}…")
-        self._ai_log_msg(f"Downloading {model_id}; progress is indeterminate and may take several minutes.")
+        self._ai_log_msg(
+            f"Downloading {model_id}; progress is indeterminate and may take several minutes."
+            + (" The nnU-Net checkpoint is several hundred MB." if backend == "nnunet_v2" else "")
+        )
         def work():
             return client.install_model(model_id)
         def done(result):
@@ -9774,9 +9889,14 @@ class SegmentationDialog(QWidget):
         if not model_id:
             # allow pipeline test fallback
             model_id = "pipeline_test_threshold"
-        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator"} and not model_info.get("installed", False):
+        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator", "nnunet_v2"} and not model_info.get("installed", False):
             if model_info.get("backend") == "totalsegmentator":
                 detail = "Install TotalSegmentator in the AI-service environment, then restart the service."
+            elif model_info.get("backend") == "nnunet_v2":
+                detail = (
+                    "Select this model and use Install to download its published nnU-Net checkpoint "
+                    "into the AI service models directory."
+                )
             else:
                 detail = f"Install the MONAI bundle '{model_info.get('bundle_id')}' first."
             notifications.information(self, "Model not installed", detail)
@@ -9826,6 +9946,8 @@ class SegmentationDialog(QWidget):
         self._ai_last_result = None
         self._ai_last_result_model_id = None
         self._ai_last_result_job_id = None
+        _requirements = model_info.get("input_requirements", {}) if isinstance(model_info, dict) else {}
+        self._ai_last_result_pipeline = str((_requirements or {}).get("medview_pipeline") or "")
 
         def work():
             import tempfile
@@ -10319,9 +10441,56 @@ class SegmentationDialog(QWidget):
                 )
                 self.status.setText(f"AI mask imported: {nvox} voxels (labels {lbls})")
             self._refresh_hover_tooltips()
+            if nvox > 0:
+                self._offer_tumor_3d(ai_segment_ids)
         except Exception as exc:
             notifications.warning(self, "Import failed", str(exc))
             self._ai_log_msg(f"Import failed: {exc}")
+
+    def _offer_tumor_3d(self, segment_ids) -> None:
+        """Offer the tumour 3D render after a renal-mass style import.
+
+        Only runs for models whose registry entry declares a tumour pipeline, so
+        ordinary organ segmentations keep their existing flow. The render itself
+        reuses the existing 3D surface preview; nothing here is a separate mesh
+        pipeline.
+        """
+        if str(getattr(self, "_ai_last_result_pipeline", "") or "") != "renal_mass_tumor":
+            return
+        if self.seg_model is None or self.geometry is None:
+            return
+        import re as _re
+
+        tumor_pattern = _re.compile(r"tumou?r|mass|lesion", _re.IGNORECASE)
+        named = []
+        for label in list(segment_ids or []):
+            segment = self.seg_model.segments.get(int(label))
+            if segment is not None and tumor_pattern.search(str(getattr(segment, "name", "") or "")):
+                named.append(int(label))
+        if not named:
+            # No tumour-looking name: render everything the model produced.
+            named = [int(label) for label in (segment_ids or [])]
+        if not named:
+            return
+        try:
+            answer = notifications.question(
+                self,
+                "Tumor 3D view",
+                "Segmentation imported. Render the tumor label volume as a 3D surface now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+        except Exception:
+            return
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if len(named) == 1:
+                self._open_threejs_preview(segment_label=named[0])
+            else:
+                self._open_threejs_preview(include_all=True)
+        except Exception as exc:
+            self._ai_log_msg(f"3D tumor view failed: {exc}")
 
     def _active_overlay_rgb(self) -> tuple[int, int, int]:
         # Default cyan

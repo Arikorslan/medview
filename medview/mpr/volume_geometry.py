@@ -16,6 +16,26 @@ from typing import Iterable, Optional
 import numpy as np
 
 
+def _usable_spacing_pair(value) -> tuple[float, float] | None:
+    """Return (row, col) spacing in mm, or None when it is not physically usable.
+
+    Mirrors ``dicom_loader._valid_pixel_spacing`` for callers that build
+    geometries from ad-hoc image-like objects (tests, imported NRRD series).
+    """
+    if value is None:
+        return None
+    try:
+        if len(value) < 2:
+            return None
+        row = float(value[0])
+        col = float(value[1])
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(row) and np.isfinite(col)) or row <= 0.0 or col <= 0.0:
+        return None
+    return row, col
+
+
 def _safe_float(value, default: float = 0.0) -> float:
     try:
         return float(value)
@@ -64,6 +84,12 @@ class VolumeGeometry:
     # Perpendicular distance between adjacent image planes. It differs from
     # spacing_slice only for a sheared/gantry-tilted stack.
     spacing_slice_normal: float | None = None
+    # False when the source carried no usable PixelSpacing (missing, zero or
+    # non-finite). ``spacing_row``/``spacing_col`` then hold a documented
+    # 1.0 mm placeholder so the geometry stays usable for orientation and
+    # aspect correction, but their millimetre values must not be reported as
+    # measurements: no voxel size is actually known.
+    pixel_spacing_valid: bool = True
 
     @property
     def slices(self) -> int:
@@ -351,19 +377,31 @@ def geometry_from_images(images: Iterable) -> VolumeGeometry:
 
     # Pixel spacing (row, col)
     spacing_row, spacing_col = 1.0, 1.0
+    pixel_spacing_valid = True
     ps = getattr(first, "pixel_spacing", None)
-    if ps and len(ps) >= 2:
-        spacing_row = max(1e-6, _safe_float(ps[0], 1.0))
-        spacing_col = max(1e-6, _safe_float(ps[1], 1.0))
-    else:
+    ps_pair = _usable_spacing_pair(ps)
+    if ps_pair is not None:
+        spacing_row, spacing_col = ps_pair
+    elif ps is None:
+        pixel_spacing_valid = False
         warnings.append("PixelSpacing missing; using 1.0mm")
+    else:
+        # Provided but unusable (0, NaN or infinite). Clamping these to a tiny
+        # value would silently turn every millimetre measurement into ~0, so
+        # fall back to a 1.0 mm placeholder and say so explicitly.
+        pixel_spacing_valid = False
+        warnings.append(
+            "PixelSpacing is invalid (zero or non-finite); millimetre measurements are not reliable"
+        )
 
     pixel_spacings = []
     for image in imgs:
-        value = getattr(image, "pixel_spacing", None)
-        if value is not None and len(value) >= 2:
-            pixel_spacings.append((float(value[0]), float(value[1])))
-    if len(pixel_spacings) != len(imgs):
+        value = _usable_spacing_pair(getattr(image, "pixel_spacing", None))
+        if value is not None:
+            pixel_spacings.append(value)
+    if pixel_spacings and len(pixel_spacings) != len(imgs):
+        # Only meaningful when *some* slices have usable spacing; if none do,
+        # the invalid/missing warning above already covers it.
         warnings.append("PixelSpacing missing on one or more slices; using available values")
     if pixel_spacings and any(
         not np.allclose(value, pixel_spacings[0], rtol=1e-3, atol=1e-3)
@@ -539,6 +577,7 @@ def geometry_from_images(images: Iterable) -> VolumeGeometry:
         orientation_label=orientation_label,
         warnings=warnings,
         spacing_slice_normal=spacing_slice_normal,
+        pixel_spacing_valid=pixel_spacing_valid,
     )
 
 

@@ -35,10 +35,15 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model_id}")
     if model.input_requirements.get("medview_inference_ready") is False:
         raise HTTPException(status_code=400, detail="This bundle is download-only because MedView has no input/inference adapter for it yet.")
-    if model.backend not in {"threshold", "monai_bundle", "totalsegmentator"}:
+    if model.backend not in {"threshold", "monai_bundle", "totalsegmentator", "nnunet_v2"}:
         raise HTTPException(status_code=400, detail=f"Unsupported model backend: {model.backend}")
     if model.backend == "monai_bundle" and not model.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{model.bundle_id}' is not installed.")
+    if model.backend == "nnunet_v2" and not model.installed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"nnU-Net model '{model.id}' is not installed; install it before running inference.",
+        )
     if model.backend == "totalsegmentator" and not model.installed:
         raise HTTPException(
             status_code=400,
@@ -124,6 +129,17 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
                 input_path=str(resolved),
                 output_dir=str(job_out),
                 geometry=req.geometry.model_dump(),
+                parameters=req.parameters,
+                progress=progress,
+                is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),
+            )
+        elif model.backend == "nnunet_v2":
+            result = engine.run_nnunet_v2(
+                model=model,
+                input_path=str(resolved),
+                output_dir=str(job_out),
+                geometry=req.geometry.model_dump(),
+                device=req.device or cfg.default_device,
                 parameters=req.parameters,
                 progress=progress,
                 is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),

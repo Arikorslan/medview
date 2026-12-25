@@ -45,6 +45,12 @@ class ServiceConfig:
     default_device: str = field(default_factory=lambda: _env("MEDVIEW_AI_DEVICE", "auto"))  # auto|cpu|cuda
     allow_remote: bool = field(default_factory=lambda: _env_bool("MEDVIEW_AI_ALLOW_REMOTE", False))
     auth_token: str = field(default_factory=lambda: _env("MEDVIEW_AI_TOKEN", ""))
+    # A remote (non-loopback) bind with no token would expose an unauthenticated
+    # service that accepts local filesystem paths. That now has to be asked for
+    # by name instead of happening silently.
+    allow_unauthenticated_remote: bool = field(
+        default_factory=lambda: _env_bool("MEDVIEW_AI_ALLOW_UNAUTHENTICATED_REMOTE", False)
+    )
     log_level: str = field(default_factory=lambda: _env("MEDVIEW_AI_LOG_LEVEL", "info"))
 
     def finalize(self) -> "ServiceConfig":
@@ -54,11 +60,22 @@ class ServiceConfig:
         self.jobs_dir = self.data_dir / "jobs"
         self.results_dir = self.data_dir / "results"
         self.logs_dir = self.data_dir / "logs"
-        for p in [self.data_dir, self.models_dir, self.jobs_dir, self.results_dir, self.logs_dir]:
-            p.mkdir(parents=True, exist_ok=True)
         # Safety: default to localhost only unless explicitly enabled.
         if not self.allow_remote and self.host not in {"127.0.0.1", "localhost", "::1"}:
             self.host = "127.0.0.1"
+        if (
+            self.host not in {"127.0.0.1", "localhost", "::1"}
+            and not self.auth_token
+            and not self.allow_unauthenticated_remote
+        ):
+            raise ValueError(
+                f"MedView AI service refuses to listen on {self.host} without an "
+                "auth token: MEDVIEW_AI_TOKEN is empty. Set MEDVIEW_AI_TOKEN, or "
+                "set MEDVIEW_AI_ALLOW_UNAUTHENTICATED_REMOTE=1 if you really want "
+                "an unauthenticated service reachable from the network."
+            )
+        for p in [self.data_dir, self.models_dir, self.jobs_dir, self.results_dir, self.logs_dir]:
+            p.mkdir(parents=True, exist_ok=True)
         return self
 
 

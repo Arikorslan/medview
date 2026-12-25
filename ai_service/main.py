@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import load_config
+from .security import tokens_match
 from .engine.inference_engine import ENGINE_VERSION
 from .models.model_registry import ModelRegistry
 from .jobs.job_manager import JobManager
@@ -44,7 +45,9 @@ def create_app() -> FastAPI:
             # allow health without token
             if request.url.path.endswith("/health"):
                 return await call_next(request)
-            if provided != token:
+            # Constant-time comparison: a plain != leaks the matching prefix
+            # length through timing.
+            if not tokens_match(provided, token):
                 # Return a response directly: raising HTTPException inside a
                 # Starlette BaseHTTPMiddleware is not passed through FastAPI's
                 # exception handlers and surfaces as HTTP 500, not 401.

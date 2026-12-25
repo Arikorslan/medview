@@ -35,6 +35,15 @@ class ModelRecord:
     loaded: bool = False
     license: str = ""
     source: str = ""
+    # nnU-Net v2 install layout; empty means "use the defaults in nnunet_v2".
+    nnunet_hub_repo: str = ""
+    nnunet_dataset: str = ""
+    nnunet_variant: str = ""
+    nnunet_trainer: str = ""
+    nnunet_plans: str = ""
+    nnunet_configuration: str = ""
+    nnunet_fold: str = ""
+    nnunet_checkpoint: str = ""
 
     def __post_init__(self) -> None:
         # Preserve compatibility with user registry entries written before the
@@ -133,6 +142,53 @@ DEFAULT_MODELS: list[ModelRecord] = [
         source="https://github.com/wasserth/TotalSegmentator",
     ),
     ModelRecord(
+        id="renal_masses_ct_nnunet_v2",
+        name="Renal Masses (CT) — nnU-Net v2 (KiTS21)",
+        task="CT kidney / renal mass / cyst segmentation",
+        modality="CT",
+        architecture="nnU-Net v2 (nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres, fold_all)",
+        bundle_id=None,
+        task_id="kits2021",
+        backend="nnunet_v2",
+        version="nnU-Net 2.8.1 checkpoint, Dataset135_KiTS2021",
+        description=(
+            "Published nnU-Net v2 checkpoint for contrast-enhanced abdominal CT (KiTS21, 300 cases) "
+            "labelling kidney, kidney tumor and kidney cyst. Install downloads only the files the "
+            "recommended fold needs into the models directory; inference runs the official "
+            "nnUNetv2_predict CLI in a cancellable child process. Research use only: not clinically "
+            "validated, requires human review of label ids and alignment."
+        ),
+        labels={
+            # Documented on the model card; the installed dataset.json is authoritative.
+            "1": "Kidney",
+            "2": "Kidney tumor",
+            "3": "Kidney cyst",
+        },
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D volume (NIfTI-staged by the service)",
+            "channels": 1,
+            "contrast": "contrast-enhanced abdominal CT (training domain)",
+            "medview_inference_ready": True,
+            "medview_pipeline": "renal_mass_tumor",
+            "medview_requires": "nnunetv2 + huggingface_hub in the AI-service environment",
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="CC BY-NC-SA 4.0 (weights inherit the KiTS21 data terms); research use only",
+        source="https://huggingface.co/MIC-DKFZ/nnUNet_kits2021",
+        nnunet_hub_repo="MIC-DKFZ/nnUNet_kits2021",
+        nnunet_dataset="Dataset135_KiTS2021",
+        nnunet_variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+        nnunet_trainer="nnUNetTrainer",
+        nnunet_plans="nnUNetResEncUNetLPlans",
+        nnunet_configuration="3d_fullres",
+        nnunet_fold="all",
+        nnunet_checkpoint="checkpoint_final",
+    ),
+    ModelRecord(
         id="pipeline_test_threshold",
         name="Pipeline Test (Threshold, non-AI)",
         task="Pipeline test only (not medical AI)",
@@ -228,6 +284,14 @@ class ModelRegistry:
                 model.installed = _totalsegmentator_installed()
                 if model.installed and not model.labels:
                     model.labels = _totalsegmentator_task_labels(model.task_id)
+            elif model.backend == "nnunet_v2":
+                # A checkpoint counts as installed only when the fold's weights,
+                # plans and dataset.json are all present in the models dir.
+                from . import nnunet_v2 as _nnunet_v2
+
+                model.installed = _nnunet_v2.is_installed(self.models_dir, model)
+                if model.installed:
+                    model.labels = _nnunet_v2.read_labels(self.models_dir, model)
             else:
                 model.installed = True
 

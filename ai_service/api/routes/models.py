@@ -44,6 +44,15 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
     # For now, "load" marks as ready. Real bundle preloading can be added.
     if m.bundle_id and not m.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{m.bundle_id}' is not installed.")
+    if m.backend == "nnunet_v2" and not m.installed:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"nnU-Net model '{m.id}' is not installed in the AI service models directory. "
+                "Use Install in the AI tab, or place the nnUNet_results tree at "
+                f"'{m.id}/' inside the models directory."
+            ),
+        )
     if m.backend == "totalsegmentator" and not m.installed:
         raise HTTPException(
             status_code=400,
@@ -87,6 +96,25 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
                 "by upstream on first inference."
             ),
         )
+    if m.backend == "nnunet_v2":
+        from ...models import nnunet_v2
+
+        models_dir = Path(request.app.state.config.models_dir)
+        with _install_lock:
+            try:
+                nnunet_v2.install(models_dir, m)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"nnU-Net model download failed for '{m.id}': {e}",
+                ) from e
+            reg.refresh_install_status()
+            m = reg.get(model_id)
+            if not m or not m.installed:
+                raise HTTPException(status_code=500, detail="nnU-Net download was not registered")
+            reg.save()
+            return ModelInfo(**_model_payload(m))
+
     if not m.bundle_id:
         # Built-in non-bundle models are already available.
         m.installed = True

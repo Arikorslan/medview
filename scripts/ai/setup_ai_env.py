@@ -8,6 +8,7 @@ Examples:
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cpu
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch skip   # if torch already installed
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
+  python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-nnunet
 
 Torch options:
   cpu      -> official CPU wheels
@@ -57,6 +58,11 @@ def main() -> int:
         "--with-totalsegmentator",
         action="store_true",
         help="Install optional TotalSegmentator runtime in addition to MONAI",
+    )
+    ap.add_argument(
+        "--with-nnunet",
+        action="store_true",
+        help="Install the optional nnU-Net v2 runtime (nnunetv2 + huggingface_hub) for published checkpoints",
     )
     ap.add_argument("--upgrade-pip", action="store_true", default=True, help="Upgrade pip/setuptools/wheel first")
     args = ap.parse_args()
@@ -116,6 +122,15 @@ def main() -> int:
         # Avoid `-U` here: it could replace the specifically selected PyTorch
         # CUDA/CPU wheel while resolving TotalSegmentator's dependencies.
         run([str(vpy), "-m", "pip", "install", "TotalSegmentator"])
+
+    if args.with_nnunet:
+        # Optional: the published-checkpoint backend runs the official
+        # nnUNetv2_predict CLI. huggingface_hub is what installs the weights into
+        # the MedView models directory. Weights are NOT downloaded here.
+        # 2.9.0 is the first release that reads safetensors checkpoints, which
+        # is the format the published KiTS21 weights ship in. It also requires
+        # Python 3.11+.
+        run([str(vpy), "-m", "pip", "install", "nnunetv2>=2.9.0", "huggingface_hub"])
 
     print("\n=== Setup complete ===")
     print(f"AI env python: {vpy}")

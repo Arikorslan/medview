@@ -575,6 +575,71 @@ print("OK")
     assert "OK" in result.stdout
 
 
+def test_all_segment_preview_scans_labelmap_in_worker(tmp_path):
+    code = r'''
+import threading
+from types import ModuleType, SimpleNamespace
+import numpy as np
+from PySide6.QtWidgets import QApplication
+import medview.qt_tasks as qt_tasks
+import medview.segmentation.organ_reconstruction as organ_reconstruction
+import medview.segmentation.mesh_reconstruction as mesh_reconstruction
+import medview.widgets.segmentation_dialog as segmentation_module
+from medview.widgets.segmentation_dialog import SegmentationDialog
+
+app = QApplication([])
+dialog = SegmentationDialog([], standalone=False)
+shape = (8, 8, 8)
+dialog.seg_model = SimpleNamespace(
+    labels=np.zeros(shape, dtype=np.uint8),
+    segments={},
+    active_label=1,
+)
+dialog.geometry = object()
+dialog._active_label_value = lambda: 1
+organ_reconstruction.grid_from_volume_geometry = lambda _geometry: SimpleNamespace(shape_zyx=shape)
+mesh_reconstruction.preview_mesh_options = lambda _grid: None
+fake_view = ModuleType("medview.segmentation.rendering.threejs_view")
+fake_view.ThreeJSSurfacePane = object
+import sys
+sys.modules["medview.segmentation.rendering.threejs_view"] = fake_view
+
+captured = {}
+def capture_task(_owner, **kwargs):
+    captured.update(kwargs)
+    return object()
+qt_tasks.run_background_task = capture_task
+
+unique_threads = []
+original_unique = np.unique
+def track_unique(*args, **kwargs):
+    unique_threads.append(threading.current_thread() is threading.main_thread())
+    return original_unique(*args, **kwargs)
+segmentation_module.np.unique = track_unique
+dialog._open_threejs_preview(include_all=True)
+assert not unique_threads, unique_threads
+assert captured["maximum"] == 0
+
+result = []
+def run_work():
+    result.append(captured["fn"]())
+worker = threading.Thread(target=run_work)
+worker.start()
+worker.join(timeout=5)
+assert not worker.is_alive()
+assert unique_threads == [False], unique_threads
+assert result == [([], [])], result
+
+segmentation_module.np.unique = original_unique
+dialog.close()
+app.processEvents()
+print("OK")
+'''
+    result = _run_offscreen(tmp_path, code)
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert "OK" in result.stdout
+
+
 def test_export_snapshot_aborts_if_segmentation_changes_during_copy(tmp_path):
     code = r'''
 import os

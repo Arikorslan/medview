@@ -320,7 +320,9 @@ class InferenceOutput:
     stats: dict[str, Any]
 
 
-ENGINE_VERSION = "2026-12-14-official-monai-spleen-ct-adapters-v4"
+# Single source of truth: the viewer compares this against the version the
+# running service reports, so a stale service cannot masquerade as current.
+from shared.ai_protocol.version import ENGINE_VERSION  # noqa: E402
 
 class InferenceEngine:
     def __init__(self, models_dir: Path):
@@ -675,10 +677,9 @@ class InferenceEngine:
             modality = str(geometry.get("modality") or in_meta.get("modality") or "").strip().upper()
             if modality != "CT":
                 raise ValueError(f"The MONAI {model_id} bundle is CT-specific; received modality={modality or 'unknown'}.")
-            # CLI reloads the image. Keep the source array only until an NPY/NPZ
-            # input has been converted to NIfTI; then release it before inference.
-            if spleen_bundle:
-                del volume
+            # The CLI reloads the image from disk, so the in-memory array is only
+            # needed until an NPY/NPZ input has been staged as NIfTI; it is
+            # released below, before the child process starts.
 
         if cancelled():
             raise RuntimeError("Job cancelled by user")
@@ -740,7 +741,10 @@ class InferenceEngine:
             raise RuntimeError("Job cancelled by user")
 
         bundle_input_path = in_path
-        if supported_ct_bundle:
+        if spleen_bundle or supported_ct_bundle:
+            # Both bundle paths hand the file to `monai.bundle`, whose
+            # LoadImaged reads NIfTI/DICOM through ITK and cannot open the .npz
+            # that MedView exports, so it must be staged as a real image first.
             if in_path.suffix.lower() in {".npz", ".npy"}:
                 from ..imaging.volume_io import save_volume_nifti
                 staged_dir = out_dir / "bundle_input"
@@ -757,7 +761,10 @@ class InferenceEngine:
                     direction=input_grid.get("direction"),
                 )
                 if Path(result_path).suffix.lower() != ".gz" or not str(result_path).lower().endswith(".nii.gz"):
-                    raise RuntimeError("Experimental MONAI bundles require NIfTI input; SimpleITK did not create a NIfTI staging file")
+                    raise RuntimeError(
+                        f"The MONAI {model_id} bundle requires NIfTI input, but this volume could not be "
+                        "converted from NPZ. Install SimpleITK in the AI-service environment."
+                    )
                 bundle_input_path = Path(result_path)
             del volume
 
@@ -783,7 +790,7 @@ class InferenceEngine:
             spleen_output_path = self._run_spleen_bundle_cli(
                 bundle_dir=bundle_dir,
                 config_file=config_file,
-                input_path=in_path,
+                input_path=bundle_input_path,
                 output_dir=out_dir,
                 device=device,
                 progress=progress,
@@ -1193,6 +1200,33 @@ class InferenceEngine:
             model_id=model_id,
             task_name=task_name,
             modality=modality,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+
+    def run_nnunet_v2(
+        self,
+        *,
+        model: Any,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        """Run an installed nnU-Net v2 checkpoint in a cancellable child process."""
+        from .nnunet_runner import run_nnunet_v2
+
+        return run_nnunet_v2(
+            self,
+            model=model,
             input_path=input_path,
             output_dir=output_dir,
             geometry=geometry,

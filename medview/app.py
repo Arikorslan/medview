@@ -107,6 +107,17 @@ def main(argv: list[str] | None = None) -> int:
     if state['error'] is not None:
         log.exception('Failed to start MedView', exc_info=state['error'])
         raise state['error']
+    # Reclaim archive temp dirs abandoned by an earlier (crashed/killed) run.
+    # Archives extracted in THIS session are removed on exit; this only sweeps
+    # what no live session owns.
+    try:
+        from .series_model import sweep_stale_archive_dirs
+        reclaimed = sweep_stale_archive_dirs()
+        if reclaimed:
+            log.info('Reclaimed %d stale archive temp dir(s)', reclaimed)
+    except Exception:
+        pass
+
     MainWindow = state['cls']
     window = MainWindow()
     if splash is not None:

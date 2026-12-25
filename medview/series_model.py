@@ -8,8 +8,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
+import atexit
 import os
+import shutil
 import tempfile
+import threading
+import time
 import zipfile
 
 import numpy as np
@@ -463,6 +467,7 @@ def collect_dicom_files(
     root: Path,
     *,
     progress: Callable[[int, int, str], None] | None = None,
+    errors: list[tuple[Path, str]] | None = None,
 ) -> list[Path]:
     """Recursively collect likely DICOM files from a folder/file/zip/DICOMDIR.
 
@@ -479,7 +484,7 @@ def collect_dicom_files(
 
     if root.is_file():
         if root.name.lower().endswith(".zip"):
-            return _collect_from_zip(root, progress=progress)
+            return _collect_from_zip(root, progress=progress, errors=errors)
         if root.name.upper() == "DICOMDIR" or root.name.lower() == "dicomdir":
             return _collect_from_dicomdir(root, progress=progress)
         return [root]
@@ -509,7 +514,7 @@ def collect_dicom_files(
         for name in names:
             p = Path(current) / name
             if p.is_file() and name.lower().endswith(".zip"):
-                files.extend(_collect_from_zip(p, progress=progress))
+                files.extend(_collect_from_zip(p, progress=progress, errors=errors))
             elif is_probably_dicom(p):
                 files.append(p)
             inspected += 1
@@ -518,6 +523,72 @@ def collect_dicom_files(
     files.sort()
     report(inspected, f"Found {len(files)} DICOM file(s)")
     return files
+
+
+# Archive (ZIP) extraction lifecycle -------------------------------------------------
+# Extracted files ARE the source paths of the DicomImage objects, so they must
+# outlive the load; they cannot be deleted on return. Nothing used to delete
+# them at all, so every archive opened leaked its full extracted tree (~6.5 MB
+# for the bundled sample ZIP) for the lifetime of the OS temp directory. Dirs are
+# now tracked and removed on exit, and leftovers from a crashed run are swept on
+# the next start.
+_ARCHIVE_TMP_PREFIX = "medview_zip_"
+_extracted_archive_dirs: "set[Path]" = set()
+_extracted_archive_lock = threading.Lock()
+
+
+def _register_archive_dir(path: Path) -> None:
+    with _extracted_archive_lock:
+        _extracted_archive_dirs.add(path)
+
+
+def cleanup_extracted_archives() -> int:
+    """Remove every archive temp dir created by this process. Returns the count."""
+    with _extracted_archive_lock:
+        pending = list(_extracted_archive_dirs)
+        _extracted_archive_dirs.clear()
+    removed = 0
+    for path in pending:
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            removed += 1
+    return removed
+
+
+def sweep_stale_archive_dirs(max_age_hours: float = 24.0) -> int:
+    """Delete archive temp dirs left behind by earlier (e.g. crashed) runs.
+
+    Age-based rather than pid-based on purpose: probing another process's
+    liveness is not portable (``os.kill(pid, 0)`` terminates on Windows). Dirs
+    owned by a currently-running MedView are recent, so the age window protects
+    them while still reclaiming abandoned trees.
+    """
+    root = Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max_age_hours * 3600.0
+    removed = 0
+    with _extracted_archive_lock:
+        active = set(_extracted_archive_dirs)
+    try:
+        candidates = list(root.glob(f"{_ARCHIVE_TMP_PREFIX}*"))
+    except OSError:
+        return 0
+    for path in candidates:
+        if path in active or not path.is_dir():
+            continue
+        try:
+            if path.stat().st_mtime > cutoff:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            removed += 1
+    return removed
+
+
+atexit.register(cleanup_extracted_archives)
 
 
 def _safe_extract_zip(
@@ -598,13 +669,25 @@ def _collect_from_zip(
     zip_path: Path,
     *,
     progress: Callable[[int, int, str], None] | None = None,
+    errors: list[tuple[Path, str]] | None = None,
 ) -> list[Path]:
-    """Extract ZIP to a temp directory and collect DICOM files."""
-    extract_dir = Path(tempfile.mkdtemp(prefix="medview_zip_"))
+    """Extract ZIP to a temp directory and collect DICOM files.
+
+    Extraction failures are reported through ``errors`` when the caller supplies
+    a list. They used to be swallowed, so a rejected archive (path traversal,
+    symlink entry, zip bomb) or a corrupt one looked exactly like an empty ZIP:
+    the user saw "no DICOM files found" with no reason. The rejected temp dir is
+    removed immediately; successful ones are registered for cleanup on exit.
+    """
+    extract_dir = Path(tempfile.mkdtemp(prefix=f"{_ARCHIVE_TMP_PREFIX}{os.getpid()}_"))
     try:
         _safe_extract_zip(zip_path, extract_dir, progress=progress)
-    except Exception:
+    except Exception as exc:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        if errors is not None:
+            errors.append((zip_path, f"{zip_path.name}: {exc}"))
         return []
+    _register_archive_dir(extract_dir)
     files: list[Path] = []
     inspected = 0
     for current, dirs, names in os.walk(extract_dir):

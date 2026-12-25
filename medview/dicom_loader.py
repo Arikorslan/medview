@@ -11,6 +11,7 @@ The pipeline is intentionally pure-numpy so it can be unit-tested without Qt.
 """
 from __future__ import annotations
 
+import math
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -109,13 +110,40 @@ def _safe_int(value: Any, default: Optional[int] = None) -> Optional[int]:
         return default
 
 
+def _valid_pixel_spacing(value: Any) -> tuple[float, float] | None:
+    """Return (row, col) spacing, or ``None`` when it is not physically usable.
+
+    Real-world files routinely carry ``PixelSpacing = 0\\0`` (several
+    anonymisers zero it out), a single zero column, or ``NaN``/``inf`` after a
+    lossy rewrite.  Any of those values would silently rescale every
+    millimetre measurement, so an unusable spacing is reported as *unknown*
+    (``None``) instead of being coerced into a number.  Callers already treat
+    ``None`` as "no mm available" and fall back to pixel units.
+    """
+    if value is None:
+        return None
+    try:
+        if len(value) < 2:  # type: ignore[arg-type]
+            return None
+        row = float(value[0])  # type: ignore[index]
+        col = float(value[1])  # type: ignore[index]
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(row) and math.isfinite(col)):
+        return None
+    if row <= 0.0 or col <= 0.0:
+        return None
+    return row, col
+
+
 def _pixel_spacing(ds: FileDataset) -> tuple[float, float] | None:
     sp = getattr(ds, "PixelSpacing", None)
     if sp and len(sp) >= 2:
-        try:
-            return (float(sp[0]), float(sp[1]))
-        except Exception:
-            return None
+        validated = _valid_pixel_spacing(sp)
+        if validated is not None:
+            return validated
+        # An unusable top-level value must not stop us looking in the shared
+        # functional group, where Enhanced objects carry the real spacing.
     # Enhanced multi-frame objects carry Pixel Spacing in the shared functional group.
     try:
         shared = getattr(ds, "SharedFunctionalGroupsSequence", None)
@@ -124,7 +152,7 @@ def _pixel_spacing(ds: FileDataset) -> tuple[float, float] | None:
             if measures:
                 sp = getattr(measures[0], "PixelSpacing", None)
                 if sp and len(sp) >= 2:
-                    return (float(sp[0]), float(sp[1]))
+                    return _valid_pixel_spacing(sp)
     except Exception:
         pass
     return None
@@ -262,6 +290,76 @@ def _extract_metadata(ds: FileDataset, path: Path) -> dict:
 
 
 _PIXEL_DATA_KEYWORDS = ("PixelData", "FloatPixelData", "DoubleFloatPixelData")
+
+# --- Pre-decode sanity limits ------------------------------------------------
+# A DICOM file is just a header: nothing in the file has to match what the
+# header declares, and pydicom allocates from the declaration. A 694-byte file
+# declaring Rows=Columns=40000 made the decoder attempt a 3.2 GB read (measured:
+# MemoryError). These limits reject that class of file *before* any buffer is
+# allocated. They are deliberately far above real clinical data so no legitimate
+# study is refused:
+#   - largest real single frame: 4096x4096 digital mammography = 16.8 MP
+#   - largest real total volume: enhanced CT/PET, ~1000 frames x 512^2 ~ 260 M
+_MAX_PIXELS_PER_FRAME = 100_000_000
+_MAX_TOTAL_VOXELS = 1_000_000_000
+# Compressed syntaxes legitimately shrink payloads by 10-50x; anything claiming
+# more than this ratio is not a plausible image of that size.
+_MAX_DECOMPRESSED_RATIO = 1000
+
+
+def _declared_size_error(ds, meta: dict, path: Path) -> str | None:
+    """Return a rejection message when the declared image size is implausible.
+
+    Checked against the header alone, so it also protects the metadata-only scan
+    path (``defer_pixels=True``), where the pixel data is never read.
+    """
+    rows = int(meta.get("rows") or 0)
+    cols = int(meta.get("cols") or 0)
+    if rows <= 0 or cols <= 0:
+        return None  # reported separately as invalid dimensions
+    samples = max(1, int(meta.get("samples_per_pixel") or 1))
+    frames = max(1, int(meta.get("number_of_frames") or 1))
+    bits = max(1, int(meta.get("bits_allocated") or 16))
+
+    pixels_per_frame = rows * cols * samples
+    if pixels_per_frame > _MAX_PIXELS_PER_FRAME:
+        return (
+            f"declared frame size {cols}x{rows} ({pixels_per_frame:,} samples) "
+            f"exceeds the supported maximum of {_MAX_PIXELS_PER_FRAME:,}"
+        )
+    total_voxels = pixels_per_frame * frames
+    if total_voxels > _MAX_TOTAL_VOXELS:
+        return (
+            f"declared volume {frames} frame(s) x {cols}x{rows} "
+            f"({total_voxels:,} voxels) exceeds the supported maximum of "
+            f"{_MAX_TOTAL_VOXELS:,}"
+        )
+
+    # Reconcile the declaration with what is actually on disk. An uncompressed
+    # payload cannot be larger than its file; a compressed one can, but only by
+    # a bounded factor.
+    declared_bytes = (total_voxels * bits + 7) // 8
+    try:
+        file_size = int(path.stat().st_size)
+    except OSError:
+        file_size = 0
+    if file_size > 0:
+        allowance = max(file_size * _MAX_DECOMPRESSED_RATIO, file_size + 1024 * 1024)
+        if declared_bytes > allowance:
+            declared_text = (
+                f"{declared_bytes / 1e9:.1f} GB" if declared_bytes >= 1e9
+                else f"{declared_bytes / 1e6:.1f} MB"
+            )
+            file_text = (
+                f"{file_size / 1e9:.2f} GB" if file_size >= 1e9
+                else f"{file_size / 1e3:.0f} kB"
+            )
+            return (
+                f"header declares {declared_text} of pixel data "
+                f"({frames} frame(s) x {cols}x{rows} x {bits} bit) but the file is "
+                f"only {file_text}; refusing to allocate"
+            )
+    return None
 
 
 def _pixel_data_present(ds) -> bool:
@@ -738,7 +836,9 @@ def _per_frame_metadata(ds, n_frames: int) -> list[dict]:
             if measures:
                 sp = getattr(measures[0], "PixelSpacing", None)
                 if sp and len(sp) >= 2:
-                    entry["pixel_spacing"] = (float(sp[0]), float(sp[1]))
+                    validated = _valid_pixel_spacing(sp)
+                    if validated is not None:
+                        entry["pixel_spacing"] = validated
         except Exception:
             pass
         per_frame[i] = entry
@@ -753,7 +853,7 @@ def _shared_pixel_spacing(ds) -> tuple[float, float] | None:
             if measures:
                 sp = getattr(measures[0], "PixelSpacing", None)
                 if sp and len(sp) >= 2:
-                    return (float(sp[0]), float(sp[1]))
+                    return _valid_pixel_spacing(sp)
     except Exception:
         pass
     return None
@@ -890,6 +990,10 @@ def load_dicom_frames(path: str | Path, defer_pixels: bool = False) -> list[Dico
     meta = _extract_metadata(ds, path)
     rows = meta["rows"]
     cols = meta["cols"]
+    # Reject implausible declarations before pydicom allocates from them.
+    size_error = _declared_size_error(ds, meta, path)
+    if size_error is not None:
+        raise ValueError(f"Unusable image size in {path.name}: {size_error}")
     has_pixels = _pixel_data_present(ds)
     if rows <= 0 or cols <= 0 or (not defer_pixels and not has_pixels):
         if not defer_pixels and not has_pixels:
@@ -978,7 +1082,11 @@ def ensure_pixels_loaded(image: DicomImage) -> DicomImage:
         elif shared_transform is not None:
             meta["intercept"] = float(shared_transform[1])
         if fm.get("pixel_spacing"):
-            meta["pixel_spacing"] = fm["pixel_spacing"]
+            # Per-frame overrides are sanitised the same way as dataset values:
+            # a per-frame 0/NaN must not reach the measurement pipeline either.
+            validated = _valid_pixel_spacing(fm["pixel_spacing"])
+            if validated is not None:
+                meta["pixel_spacing"] = validated
         if getattr(image, "frame_meta", None) is None:
             image.frame_meta = {}
         meta["number_of_frames"] = max(

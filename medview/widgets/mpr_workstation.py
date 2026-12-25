@@ -1264,9 +1264,15 @@ class MPRWorkstation(QWidget):
         """Build from already-decoded slices (synchronous compatibility path)."""
         try:
             prepared = prepare_series_volume(self.images, decode_missing=False, min_slices=2)
-        except Exception as exc:
-            self.info_text.setPlainText(f"MPR volume unavailable: {exc}")
-            return
+        except Exception:
+            # Slice buffers are released once a stacked volume exists (they
+            # duplicate it), so this path can legitimately find nothing decoded.
+            # Decode on demand instead of reporting the series as unusable.
+            try:
+                prepared = prepare_series_volume(self.images, decode_missing=True, min_slices=2)
+            except Exception as exc:
+                self.info_text.setPlainText(f"MPR volume unavailable: {exc}")
+                return
         self._install_prepared_volume(prepared)
 
     def prepare_volume_async(self):

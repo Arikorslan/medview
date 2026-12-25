@@ -39,7 +39,12 @@ from PySide6.QtWidgets import (
 )
 
 from .dicom_loader import DicomImage, load_dicom_frames, ensure_pixels_loaded, value_units_label
-from .series_model import SeriesManager, SeriesNode, collect_dicom_files
+from .series_model import (
+    SeriesManager,
+    SeriesNode,
+    cleanup_extracted_archives,
+    collect_dicom_files,
+)
 from .viewport import DicomViewport
 from .widgets import StudyBrowser, MetadataPanel, WindowLevelPanel
 from .widgets.mpr_workstation import MPRWorkstation
@@ -52,7 +57,11 @@ from .widgets.segmentation_dialog import (
     SegmentationDialog,
 )
 from .widgets.body_localizer import BodyLocalizerWidget
-from .volume_preparation import PreparedVolume, prepare_series_volume
+from .volume_preparation import (
+    PreparedVolume,
+    prepare_series_volume,
+    release_stacked_slice_pixels,
+)
 from .nrrd_series import is_nrrd_file, load_nrrd_series
 from .qt_tasks import run_background_task
 from . import icons as app_icons
@@ -262,7 +271,13 @@ class MainWindow(QMainWindow):
 
         # Pixel LRU cache (lazy loading for large series)
         self._pixel_cache: OrderedDict[str, DicomImage] = OrderedDict()
+        # Cached slices are bounded by BOTH entry count and bytes: cost per
+        # slice scales with the matrix size, so a count-only cap means 134 MB
+        # for 512^2 CT but ~2.1 GB for 2048^2 CR/DX/mammography. The byte budget
+        # is what actually protects memory; the count cap keeps a usable window
+        # of small slices resident.
         self._pixel_cache_max = 128  # number of slices to keep decoded in memory
+        self._pixel_cache_max_bytes = 512 * 1024 * 1024
 
         self._theme = "light"
         self._build_ui()
@@ -1467,6 +1482,28 @@ class MainWindow(QMainWindow):
         if cached is not None and cached[0] is source_series and cached[1] is prepared:
             return
         self._prepared_volume_cache = (source_series, prepared)
+        # The stacked volume is a full second copy of every voxel, so the
+        # per-slice float32 buffers are now pure duplication (~2x the volume;
+        # 1.26 GB for a 600-slice CT). Release them and let the existing lazy
+        # decode path re-read a slice when it is displayed again. The displayed
+        # frame stays resident because measurements and the cursor read it
+        # directly.
+        try:
+            keep_displayed = []
+            series_images = getattr(source_series, "images", None) or []
+            if 0 <= int(self._current_index) < len(series_images):
+                keep_displayed.append(series_images[int(self._current_index)])
+            # A resampled volume keeps synthetic display images in `images` and
+            # the decoded originals in `source_images`; both duplicate the
+            # stacked array, so release the union (deduplicated by identity).
+            release_targets = {}
+            for image in list(prepared.images) + list(prepared.source_images or []):
+                if image is not None:
+                    release_targets[id(image)] = image
+            release_stacked_slice_pixels(release_targets.values(), keep=keep_displayed)
+        except Exception:
+            # Never let a memory optimisation break volume installation.
+            pass
         series_id = id(source_series)
         if (
             self._mpr2d_volume is None
@@ -1947,6 +1984,7 @@ class MainWindow(QMainWindow):
 
         def work(progress=None):
             found = list(direct_paths)
+            archive_errors: list[tuple[Path, str]] = []
             for index, (root, _kind) in enumerate(roots, start=1):
                 if progress:
                     progress(index - 1, max(1, len(roots)), f"Scanning {root.name or root}...")
@@ -1957,30 +1995,47 @@ class MainWindow(QMainWindow):
                             (lambda value, maximum, text: progress(0, 0, text))
                             if progress else None
                         ),
+                        errors=archive_errors,
                     )
                 )
                 if progress:
                     progress(index, max(1, len(roots)), f"Scanned {root.name or root}")
-            return found
+            return found, archive_errors
 
         def is_current() -> bool:
             return not self._closing and generation == self._path_discovery_generation
 
-        def ready(paths):
+        def ready(result):
             if not is_current():
                 return
             self._path_discovery_task = None
+            paths, archive_errors = result
             unique = list(dict.fromkeys(Path(path) for path in paths))
+            # Archives that failed to extract are reported explicitly: a blocked
+            # path-traversal/symlink/bomb attempt or a corrupt ZIP used to look
+            # exactly like an empty one.
+            archive_detail = ""
+            if archive_errors:
+                shown = "\n".join(f"- {msg}" for _path, msg in archive_errors[:5])
+                if len(archive_errors) > 5:
+                    shown += f"\n... and {len(archive_errors) - 5} more"
+                archive_detail = shown
+                self.status_left.setText(
+                    f"{len(archive_errors)} archive(s) could not be opened."
+                )
             if not unique:
                 label = roots[0][0] if roots else "the selected items"
-                notifications.information(
-                    self,
-                    "No DICOM files found",
-                    f"No readable DICOM files were found in:\n{label}",
-                )
+                message = f"No readable DICOM files were found in:\n{label}"
+                if archive_detail:
+                    message += f"\n\nArchive problem(s):\n{archive_detail}"
+                notifications.information(self, "No DICOM files found", message)
                 return
             for root, kind in roots:
                 self._remember_recent(root, kind)
+            if archive_detail:
+                notifications.warning(
+                    self, "Some archives could not be opened", archive_detail
+                )
             self.load_paths(unique)
 
         def failed(message):
@@ -2731,9 +2786,29 @@ class MainWindow(QMainWindow):
         self._evict_pixel_cache()
         return image
 
+    @staticmethod
+    def _cached_pixels_nbytes(image: DicomImage) -> int:
+        pixels = getattr(image, "modality_pixels", None)
+        try:
+            return int(pixels.nbytes) if pixels is not None else 0
+        except Exception:
+            return 0
+
     def _evict_pixel_cache(self) -> None:
-        while len(self._pixel_cache) > self._pixel_cache_max:
+        """Evict least-recently-used slices until both caps are satisfied.
+
+        The newest entry is never evicted: it is the slice being displayed, so
+        dropping it would force an immediate re-decode of the same frame.
+        """
+        total_bytes = sum(
+            self._cached_pixels_nbytes(image) for image in self._pixel_cache.values()
+        )
+        while len(self._pixel_cache) > 1 and (
+            len(self._pixel_cache) > self._pixel_cache_max
+            or total_bytes > self._pixel_cache_max_bytes
+        ):
             _, old_img = self._pixel_cache.popitem(last=False)
+            total_bytes -= self._cached_pixels_nbytes(old_img)
             # Release heavy pixel buffer, keep metadata
             old_img.modality_pixels = None
             old_img.pixels_loaded = False
@@ -3917,6 +3992,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._closing = True
+        # Archives are extracted to temp dirs that must outlive their images;
+        # this is the point where they are guaranteed no longer needed.
+        try:
+            cleanup_extracted_archives()
+        except Exception:
+            pass
         self._load_generation += 1
         self._display_generation += 1
         self._display_decode_request = None

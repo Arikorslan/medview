@@ -46,6 +46,45 @@ class PreparedVolume:
             self.source_images = list(self.images)
 
 
+def release_stacked_slice_pixels(images: Iterable, *, keep: Iterable = ()) -> int:
+    """Release decoded slice buffers that a stacked volume already duplicates.
+
+    ``prepare_series_volume`` decodes every slice to build its float32 volume,
+    and that volume is a complete second copy of the same voxels. Nothing freed
+    the per-slice buffers afterwards, so every study held ~2x its volume in RAM
+    for the rest of the session (measured 2.00x: 125.8 MB volume + 125.8 MB of
+    slices for a 120-slice 512^2 series, i.e. ~1.26 GB for a 600-slice CT).
+
+    Dropping them is safe because decoding is lazy and idempotent:
+    ``dicom_loader.ensure_pixels_loaded`` re-decodes a single frame on demand
+    behind a per-image lock. Slices that must stay resident are passed through
+    ``keep`` (typically the displayed frame, which measurements and the cursor
+    read directly). The per-image lock is taken so this cannot race with the
+    cine prefetch thread decoding the same image.
+
+    Returns the number of buffers released.
+    """
+    from .dicom_loader import _decode_lock_for
+
+    keep_ids = {id(image) for image in keep if image is not None}
+    released = 0
+    for image in images:
+        if image is None or id(image) in keep_ids:
+            continue
+        if getattr(image, "modality_pixels", None) is None:
+            continue
+        # Same lock ensure_pixels_loaded() uses, so a concurrent prefetch decode
+        # either finishes before the release or starts after it.
+        with _decode_lock_for(image):
+            if id(image) in keep_ids:
+                continue
+            if getattr(image, "modality_pixels", None) is not None:
+                image.modality_pixels = None
+                image.pixels_loaded = False
+                released += 1
+    return released
+
+
 def _unit(vector: np.ndarray) -> np.ndarray:
     value = np.asarray(vector, dtype=np.float64)
     norm = float(np.linalg.norm(value))
@@ -394,15 +433,24 @@ def _resample_to_patient_grid(
             alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
             supported = (q >= support_low - 1e-4) & (q <= support_high + 1e-4)
 
-            def sample_assigned(indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                sampled = np.full(chunk_shape, background_value, dtype=np.float32)
-                valid_output = np.zeros(chunk_shape, dtype=bool)
+            # Bind the per-iteration arrays as defaults: the closure is called
+            # inside the same iteration today, but a default keeps it correct
+            # even if it ever escapes the loop (B023).
+            def sample_assigned(
+                indices: np.ndarray,
+                _chunk_shape=chunk_shape,
+                _world_x=world_x,
+                _world_y=world_y,
+                _world_z=world_z,
+            ) -> tuple[np.ndarray, np.ndarray]:
+                sampled = np.full(_chunk_shape, background_value, dtype=np.float32)
+                valid_output = np.zeros(_chunk_shape, dtype=bool)
                 for source_index in np.unique(indices):
                     selection = indices == source_index
                     record = records[int(source_index)]
-                    rel_x = world_x[selection] - record["position"][0]
-                    rel_y = world_y[selection] - record["position"][1]
-                    rel_z = world_z - record["position"][2]
+                    rel_x = _world_x[selection] - record["position"][0]
+                    rel_y = _world_y[selection] - record["position"][1]
+                    rel_z = _world_z - record["position"][2]
                     source_col = (
                         rel_x * record["row"][0]
                         + rel_y * record["row"][1]

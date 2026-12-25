@@ -1,66 +1,70 @@
-"""Contract tests for opt-in official-workflow MONAI bundle launchers."""
-from __future__ import annotations
+"""Tests for the experimental-bundle opt-in switch.
 
-import json
-from pathlib import Path
+The per-bundle launcher contract used to be duplicated here, but it called
+``_run_experimental_ct_bundle_cli``, which was consolidated into
+``_run_supported_ct_bundle_cli`` in 90d46c0 without updating this file. The
+contract itself is covered (over the same five model ids) by
+``test_supported_ct_bundle_adapters.py``; keeping a second, broken copy only
+looked like coverage.
+
+What remains here is the logic unique to the experimental path: the opt-in
+switch, which must be off unless explicitly enabled per process.
+"""
+from __future__ import annotations
 
 import pytest
 
-from ai_service.engine import inference_engine as engine_module
-from ai_service.engine.inference_engine import InferenceEngine
 from ai_service.models.experimental_bundles import (
-    EXPERIMENTAL_CT_BUNDLES,
     experimental_bundle_testing_enabled,
+    set_experimental_bundle_testing_enabled,
 )
 
+_ENV_KEY = "MEDVIEW_AI_ALLOW_UNVERIFIED_BUNDLE_INFERENCE"
 
-@pytest.mark.parametrize("model_id", list(EXPERIMENTAL_CT_BUNDLES))
-def test_experimental_bundle_uses_official_run_and_fresh_output(tmp_path, monkeypatch, model_id):
-    bundle = tmp_path / "models" / model_id
-    configs = bundle / "configs"
-    configs.mkdir(parents=True)
-    cfg_name = "inference.json" if model_id in {
-        "swin_unetr_btcv_segmentation", "wholeBody_ct_segmentation"
-    } else "inference.yaml"
-    config = configs / cfg_name
-    config.write_text('{"initialize": [], "run": []}' if cfg_name.endswith("json") else "initialize: []\nrun: []\n")
-    weights = bundle / "models"
-    weights.mkdir()
-    checkpoint_name = "dynunet_FT.pt" if model_id == "pediatric_abdominal_ct_segmentation" else "model.pt"
-    (weights / checkpoint_name).write_bytes(b"test-checkpoint")
-    if model_id in {"multi_organ_segmentation", "pancreas_ct_dints_segmentation"}:
-        (weights / "search_code_18590.pt").write_bytes(b"test-arch")
-    inp = tmp_path / "ct volume.nii.gz"
-    inp.write_bytes(b"placeholder")
-    captured = {}
 
-    def fake_run(command, *, log_path, timeout_s, is_cancelled=None, progress=None, cwd=None, env=None):
-        captured.update(command=command, cwd=cwd, env=env, timeout_s=timeout_s)
-        raw = Path(command[command.index("--output_dir") + 1])
-        (raw / "prediction.nii.gz").write_bytes(b"fresh output")
-        return 0, ["ok"]
-
-    monkeypatch.setattr(engine_module, "_run_cancellable_subprocess", fake_run)
-    result = InferenceEngine(tmp_path / "models")._run_experimental_ct_bundle_cli(
-        model_id=model_id, bundle_dir=bundle, config_file=config, input_path=inp,
-        output_dir=tmp_path / "results", device="cuda:0",
-    )
-    cmd = captured["command"]
-    assert cmd[:4] == [engine_module.sys.executable, "-m", "monai.bundle", "run"]
-    assert cmd[cmd.index("--device") + 1] == "cuda:0"
-    data = json.loads(cmd[cmd.index("--datalist") + 1])
-    if model_id in {"multi_organ_segmentation", "pancreas_ct_dints_segmentation", "pediatric_abdominal_ct_segmentation"}:
-        assert data == [{"image": str(inp)}]
-    else:
-        assert data == [str(inp)]
-    assert cmd[cmd.index("--dataloader#num_workers") + 1] == "0"
-    assert result.is_file() and result.parent.name.startswith(f"monai_{model_id}_")
+@pytest.fixture(autouse=True)
+def _reset_runtime_switch():
+    """The runtime switch is process-global; never leak it between tests."""
+    set_experimental_bundle_testing_enabled(False)
+    yield
+    set_experimental_bundle_testing_enabled(False)
 
 
 def test_unverified_test_switch_is_explicit_and_off_by_default(monkeypatch):
-    monkeypatch.delenv("MEDVIEW_AI_ALLOW_UNVERIFIED_BUNDLE_INFERENCE", raising=False)
+    monkeypatch.delenv(_ENV_KEY, raising=False)
     assert experimental_bundle_testing_enabled() is False
-    monkeypatch.setenv("MEDVIEW_AI_ALLOW_UNVERIFIED_BUNDLE_INFERENCE", "1")
+    monkeypatch.setenv(_ENV_KEY, "1")
     assert experimental_bundle_testing_enabled() is True
-    monkeypatch.setenv("MEDVIEW_AI_ALLOW_UNVERIFIED_BUNDLE_INFERENCE", "true")
+    monkeypatch.setenv(_ENV_KEY, "true")
+    assert experimental_bundle_testing_enabled() is True
+
+
+def test_runtime_switch_toggles_and_is_off_until_set(monkeypatch):
+    """The local UI toggle must only enable the path when explicitly switched on."""
+    monkeypatch.delenv(_ENV_KEY, raising=False)
+    # Off after the fixture reset: nothing enables inference implicitly.
+    assert experimental_bundle_testing_enabled() is False
+
+    assert set_experimental_bundle_testing_enabled(True) is True
+    assert experimental_bundle_testing_enabled() is True
+
+    assert set_experimental_bundle_testing_enabled(False) is False
+    assert experimental_bundle_testing_enabled() is False
+
+
+def test_runtime_switch_coerces_truthiness(monkeypatch):
+    """A non-empty/odd value must not accidentally leave the switch on."""
+    monkeypatch.delenv(_ENV_KEY, raising=False)
+    set_experimental_bundle_testing_enabled(0)
+    assert experimental_bundle_testing_enabled() is False
+    set_experimental_bundle_testing_enabled("")  # type: ignore[arg-type]
+    assert experimental_bundle_testing_enabled() is False
+
+
+def test_environment_enable_does_not_require_runtime_switch(monkeypatch):
+    """Either route may enable inference; the environment alone is sufficient."""
+    monkeypatch.setenv(_ENV_KEY, "yes")
+    assert experimental_bundle_testing_enabled() is True
+    # ...and the runtime switch turning off must not override the environment.
+    set_experimental_bundle_testing_enabled(False)
     assert experimental_bundle_testing_enabled() is True

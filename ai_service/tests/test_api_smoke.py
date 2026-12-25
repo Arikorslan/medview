@@ -1,5 +1,6 @@
 import time
 import numpy as np
+import sys
 from pathlib import Path
 from fastapi.testclient import TestClient
 
@@ -143,10 +144,14 @@ def test_manifest_shape_mismatch_rejected(tmp_path: Path, monkeypatch):
 
 def test_install_bundle_without_monai_reports_clear_error(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MEDVIEW_AI_DATA_DIR", str(tmp_path / "data"))
+    # Simulate an AI environment without MONAI. Relying on it being absent makes
+    # the test order-dependent and, when MONAI is present, turns it into a real
+    # network download of the bundle.
+    monkeypatch.setitem(sys.modules, "monai", None)
+    monkeypatch.setitem(sys.modules, "monai.bundle", None)
     app = create_app()
     client = TestClient(app)
     r = client.post("/api/v1/models/spleen_ct_segmentation/install")
-    # In this environment MONAI is not installed; endpoint should return a clear error.
     assert r.status_code in (400, 500)
     detail = r.json().get("detail", "")
     assert "monai" in detail.lower() or "bundle" in detail.lower()
