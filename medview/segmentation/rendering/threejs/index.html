@@ -20,7 +20,7 @@ const camera=new THREE.PerspectiveCamera(36,1,0.01,1e7);camera.position.set(220,
 let renderer;try{renderer=new THREE.WebGLRenderer({antialias:true,alpha:false,powerPreference:'high-performance'});}catch(e){status.textContent='WebGL unavailable';err.style.display='block';err.textContent='Three.js needs a working WebGL graphics driver: '+String(e?.message||e);throw e;}renderer.setPixelRatio(Math.min(devicePixelRatio||1,1.75));renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;host.appendChild(renderer.domElement);
 const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.dampingFactor=.075;controls.screenSpacePanning=true;
 scene.add(new THREE.HemisphereLight(0xe8f4ff,0x526173,1.65));const key=new THREE.DirectionalLight(0xffffff,2.0);key.position.set(1.4,2.1,2.4);scene.add(key);const fill=new THREE.DirectionalLight(0xc4dcff,.75);fill.position.set(-3,.6,-2);scene.add(fill);const rim=new THREE.DirectionalLight(0xffffff,1.1);rim.position.set(0,-2,-3);scene.add(rim);
-const root=new THREE.Group();scene.add(root);const loader=new GLTFLoader();const objects=new Map(),pendingStyles=new Map(),pendingVisibility=new Map(),modelItems=new Map();let wire=false,loadGeneration=0,opacityTarget=null;
+const root=new THREE.Group();scene.add(root);const loader=new GLTFLoader();const objects=new Map(),pendingStyles=new Map(),pendingVisibility=new Map(),modelItems=new Map(),modelRequests=new Map();let wire=false,loadGeneration=0,opacityTarget=null;
 const opacityPanel=document.getElementById('opacityPanel'),opacityTitle=document.getElementById('opacityTitle'),opacitySlider=document.getElementById('opacitySlider'),opacityValue=document.getElementById('opacityValue');
 function setOpacity(id,value){const key=String(id),alpha=Math.max(.1,Math.min(1,Number(value)||.1)),item=modelItems.get(key);if(!item)return;const style=pendingStyles.get(key)||{};pendingStyles.set(key,{color:style.color||item.color,opacity:alpha});item.opacity=alpha;const obj=objects.get(key);if(obj)obj.traverse(o=>{if(!o.isMesh||!o.material)return;const materials=Array.isArray(o.material)?o.material:[o.material];for(const material of materials){material.opacity=alpha;material.transparent=alpha<.999;material.depthWrite=alpha>=.999;material.needsUpdate=true;}});opacityValue.textContent=`${Math.round(alpha*100)}%`;if(window.medviewBridge)window.medviewBridge.reportOpacityChanged(key,alpha);}
 window.medviewSetOpacity=(id,opacity)=>setOpacity(id,opacity);
@@ -97,18 +97,20 @@ roughnessFactor=clamp(roughnessFactor+(medviewGrain-0.5)*0.20,0.42,0.98);`);
  material.customProgramCacheKey=()=> 'medview-organ-grain-v1';
  return material;
 }
-window.medviewLoadModels=(models)=>{
- const generation=++loadGeneration;
- for(const old of objects.values()){root.remove(old);disposeObject(old);}objects.clear();modelItems.clear();opacityPanel.style.display='none';
+window.medviewLoadModels=(models,append=false)=>{
+ const generation=append?loadGeneration:++loadGeneration;
+ if(!append){for(const old of objects.values()){root.remove(old);disposeObject(old);}objects.clear();modelItems.clear();}
+ opacityPanel.style.display='none';
  for(const item of models)modelItems.set(String(item.id),item);
  status.textContent=`Loading ${models.length} surface${models.length===1?'':'s'}…`;err.style.display='none';
  if(!models.length){status.textContent='No segments loaded';return;}
  let remaining=models.length;
  for(const item of models){
+  const segmentId=String(item.id),request=(modelRequests.get(segmentId)||0)+1;modelRequests.set(segmentId,request);
   loader.load(item.url,g=>{
-   if(generation!==loadGeneration){disposeObject(g.scene);return;}
-   const old=objects.get(item.id);if(old){root.remove(old);disposeObject(old);}
-   const segmentId=String(item.id),style=pendingStyles.get(segmentId);
+   if(generation!==loadGeneration||modelRequests.get(segmentId)!==request){disposeObject(g.scene);return;}
+   const old=objects.get(segmentId);if(old){root.remove(old);disposeObject(old);}
+   const style=pendingStyles.get(segmentId);
    const obj=g.scene;obj.userData.medviewSegmentId=segmentId;obj.visible=pendingVisibility.has(segmentId)?pendingVisibility.get(segmentId):item.visible!==false;
    obj.traverse(o=>{if(!o.isMesh)return;o.geometry=smoothSurfaceGeometry(o.geometry);o.geometry.computeBoundingBox();const grainOrigin=o.geometry.boundingBox?.getCenter(new THREE.Vector3())||new THREE.Vector3();o.material=surfaceMaterial(style?.color||item.color,grainOrigin,style?.opacity??item.opacity??1);o.castShadow=false;o.receiveShadow=false;});
    root.add(obj);objects.set(String(item.id),obj);remaining--;

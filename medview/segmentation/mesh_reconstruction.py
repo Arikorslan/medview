@@ -182,6 +182,8 @@ def build_preview_organ_glb(
     Small TotalSegmentator labels can disappear at the default SDF blur. When
     that happens, retry progressively lower sigma values through an unsmoothed
     field so one fragile organ does not prevent the rest of a multi-organ scene.
+    If the SDF working-memory guard rejects a large mask, use its unsmoothed
+    binary surface instead of exceeding the configured resource limit.
     """
     try:
         return build_organ_glb(
@@ -189,6 +191,38 @@ def build_preview_organ_glb(
             cache_dir=cache_dir, progress=progress,
         )
     except ValueError as exc:
+        if (
+            options.surface_method == "sdf"
+            and "sdf working-memory estimate" in str(exc).casefold()
+        ):
+            fallback_options = replace(
+                options,
+                surface_method="binary",
+                sdf_sigma_mm=0.0,
+                smoothing_iterations=0,
+                smoothing_sigma_max_mm=0.0,
+                taubin_iterations=0,
+            )
+            if progress:
+                progress(
+                    0,
+                    5,
+                    f"SDF memory limit reached for {name or organ_id}; "
+                    "retrying with an unsmoothed binary surface...",
+                )
+            asset = build_organ_glb(
+                mask_zyx, grid, organ_id=organ_id, name=name,
+                options=fallback_options, cache_dir=cache_dir, progress=progress,
+            )
+            asset.metadata["requested_surface_method"] = options.surface_method
+            asset.metadata["preview_fallback_reason"] = "sdf_working_memory_limit"
+            warnings = asset.metadata.setdefault("warnings", [])
+            warnings.append(
+                "SDF preview exceeded the configured working-memory limit; an unsmoothed "
+                "binary surface was generated on the same display grid. Compare it with "
+                "the original segmentation and source slices."
+            )
+            return asset
         if options.surface_method != "sdf" or "zero-level surface" not in str(exc).casefold():
             raise
         sigma = float(options.sdf_sigma_mm)

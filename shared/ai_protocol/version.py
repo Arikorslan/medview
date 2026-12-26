@@ -6,4 +6,4 @@ service process is older than the code on disk - the usual reason a newly added
 model is missing from the AI tab's dropdown.
 """
 
-ENGINE_VERSION = "2026-12-25-nnunet-v2-renal-masses-v5"
+ENGINE_VERSION = "2026-12-26-kipa22-v3"

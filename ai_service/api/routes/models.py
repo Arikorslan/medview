@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import tempfile
@@ -62,6 +63,26 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
                 "then restart the service."
             ),
         )
+    if m.backend == "vesselfm":
+        from ...models import vesselfm
+
+        if not vesselfm.license_is_accepted(m):
+            raise HTTPException(
+                status_code=403,
+                detail="Accept the VesselFM research-only, non-commercial terms from the AI model panel before loading it.",
+            )
+        if not m.installed:
+            raise HTTPException(status_code=400, detail="VesselFM is not installed; install it from the AI model panel.")
+    if m.backend == "kipa22":
+        from ...models import kipa22
+
+        if not kipa22.license_is_accepted(m):
+            raise HTTPException(
+                status_code=403,
+                detail="Confirm your KiPA22 model-use rights and non-commercial research use from the AI model panel before loading it.",
+            )
+        if not m.installed:
+            raise HTTPException(status_code=400, detail="KiPA22 is not installed; install it from the AI model panel.")
     reg.set_loaded(model_id, True)
     return ModelInfo(**_model_payload(m))
 
@@ -77,11 +98,10 @@ def unload_model(model_id: str, request: Request) -> ModelInfo:
 
 
 @router.post("/models/{model_id}/install", response_model=ModelInfo)
-def install_model(model_id: str, request: Request) -> ModelInfo:
-    """Best-effort MONAI bundle install into the service models directory.
+def install_model(model_id: str, request: Request, license_accepted: bool = False) -> ModelInfo:
+    """Install a registered model into the service models directory.
 
-    Only installs bundles registered in the local registry (no arbitrary IDs/URLs).
-    Requires MONAI to be installed in the AI service environment.
+    Model IDs and download sources come only from the local registry.
     """
     reg = request.app.state.registry
     m = reg.get(model_id)
@@ -96,6 +116,66 @@ def install_model(model_id: str, request: Request) -> ModelInfo:
                 "by upstream on first inference."
             ),
         )
+    if m.backend == "vesselfm":
+        from ...models import vesselfm
+
+        if not vesselfm.license_is_accepted(m) and not license_accepted:
+            raise HTTPException(
+                status_code=403,
+                detail="VesselFM installation requires explicit acceptance of its research-only, non-commercial terms.",
+            )
+        if license_accepted:
+            m.license_accepted = True
+            m.license_accepted_at = datetime.now(timezone.utc).isoformat()
+            m.license_accepted_revision = vesselfm.MODEL_REVISION
+            reg.save()
+        models_dir = Path(request.app.state.config.models_dir)
+        with _install_lock:
+            try:
+                vesselfm.install(models_dir)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"VesselFM model download failed for '{m.id}': {e}",
+                ) from e
+            reg.refresh_install_status()
+            m = reg.get(model_id)
+            if not m or not m.installed:
+                raise HTTPException(status_code=500, detail="VesselFM download was not registered")
+            reg.save()
+            return ModelInfo(**_model_payload(m))
+    if m.backend == "kipa22":
+        from ...models import kipa22
+
+        if not kipa22.license_is_accepted(m) and not license_accepted:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "KiPA22 installation requires explicit acknowledgment of non-commercial research use, "
+                    "the upstream challenge dataset terms, and your responsibility to confirm rights to the "
+                    "baseline code and weights."
+                ),
+            )
+        if license_accepted:
+            m.license_accepted = True
+            m.license_accepted_at = datetime.now(timezone.utc).isoformat()
+            m.license_accepted_revision = kipa22.MODEL_REVISION
+            reg.save()
+        models_dir = Path(request.app.state.config.models_dir)
+        with _install_lock:
+            try:
+                kipa22.install(models_dir)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"KiPA22 model download failed for '{m.id}': {e}",
+                ) from e
+            reg.refresh_install_status()
+            m = reg.get(model_id)
+            if not m or not m.installed:
+                raise HTTPException(status_code=500, detail="KiPA22 download was not registered")
+            reg.save()
+            return ModelInfo(**_model_payload(m))
     if m.backend == "nnunet_v2":
         from ...models import nnunet_v2
 

@@ -89,6 +89,111 @@ d.close();app.processEvents()
     subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
 
 
+def test_vesselfm_install_requires_research_license_acceptance():
+    script=r'''
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt
+from medview.widgets.segmentation_dialog import SegmentationDialog
+import medview.widgets.segmentation_dialog as sd
+
+app=QApplication([]); d=SegmentationDialog([],standalone=False)
+model={'id':'vesselfm_ct_vessels','name':'VesselFM','bundle_id':None,'backend':'vesselfm',
+       'installed':False,'license_accepted':False,
+       'input_requirements':{'medview_inference_ready':True,'medview_inference_status':'adapter_available_unvalidated'}}
+d.ai_model_combo.clear(); d.ai_model_combo.addItem('VesselFM',model['id'])
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_install.isEnabled()
+assert not d.btn_ai_load_selected.isEnabled()
+assert 'Accept License' in d.btn_ai_install.text()
+
+answers=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+questions=[]
+sd.notifications.question=lambda *args,**kwargs: (questions.append(args[1]),answers.pop(0))[1]
+class Client:
+    def __init__(self): self.calls=[]
+    def install_model(self,mid,*,license_accepted=False):
+        self.calls.append((mid,license_accepted))
+        return dict(model,installed=True,license_accepted=license_accepted)
+client=Client(); d._ai_ensure_client=lambda:client
+pending=[]
+d._run_ai_call=lambda fn,on_done=None,on_error=None: pending.append((fn,on_done,on_error))
+d._ai_refresh=lambda:None
+
+d._ai_install_selected_model()
+assert not pending and not client.calls, 'declining must not start a download'
+d._ai_install_selected_model()
+assert pending and not d.btn_ai_install.isEnabled()
+work,done,fail=pending.pop()
+result=work()
+assert client.calls==[('vesselfm_ct_vessels',True)], client.calls
+done(result)
+assert len(questions)==2 and 'VesselFM' in questions[0]
+
+d.ai_model_combo.setItemData(0,result,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_load_selected.isEnabled()
+assert not d.btn_ai_install.isEnabled()
+assert 'Install VesselFM Model' in d.btn_ai_install.text()
+d.close();app.processEvents()
+'''
+    env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
+    subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
+
+
+def test_kipa22_install_requires_rights_and_noncommercial_acknowledgment():
+    script=r'''
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt
+from medview.widgets.segmentation_dialog import SegmentationDialog
+import medview.widgets.segmentation_dialog as sd
+
+app=QApplication([]); d=SegmentationDialog([],standalone=False)
+model={'id':'kipa22_renal_structures','name':'KiPA22','bundle_id':None,'backend':'kipa22',
+       'installed':False,'license_accepted':False,
+       'input_requirements':{'medview_inference_ready':True,'medview_inference_status':'adapter_available_unvalidated'}}
+d.ai_model_combo.clear(); d.ai_model_combo.addItem('KiPA22',model['id'])
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_install.isEnabled()
+assert not d.btn_ai_load_selected.isEnabled()
+assert 'Confirm Terms' in d.btn_ai_install.text()
+
+answers=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+questions=[]
+sd.notifications.question=lambda *args,**kwargs: (questions.append((args[1],args[2])),answers.pop(0))[1]
+class Client:
+    def __init__(self): self.calls=[]
+    def install_model(self,mid,*,license_accepted=False):
+        self.calls.append((mid,license_accepted))
+        return dict(model,installed=True,license_accepted=license_accepted)
+client=Client(); d._ai_ensure_client=lambda:client
+pending=[]
+d._run_ai_call=lambda fn,on_done=None,on_error=None: pending.append((fn,on_done,on_error))
+d._ai_refresh=lambda:None
+
+d._ai_install_selected_model()
+assert not pending and not client.calls, 'declining must not start a download'
+d._ai_install_selected_model()
+assert pending and not d.btn_ai_install.isEnabled()
+work,done,fail=pending.pop()
+result=work()
+assert client.calls==[('kipa22_renal_structures',True)], client.calls
+done(result)
+assert len(questions)==2 and 'CC BY-NC-ND' in questions[0][1]
+assert 'confirmed' in questions[0][1] or 'rights' in questions[0][1].lower()
+
+d.ai_model_combo.setItemData(0,result,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_load_selected.isEnabled()
+assert not d.btn_ai_install.isEnabled()
+assert 'Install KiPA22 Model' in d.btn_ai_install.text()
+d.close();app.processEvents()
+'''
+    env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
+    subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
+
+
 def test_uninstalled_nnunet_model_blocks_run_with_an_install_hint():
     script=r'''
 from PySide6.QtWidgets import QApplication
@@ -119,10 +224,11 @@ def test_status_line_reports_the_service_engine_version():
     script=r'''
 from PySide6.QtWidgets import QApplication
 from medview.widgets.segmentation_dialog import SegmentationDialog
+from shared.ai_protocol.version import ENGINE_VERSION
 app=QApplication([]); d=SegmentationDialog([],standalone=False)
 class Client:
     def health(self): return {'status':'ok'}
-    def system(self): return {'engine_version':'2026-12-25-nnunet-v2-renal-masses-v5',
+    def system(self): return {'engine_version':ENGINE_VERSION,
                              'gpu':{'selected_device':'cpu','cuda_available':False},
                              'python_executable':'','torch_version':'','monai_version':'',
                              'totalsegmentator_version':'','models_dir':''}
@@ -132,7 +238,7 @@ d._ai_ensure_client=lambda:Client()
 d._run_ai_call=lambda fn,on_done=None,on_error=None: on_done(fn())
 d._ai_refresh()
 text=d.ai_status_label.text()
-assert 'engine=2026-12-25-nnunet-v2-renal-masses-v5' in text, text
+assert 'engine='+ENGINE_VERSION in text, text
 assert 'models=1' in text, text
 assert d.ai_model_combo.currentData()=='renal_masses_ct_nnunet_v2'
 d.close();app.processEvents()

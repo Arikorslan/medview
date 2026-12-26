@@ -161,13 +161,14 @@ class ThreeJSSurfacePane(QWidget):
     def load_glb(self, payload: bytes, *, color: str = "#d88770") -> None:
         self.load_glbs([(payload, "active", "Active segment", color)])
 
-    def load_glbs(self, assets) -> None:
-        """Replace scene from (payload, stable id, display name, color) tuples."""
+    def load_glbs(self, assets, *, append: bool = False) -> None:
+        """Load surfaces, optionally adding them to the existing scene."""
         cache = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation))
         target_dir = cache / "threejs_preview"
         target_dir.mkdir(parents=True, exist_ok=True)
         models: list[dict[str, object]] = []
-        self._assets_by_id.clear()
+        if not append:
+            self._assets_by_id.clear()
         for entry in assets:
             payload, stable_id, name, color = entry[:4]
             visible = bool(entry[5]) if len(entry) > 5 else True
@@ -191,10 +192,15 @@ class ThreeJSSurfacePane(QWidget):
                 "id": stable_key, "name": str(name), "color": chosen_color,
                 "opacity": opacity, "visible": visible, "group": group,
             })
-        self._pending_models = models
-        self._rebuild_visibility_list(models)
+        if append:
+            merged = {str(model["id"]): model for model in self._pending_models}
+            merged.update({str(model["id"]): model for model in models})
+            self._pending_models = list(merged.values())
+        else:
+            self._pending_models = models
+        self._rebuild_visibility_list(self._pending_models)
         if self._page_ready:
-            self._load_models(models)
+            self._load_models(models, append=append)
 
     def _rebuild_visibility_list(self, models: list[dict[str, object]]) -> None:
         while self.visibility_list.count():
@@ -466,8 +472,10 @@ class ThreeJSSurfacePane(QWidget):
         checkbox.setChecked(all_visible)
         checkbox.blockSignals(False)
 
-    def _load_models(self, models: list[dict[str, object]]) -> None:
-        self.view.page().runJavaScript(f"window.medviewLoadModels({json.dumps(models)});")
+    def _load_models(self, models: list[dict[str, object]], *, append: bool = False) -> None:
+        self.view.page().runJavaScript(
+            f"window.medviewLoadModels({json.dumps(models)},{str(bool(append)).lower()});"
+        )
 
     def set_crosshair_lps(self, point_lps) -> None:
         try:

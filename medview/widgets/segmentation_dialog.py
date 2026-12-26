@@ -3316,6 +3316,27 @@ class SegmentationDialog(QWidget):
         if self.seg_model is None or self.geometry is None:
             notifications.information(self, "3D surface preview", "Load a volume and create or select a segment first.")
             return
+        append_to_scene = False
+        existing_preview = getattr(self, "_threejs_widget", None)
+        existing_models = getattr(existing_preview, "_models_by_id", {})
+        if existing_models:
+            answer = notifications.question(
+                self,
+                "3D surface preview",
+                f"The 3D view already contains {len(existing_models)} segment surface(s). "
+                "Add the new surface(s) to the current view?\n\n"
+                "Choose No to clear the current 3D view and render only this selection.",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer not in {
+                QMessageBox.StandardButton.Yes,
+                QMessageBox.StandardButton.No,
+            }:
+                return
+            append_to_scene = answer == QMessageBox.StandardButton.Yes
         model_ref = self.seg_model
         active_label = int(segment_label if segment_label is not None else self._active_label_value())
         def segment_info(label, seg):
@@ -3458,11 +3479,14 @@ class SegmentationDialog(QWidget):
                     self._threejs_widget = preview
                     self.three_d_viewport = preview
                 from ..segmentation.rendering.organ_palette import organ_display_style
-                preview.load_glbs([
-                    (asset.glb_bytes, f"segment-{label}", name, color, 1.0, True, group,
-                     organ_display_style(name, color)[1])
-                    for asset, label, name, color, _visible, group in results
-                ])
+                preview.load_glbs(
+                    [
+                        (asset.glb_bytes, f"segment-{label}", name, color, 1.0, True, group,
+                         organ_display_style(name, color)[1])
+                        for asset, label, name, color, _visible, group in results
+                    ],
+                    append=append_to_scene,
+                )
                 self._sync_threejs_crosshair()
                 face_count = sum(asset.face_count for asset, *_rest in results)
                 qa_lines = []
@@ -9651,14 +9675,26 @@ class SegmentationDialog(QWidget):
             bundle_id = info.get("bundle_id")
             backend = info.get("backend")
             is_nnunet = backend == "nnunet_v2"
-            installable = bool(bundle_id) or is_nnunet
+            is_vesselfm = backend == "vesselfm"
+            is_kipa22 = backend == "kipa22"
+            license_accepted = bool(info.get("license_accepted", False))
+            installable = bool(bundle_id) or is_nnunet or is_vesselfm or is_kipa22
             installed = bool(info.get("installed", False))
             requirements = info.get("input_requirements", {})
             ready = requirements.get("medview_inference_ready", True) is not False
-            self.btn_ai_install.setEnabled(bool(installable and not installed and not self._ai_install_active))
-            self.btn_ai_load_selected.setEnabled(installed and ready)
+            needs_license_acceptance = (is_vesselfm or is_kipa22) and not license_accepted
+            self.btn_ai_install.setEnabled(
+                bool(installable and (not installed or needs_license_acceptance) and not self._ai_install_active)
+            )
+            self.btn_ai_load_selected.setEnabled(
+                installed and ready and (not (is_vesselfm or is_kipa22) or license_accepted)
+            )
             if not ready:
                 self.btn_ai_load_selected.setToolTip("Download only: this model's inference adapter is not yet available.")
+            elif is_vesselfm and not license_accepted:
+                self.btn_ai_load_selected.setToolTip("Accept the VesselFM research-only license before loading this model.")
+            elif is_kipa22 and not license_accepted:
+                self.btn_ai_load_selected.setToolTip("Confirm KiPA22 research-use terms and model artifact rights before loading.")
             else:
                 self.btn_ai_load_selected.setToolTip("Mark the installed model ready for use.")
             if is_totalsegmentator:
@@ -9671,12 +9707,27 @@ class SegmentationDialog(QWidget):
                     "Download this published nnU-Net checkpoint (only the files one fold needs, "
                     "hundreds of MB) into the AI service models directory."
                 )
+            elif is_vesselfm:
+                self.btn_ai_install.setToolTip(
+                    "Download the pinned original VesselFM checkpoint (about 126 MB). "
+                    "Research-only and non-commercial; explicit license acceptance is required."
+                )
+            elif is_kipa22:
+                self.btn_ai_install.setToolTip(
+                    "Download the pinned KiPA22 DenseBiasNet code and weights (about 26 MB). "
+                    "Non-commercial research only; confirm rights to these artifacts before installing."
+                )
             else:
                 self.btn_ai_install.setToolTip(
                     "Download the selected registered MONAI bundle into the AI service models directory."
                 )
             self.btn_ai_install.setText(
-                "Install nnU-Net Checkpoint" if is_nnunet else "Install Selected MONAI Bundle"
+                "Accept License & Install VesselFM" if is_vesselfm and not license_accepted
+                else "Install VesselFM Model" if is_vesselfm
+                else "Confirm Terms & Install KiPA22" if is_kipa22 and not license_accepted
+                else "Install KiPA22 Model" if is_kipa22
+                else "Install nnU-Net Checkpoint" if is_nnunet
+                else "Install Selected MONAI Bundle"
             )
         except Exception:
             pass
@@ -9702,7 +9753,7 @@ class SegmentationDialog(QWidget):
                 "The running AI service is an older build than this MedView.\n\n"
                 f"Service engine: {running}\n"
                 f"This build expects: {expected}\n\n"
-                "Newly added models (such as Renal Masses) will not appear in the Model list "
+                "Newly added models (such as Renal Masses, VesselFM and KiPA22) will not appear in the Model list "
                 "until the service restarts.\n\n"
                 "1. Click Stop Service, then Start Service.\n"
                 "2. If the engine line does not change, another MedView window or a "
@@ -9762,6 +9813,10 @@ class SegmentationDialog(QWidget):
             self.ai_model_combo.clear()
             for m in models:
                 label = f"{m.get('name')} [{m.get('id')}]"
+                if m.get("backend") == "vesselfm":
+                    label += " (research-only / non-commercial)"
+                elif m.get("backend") == "kipa22":
+                    label += " (non-commercial research / rights confirmation required)"
                 if not m.get('installed', False):
                     label += " (not installed)"
                 requirements = m.get('input_requirements', {})
@@ -9835,9 +9890,51 @@ class SegmentationDialog(QWidget):
             )
             return
         backend = model_info.get("backend") if isinstance(model_info, dict) else None
-        if not isinstance(model_info, dict) or not (model_info.get("bundle_id") or backend == "nnunet_v2"):
+        if not isinstance(model_info, dict) or not (
+            model_info.get("bundle_id") or backend in {"nnunet_v2", "vesselfm", "kipa22"}
+        ):
             self._ai_log_msg("The selected model does not have a downloadable checkpoint.")
             return
+        license_accepted = False
+        if backend == "vesselfm" and not model_info.get("license_accepted", False):
+            answer = notifications.question(
+                self,
+                "VesselFM research license",
+                "VesselFM is restricted to non-commercial research use. It must not be used for a "
+                "commercial purpose or any purpose other than research, and all users must comply "
+                "with the model license.\n\n"
+                "The checkpoint is not clinically validated. Do not rely on its output for patient care. "
+                "Dataset rights are separate from this model license.\n\n"
+                "By continuing, you confirm that the intended use is non-commercial research and that "
+                "you accept the VesselFM Research and Noncommercial Model License.\n\n"
+                "License: https://huggingface.co/bwittmann/vesselFM/blob/60fe0454ab8718e766e96390e13f1a199b5f6148/LICENSE\n\n"
+                "Download this checkpoint?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._ai_log_msg("VesselFM installation cancelled; research license was not accepted.")
+                return
+            license_accepted = True
+        elif backend == "kipa22" and not model_info.get("license_accepted", False):
+            answer = notifications.question(
+                self,
+                "KiPA22 research-use and rights confirmation",
+                "The official KiPA22 challenge rules require agreement to the dataset's CC BY-NC-ND 3.0 "
+                "terms and restrict use to non-commercial purposes. The public KiPA22 repository does "
+                "not publish a separate license for its baseline code or checkpoint.\n\n"
+                "Continue only if this is non-commercial research and you have independently confirmed "
+                "that you have rights to use the official baseline code and weights. MedView's acknowledgment "
+                "does not grant those rights. The checkpoint is unvalidated in MedView and not for clinical use.\n\n"
+                "Challenge rules: https://kipa22.grand-challenge.org/rules-2/\n"
+                "Dataset license: https://creativecommons.org/licenses/by-nc-nd/3.0/",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._ai_log_msg("KiPA22 installation cancelled; use-rights confirmation was not given.")
+                return
+            license_accepted = True
         try:
             client = self._ai_ensure_client()
         except Exception as e:
@@ -9852,9 +9949,19 @@ class SegmentationDialog(QWidget):
         self.ai_install_progress.setFormat(f"Downloading {model_id}…")
         self._ai_log_msg(
             f"Downloading {model_id}; progress is indeterminate and may take several minutes."
-            + (" The nnU-Net checkpoint is several hundred MB." if backend == "nnunet_v2" else "")
+            + (
+                " The nnU-Net checkpoint is several hundred MB."
+                if backend == "nnunet_v2"
+                else " The VesselFM checkpoint is about 126 MB."
+                if backend == "vesselfm"
+                else " The KiPA22 code and checkpoint total about 26 MB."
+                if backend == "kipa22"
+                else ""
+            )
         )
         def work():
+            if backend in {"vesselfm", "kipa22"}:
+                return client.install_model(model_id, license_accepted=license_accepted)
             return client.install_model(model_id)
         def done(result):
             self._ai_install_active = False
@@ -9889,7 +9996,7 @@ class SegmentationDialog(QWidget):
         if not model_id:
             # allow pipeline test fallback
             model_id = "pipeline_test_threshold"
-        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator", "nnunet_v2"} and not model_info.get("installed", False):
+        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator", "nnunet_v2", "vesselfm", "kipa22"} and not model_info.get("installed", False):
             if model_info.get("backend") == "totalsegmentator":
                 detail = "Install TotalSegmentator in the AI-service environment, then restart the service."
             elif model_info.get("backend") == "nnunet_v2":
@@ -9897,11 +10004,29 @@ class SegmentationDialog(QWidget):
                     "Select this model and use Install to download its published nnU-Net checkpoint "
                     "into the AI service models directory."
                 )
+            elif model_info.get("backend") == "vesselfm":
+                detail = "Select VesselFM and use Install to accept its research-only license and download the checkpoint."
+            elif model_info.get("backend") == "kipa22":
+                detail = "Select KiPA22 and use Install to confirm research-use terms and artifact rights, then download its baseline."
             else:
                 detail = f"Install the MONAI bundle '{model_info.get('bundle_id')}' first."
             notifications.information(self, "Model not installed", detail)
             return
         if isinstance(model_info, dict):
+            if model_info.get("backend") == "vesselfm" and not model_info.get("license_accepted", False):
+                notifications.information(
+                    self,
+                    "VesselFM license not accepted",
+                    "Use Install and accept the research-only, non-commercial model license before running inference.",
+                )
+                return
+            if model_info.get("backend") == "kipa22" and not model_info.get("license_accepted", False):
+                notifications.information(
+                    self,
+                    "KiPA22 rights not confirmed",
+                    "Use Install to confirm non-commercial research use and that you have rights to the official KiPA22 baseline artifacts.",
+                )
+                return
             requirements = model_info.get("input_requirements", {})
             if requirements.get("medview_inference_ready") is False:
                 if model_id == "vista3d":
@@ -9920,7 +10045,10 @@ class SegmentationDialog(QWidget):
                 notifications.information(self, title, detail)
                 return
             if requirements.get("medview_inference_status") == "adapter_available_unvalidated":
-                self._ai_log_msg("WARNING: Running a MONAI bundle whose MedView adapter is available but not independently validated; inspect labels and geometry carefully.")
+                self._ai_log_msg(
+                    "WARNING: This model's MedView adapter has not been independently validated; "
+                    "review the labels and spatial alignment carefully."
+                )
         device = self.ai_device_combo.currentText() if hasattr(self, 'ai_device_combo') else "auto"
         parameters = {}
         if str(model_id).startswith("totalsegmentator_"):
@@ -10187,13 +10315,14 @@ class SegmentationDialog(QWidget):
                 if progress:
                     progress(index, total, f"Validating AI label slice data ({index}/{total})...")
             existing = 0
-            if mask_ref is not None:
+            existing_ref = labels_ref if labels_ref is not None else mask_ref
+            if existing_ref is not None:
                 elements_current = max(
-                    1, (8 * 1024 * 1024) // max(1, int(mask_ref.dtype.itemsize))
+                    1, (8 * 1024 * 1024) // max(1, int(existing_ref.dtype.itemsize))
                 )
-                for start in range(0, int(mask_ref.size), elements_current):
-                    stop = min(int(mask_ref.size), start + elements_current)
-                    existing += int(np.count_nonzero(mask_ref.flat[start:stop]))
+                for start in range(0, int(existing_ref.size), elements_current):
+                    stop = min(int(existing_ref.size), start + elements_current)
+                    existing += int(np.count_nonzero(existing_ref.flat[start:stop]))
             return {
                 "mask": canonical,
                 "source_label_ids": tuple(sorted(present)),
@@ -10226,23 +10355,42 @@ class SegmentationDialog(QWidget):
             self.status.setText("Segmentation changed while loading the AI mask; please retry.")
             return
         source_label_ids = list(loaded["source_label_ids"])
+        if not source_label_ids:
+            notifications.warning(
+                self, "Empty mask",
+                "The AI result contains no labeled voxels. The current segmentation was left unchanged.",
+            )
+            return
         existing = int(loaded["existing"])
         result_model = getattr(self, "_ai_last_result_model_id", None) or result.get("model_id") or ""
         result_job = getattr(self, "_ai_last_result_job_id", None) or ""
-        message = "Import AI mask into the current segmentation mask?"
+        message = "Add this AI result as new segment(s), preserving existing labels?"
         if result_model:
-            message = f"Import AI mask from model '{result_model}' into the current segmentation mask?"
+            message = (
+                f"Add the AI result from '{result_model}' as new segment(s), "
+                "preserving existing labels?"
+            )
         if existing > 0:
-            message += f"\n\nCurrent mask has {existing} labeled voxels. Replace it with the AI result?"
+            message += (
+                f"\n\nThe current segmentation has {existing} labeled voxels."
+                "\nYes: add new segments. No: clear and replace the current segmentation. "
+                "Cancel: do nothing."
+            )
         if result_job:
             message += f"\n\nJob: {result_job}"
         confirmed = notifications.question(
             self, "Import AI mask", message,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
         )
-        if confirmed != QMessageBox.StandardButton.Yes:
+        if confirmed not in {
+            QMessageBox.StandardButton.Yes,
+            QMessageBox.StandardButton.No,
+        }:
             return
+        add_to_existing = confirmed == QMessageBox.StandardButton.Yes
         if not state_is_current():
             self.status.setText("Segmentation changed during AI import confirmation; please retry.")
             return
@@ -10252,40 +10400,106 @@ class SegmentationDialog(QWidget):
             return
 
         model_dtype = labels_ref.dtype if labels_ref is not None else np.dtype(np.uint8)
-        active_before = int(getattr(model_ref, "active_label", 1)) if model_ref is not None else 1
         source_mask = loaded["mask"]
+        label_names = {}
+        for key, value in (result.get("labels") or {}).items():
+            try:
+                label_id = int(key)
+                if label_id > 0 and str(value).strip():
+                    label_names[label_id] = str(value).strip()
+            except (TypeError, ValueError):
+                continue
 
         def prepare_result(progress=None):
-            labels_full = source_mask
             label_ids = tuple(source_label_ids)
             model_labels = None
-            if model_ref is not None and len(label_ids) > 1:
-                model_labels = labels_full.astype(model_dtype, copy=False)
-                active = int(label_ids[0])
+            label_mapping = {label: label for label in label_ids}
+            overlap_count = 0
+            added_voxel_count = 0
+            if model_ref is not None:
+                model_labels = np.array(labels_ref, copy=True)
+                if add_to_existing:
+                    occupied = set()
+                    existing_flat = labels_ref.flat
+                    elements = max(1, (8 * 1024 * 1024) // max(1, int(labels_ref.dtype.itemsize)))
+                    for start in range(0, int(labels_ref.size), elements):
+                        stop = min(int(labels_ref.size), start + elements)
+                        occupied.update(
+                            int(value) for value in np.unique(existing_flat[start:stop]) if int(value) != 0
+                        )
+                    available = []
+                    for label in range(1, 256):
+                        if label in occupied:
+                            continue
+                        segment = model_ref.segments.get(label)
+                        if segment is None:
+                            available.append(label)
+                            continue
+                        if (
+                            str(getattr(segment, "name", "")).strip() in {"", f"Segment {label}"}
+                            and not getattr(segment, "provenance", {})
+                            and str(getattr(segment, "algorithm_type", "MANUAL")) == "MANUAL"
+                            and not bool(getattr(segment, "locked", False))
+                        ):
+                            available.append(label)
+                    if len(available) < len(label_ids):
+                        raise ValueError(
+                            "Cannot add this AI result: the segmentation already uses all "
+                            "255 available label IDs. Replace or remove a segment first."
+                        )
+                    label_mapping = {
+                        source_label: available[index]
+                        for index, source_label in enumerate(label_ids)
+                    }
+                    label_lookup = np.zeros(256, dtype=model_dtype)
+                    for source_label, target_label in label_mapping.items():
+                        label_lookup[source_label] = target_label
+                    added_by_label = {label: 0 for label in label_ids}
+                    labels_flat = model_labels.flat
+                    source_flat = source_mask.flat
+                    for start in range(0, int(model_labels.size), elements):
+                        stop = min(int(model_labels.size), start + elements)
+                        labels_block = labels_flat[start:stop]
+                        source_block = source_flat[start:stop]
+                        incoming = source_block > 0
+                        occupied_block = labels_block != 0
+                        overlap_count += int(np.count_nonzero(incoming & occupied_block))
+                        writable = incoming & ~occupied_block
+                        new_values = source_block[writable]
+                        counts = np.bincount(new_values, minlength=256)
+                        for source_label in label_ids:
+                            added_by_label[source_label] += int(counts[source_label])
+                        labels_block[writable] = label_lookup[new_values]
+                        labels_flat[start:stop] = labels_block
+                    label_mapping = {
+                        source_label: target_label
+                        for source_label, target_label in label_mapping.items()
+                        if added_by_label[source_label] > 0
+                    }
+                    added_voxel_count = sum(added_by_label.values())
+                    if label_mapping:
+                        active = int(next(iter(label_mapping.values())))
+                    else:
+                        active = int(getattr(model_ref, "active_label", 1))
+                else:
+                    model_labels = source_mask.astype(model_dtype, copy=True)
+                    active = int(label_ids[0])
+                    added_voxel_count = int(np.count_nonzero(source_mask))
                 display_mask = _label_mask_background(
                     model_labels, active, progress, description="AI active segment"
                 )
-            elif model_ref is not None:
-                active = int(label_ids[0]) if label_ids and label_ids[0] != 1 else active_before
-                if not label_ids:
-                    display_mask = np.zeros(labels_full.shape, dtype=np.uint8)
-                else:
-                    display_mask = (labels_full > 0).astype(np.uint8)
-            elif not label_ids:
-                active = 1
-                display_mask = np.zeros(labels_full.shape, dtype=np.uint8)
-            elif len(label_ids) == 1 and label_ids[0] == 1:
-                active = 1
-                display_mask = (labels_full > 0).astype(np.uint8)
             else:
                 active = 1
-                display_mask = labels_full
+                display_mask = (source_mask > 0).astype(np.uint8)
             if progress:
                 progress(1, 1, "AI mask ready to install.")
             return {
                 "display_mask": display_mask,
                 "model_labels": model_labels,
                 "active": active,
+                "label_mapping": label_mapping,
+                "overlap_count": overlap_count,
+                "added_voxel_count": added_voxel_count,
             }
 
         try:
@@ -10302,91 +10516,38 @@ class SegmentationDialog(QWidget):
         if not state_is_current():
             self.status.setText("Segmentation changed during AI import; no data was installed.")
             return
+        if add_to_existing and model_ref is not None and not prepared["label_mapping"]:
+            self.status.setText(
+                "The AI result fully overlaps existing segments; no new segment was added."
+            )
+            return
 
         try:
             self.mask = prepared["display_mask"]
             if model_ref is not None:
-                if prepared["model_labels"] is not None:
-                    model_ref.set_labels(prepared["model_labels"], copy_data=False)
-                if len(source_label_ids) > 1:
-                    model_ref.active_label = int(prepared["active"])
-                elif len(source_label_ids) == 1 and source_label_ids[0] != 1:
-                    model_ref.active_label = int(source_label_ids[0])
-                if len(source_label_ids) > 1:
-                    from ..segmentation_model import SegmentDef
-                    palette = [
-                        "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
-                        "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
-                    ]
-                    for value in source_label_ids:
-                        if value not in model_ref.segments:
-                            model_ref.segments[value] = SegmentDef(
-                                label=value, name=f"Segment {value}",
-                                color=palette[(value - 1) % len(palette)],
-                            )
-                elif len(source_label_ids) == 1 and source_label_ids[0] != 1:
-                    from ..segmentation_model import SegmentDef
-                    value = int(source_label_ids[0])
-                    if value not in model_ref.segments:
-                        palette = [
-                            "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
-                            "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
-                        ]
-                        model_ref.segments[value] = SegmentDef(
-                            label=value, name=f"Segment {value}",
-                            color=palette[(value - 1) % len(palette)],
-                        )
-                if prepared["model_labels"] is None:
-                    if not self._sync_mask_to_model():
-                        raise RuntimeError("Could not synchronize the imported mask to the segment labelmap.")
-                else:
-                    self._sync_segment_combo()
-                    self._sync_segment_style_fields()
-                    self._sync_segment_table()
-
-            label_names = {}
-            for key, value in (result.get("labels") or {}).items():
-                try:
-                    label_id = int(key)
-                    if label_id > 0 and str(value).strip():
-                        label_names[label_id] = str(value).strip()
-                except (TypeError, ValueError):
-                    continue
-            affected_ids = []
-            if len(source_label_ids) > 1:
-                affected_ids = list(source_label_ids)
-            elif source_label_ids and model_ref is not None:
-                source_id = int(source_label_ids[0])
-                affected_ids = [int(model_ref.active_label) if source_id == 1 else source_id]
-            if (model_ref is not None and len(source_label_ids) == 1
-                    and source_label_ids[0] == 1 and int(model_ref.active_label) != 1
-                    and 1 in label_names):
-                label_names[int(model_ref.active_label)] = label_names.pop(1)
-            if model_ref is not None and label_names:
+                model_ref.set_labels(prepared["model_labels"], copy_data=False)
+                model_ref.active_label = int(prepared["active"])
                 from ..segmentation_model import SegmentDef
                 palette = [
                     "#00ff66", "#ff4444", "#44aaff", "#ffcc00", "#ff66ff", "#00ffff",
                     "#ffaa44", "#88ff00", "#ff8844", "#99ddff", "#cc88ff", "#66ffcc",
                 ]
-                for label_id in affected_ids:
-                    name = label_names.get(label_id)
-                    if not name:
-                        continue
+                ai_segment_ids = list(prepared["label_mapping"].values())
+                for source_label, label_id in prepared["label_mapping"].items():
                     segment = model_ref.segments.get(label_id)
                     if segment is None:
-                        model_ref.segments[label_id] = SegmentDef(
-                            label=label_id, name=name,
+                        segment = SegmentDef(
+                            label=label_id,
+                            name=f"Segment {label_id}",
                             color=palette[(label_id - 1) % len(palette)],
                         )
-                    elif not segment.name or segment.name.startswith("Segment "):
+                        model_ref.segments[label_id] = segment
+                    name = label_names.get(source_label)
+                    if name:
                         segment.name = name
                 self._sync_segment_combo()
-
-            if len(source_label_ids) > 1:
-                ai_segment_ids = source_label_ids
-            elif source_label_ids and model_ref is not None:
-                source_id = int(source_label_ids[0])
-                ai_segment_ids = [int(model_ref.active_label) if source_id == 1 else source_id]
+                self._sync_segment_style_fields()
+                self._sync_segment_table()
             else:
                 ai_segment_ids = []
             try:
@@ -10409,18 +10570,12 @@ class SegmentationDialog(QWidget):
             lbls = list(summary["labels"])
             centroid = summary["centroid_zyx"]
             if model_ref is not None:
-                if prepared["model_labels"] is not None:
-                    present_for_provenance = source_label_ids
-                elif nvox > 0:
-                    present_for_provenance = [int(model_ref.active_label)]
-                else:
-                    present_for_provenance = []
                 self._mark_segments_ai(
                     ai_segment_ids,
                     job_id=str(result_job or result.get("job_id") or ""),
                     model_id=str(result_model or ""),
                     model_hash=str(result.get("model_hash") or ""),
-                    present_labels=present_for_provenance,
+                    present_labels=ai_segment_ids,
                 )
             if nvox > 0 and centroid is not None:
                 zc, yc, xc = centroid
@@ -10439,7 +10594,22 @@ class SegmentationDialog(QWidget):
                     f"AI mask imported ({nvox} voxels, labels={lbls}). "
                     "View jumped to mask centroid. You can edit/refine it manually."
                 )
-                self.status.setText(f"AI mask imported: {nvox} voxels (labels {lbls})")
+                overlap_count = int(prepared["overlap_count"])
+                overlap_note = (
+                    f"; preserved {overlap_count} overlapping voxels from existing segments"
+                    if overlap_count else ""
+                )
+                if add_to_existing:
+                    self.status.setText(
+                        f"AI segmentation added: {prepared['added_voxel_count']} voxels in "
+                        f"{len(ai_segment_ids)} segment(s); active segment has {nvox} voxels"
+                        f" (labels {lbls}){overlap_note}"
+                    )
+                else:
+                    self.status.setText(
+                        f"AI segmentation replaced: {nvox} active-segment voxels "
+                        f"(labels {lbls}){overlap_note}"
+                    )
             self._refresh_hover_tooltips()
             if nvox > 0:
                 self._offer_tumor_3d(ai_segment_ids)

@@ -42,7 +42,7 @@ assert colored == expected, (len(colored), sorted(colored)[:20])
 dlg.close()
 app.processEvents()
 print("OK")
-''' % str(tmp_path)
+''' % str(tmp_path).replace("\\", "\\\\")
     result = _run_offscreen(tmp_path, code)
     assert result.returncode == 0, result.stderr[-4000:]
     assert "OK" in result.stdout
@@ -84,9 +84,11 @@ dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "AI one", 
 dlg._ai_last_result_model_id = "audit-model"
 dlg._ai_last_result_job_id = "audit-job"
 dlg._ai_import_result()
-assert set(np.unique(dlg.seg_model.labels)) == {0, 1, 2}
-assert dlg.seg_model.segments[1].algorithm_type == "AUTOMATIC"
-assert dlg.seg_model.segments[2].algorithm_type == "AUTOMATIC"
+assert set(np.unique(dlg.seg_model.labels)) == {0, 1, 2, 3, 4}
+assert dlg.seg_model.segments[1].algorithm_type == "MANUAL"
+assert dlg.seg_model.segments[2].algorithm_type == "MANUAL"
+assert dlg.seg_model.segments[3].algorithm_type == "AUTOMATIC"
+assert dlg.seg_model.segments[4].algorithm_type == "AUTOMATIC"
 
 imported_labels = dlg.seg_model.labels.copy()
 imported_segments = {
@@ -108,7 +110,7 @@ for label, expected in imported_segments.items():
 dlg._undo_mask()
 assert np.array_equal(dlg.seg_model.labels, original_labels)
 
-# A binary class-1 result replaces only the active segment. An unrelated
+# A binary class-1 result is added to the empty default segment. An unrelated
 # existing segment and its manual provenance must not be relabeled as AI.
 dlg.seg_model.labels[:] = 0
 dlg.seg_model.labels[1, 10:12, 10:12] = 2
@@ -141,7 +143,65 @@ assert errors and "non-integer" in errors[-1].lower(), errors
 dlg.close()
 app.processEvents()
 print("OK")
-''' % str(tmp_path)
+''' % str(tmp_path).replace("\\", "\\\\")
+    result = _run_offscreen(tmp_path, code)
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert "OK" in result.stdout
+
+
+def test_sequential_ai_imports_add_segments_and_preserve_existing_overlap(tmp_path: Path):
+    code = _FAKE_SERIES_CODE + r'''
+import numpy as np
+from pathlib import Path
+from PySide6.QtWidgets import QMessageBox
+from medview import notifications
+
+dlg = make_dialog(make_series(n=8))
+choice = QMessageBox.StandardButton.Yes
+notifications.question = lambda *args, **kwargs: choice
+notifications.warning = lambda *args, **kwargs: None
+notifications.information = lambda *args, **kwargs: None
+
+result_path = Path("%s") / "task_mask.npz"
+vessel = np.zeros(dlg.volume.shape, dtype=np.uint8)
+vessel[2, 10:12, 10:12] = 1
+np.savez_compressed(result_path, volume=vessel)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "Renal artery"}}
+dlg._ai_last_result_model_id = "vesselfm"
+dlg._ai_last_result_job_id = "vessel-job"
+dlg._ai_import_result()
+assert np.all(dlg.seg_model.labels[2, 10:12, 10:12] == 1)
+
+spleen = np.zeros(dlg.volume.shape, dtype=np.uint8)
+spleen[2, 10, 10] = 1
+spleen[4, 20:22, 20:22] = 1
+np.savez_compressed(result_path, volume=spleen)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "Spleen"}}
+dlg._ai_last_result_model_id = "spleen-model"
+dlg._ai_last_result_job_id = "spleen-job"
+dlg._ai_import_result()
+assert dlg.seg_model.labels[2, 10, 10] == 1, "Existing vessel label wins overlapping voxels"
+assert dlg.seg_model.labels[4, 20, 20] == 2, "Second task receives a distinct label ID"
+assert dlg.seg_model.segments[1].name == "Renal artery"
+assert dlg.seg_model.segments[2].name == "Spleen"
+assert dlg.seg_model.segments[1].provenance["model_id"] == "vesselfm"
+assert dlg.seg_model.segments[2].provenance["model_id"] == "spleen-model"
+assert "preserved 1 overlapping voxels" in dlg.status.text()
+
+choice = QMessageBox.StandardButton.No
+replacement = np.zeros(dlg.volume.shape, dtype=np.uint8)
+replacement[6, 30:32, 30:32] = 1
+np.savez_compressed(result_path, volume=replacement)
+dlg._ai_last_result = {"mask_path": str(result_path), "labels": {"1": "Replacement"}}
+dlg._ai_last_result_model_id = "replacement-model"
+dlg._ai_import_result()
+assert set(np.unique(dlg.seg_model.labels)) == {0, 1}
+assert np.all(dlg.seg_model.labels[6, 30:32, 30:32] == 1)
+
+dlg.close()
+app.processEvents()
+print("OK")
+''' % str(tmp_path).replace("\\", "\\\\")
     result = _run_offscreen(tmp_path, code)
     assert result.returncode == 0, result.stderr[-4000:]
     assert "OK" in result.stdout

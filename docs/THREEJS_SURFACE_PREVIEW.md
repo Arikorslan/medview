@@ -2,6 +2,11 @@
 
 The Segmentation workspace has an on-demand **3D Preview** action for the active segment, plus a dropdown option to preview all segments currently marked visible. Each segment is reconstructed as a display-only GLB in a background task and shown as a separately toggleable Three.js object hosted by Qt WebEngine. The surface-export dialog also supports GLB output with MedView geometry/provenance sidecar metadata.
 
+If the 3D view already contains surfaces, a new preview asks whether to add the
+new surfaces to the current scene or replace the scene. Adding a segment already
+present in the scene updates that surface instead of duplicating it. This only
+changes the 3D display; the source segmentation labelmap is unchanged.
+
 ## Install
 
 ```bash
@@ -21,5 +26,6 @@ This installs MedView's existing mesh-reconstruction dependencies plus the PySid
 
 - WebGL support and a working graphics driver are required. The viewer reports a renderer error if WebGL cannot be created.
 - Reconstruction progress is shown only after the user explicitly selects 3D Preview and is non-modal. Users can continue in 2D; if the segmentation changes during reconstruction, the stale preview is discarded instead of displaying a potentially torn result.
+- If the SDF working-memory budget is exceeded, preview generation retries with an unsmoothed binary surface on the same display grid. It does not raise the memory limit or modify the source labels; inspect the display surface against the original mask.
 - GLB preview files are temporary cache artifacts removed when the preview window closes.
 - Mesh-file export (including VTK format where enabled) is separate from rendering. MedView does not use VTK for the 3D viewer.

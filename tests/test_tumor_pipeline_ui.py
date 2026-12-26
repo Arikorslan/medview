@@ -106,3 +106,87 @@ def test_renal_model_exposes_a_tumour_pipeline_to_the_client():
     # The pipeline flag must be reachable through the wire-safe payload too.
     payload = record.to_dict()
     assert payload['input_requirements']['medview_pipeline'] == 'renal_mass_tumor'
+
+
+def test_render_prompt_adds_or_replaces_existing_3d_surfaces():
+    script = r'''
+import sys
+from types import ModuleType, SimpleNamespace
+import numpy as np
+from PySide6.QtWidgets import QApplication, QMessageBox
+from medview.segmentation_model import SegmentationModel
+from medview.widgets.segmentation_dialog import SegmentationDialog
+from medview import notifications
+import medview.segmentation.mesh_reconstruction as mesh_reconstruction
+import medview.segmentation.organ_reconstruction as organ_reconstruction
+import medview.qt_tasks as qt_tasks
+
+app = QApplication([])
+dialog = SegmentationDialog([], standalone=False)
+shape = (8, 8, 8)
+dialog.seg_model = SegmentationModel(shape)
+dialog.seg_model.labels[2, 2:4, 2:4] = 1
+dialog.geometry = object()
+dialog._sync_threejs_crosshair = lambda: None
+
+class ExistingPreview:
+    def __init__(self):
+        self._models_by_id = {"segment-2": {"name": "Renal artery"}}
+        self.calls = []
+
+    def load_glbs(self, assets, *, append=False):
+        self.calls.append((assets, append))
+        if not append:
+            self._models_by_id.clear()
+        for asset in assets:
+            self._models_by_id[str(asset[1])] = {"name": str(asset[2])}
+
+preview = ExistingPreview()
+dialog._threejs_widget = preview
+prompts = []
+choice = QMessageBox.StandardButton.Yes
+def ask(*args, **kwargs):
+    prompts.append(args[2])
+    return choice
+notifications.question = ask
+
+organ_reconstruction.grid_from_volume_geometry = lambda _geometry: SimpleNamespace(shape_zyx=shape)
+mesh_reconstruction.preview_mesh_options = lambda _grid: None
+mesh_reconstruction.build_preview_organ_glb = lambda *_args, **_kwargs: SimpleNamespace(
+    glb_bytes=b"surface", face_count=12, watertight=True, metadata={}
+)
+fake_view = ModuleType("medview.segmentation.rendering.threejs_view")
+fake_view.ThreeJSSurfacePane = object
+sys.modules["medview.segmentation.rendering.threejs_view"] = fake_view
+pending = {}
+qt_tasks.run_background_task = lambda _owner, **kwargs: pending.update(kwargs) or object()
+
+dialog._open_threejs_preview(segment_label=1)
+assert prompts and "Add the new surface" in prompts[-1]
+pending["on_done"](pending["fn"]())
+assert preview.calls[-1][1] is True
+assert set(preview._models_by_id) == {"segment-1", "segment-2"}
+
+choice = QMessageBox.StandardButton.No
+dialog._open_threejs_preview(segment_label=1)
+pending["on_done"](pending["fn"]())
+assert preview.calls[-1][1] is False
+assert set(preview._models_by_id) == {"segment-1"}
+
+dialog.close()
+app.processEvents()
+'''
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT), str(ROOT / "ai_service"), env.get("PYTHONPATH", "")]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]

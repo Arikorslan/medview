@@ -66,6 +66,9 @@ class ModelInfo(BaseModel):
     loaded: bool = False
     license: str = ""
     source: str = ""
+    license_accepted: bool = False
+    license_accepted_at: str = ""
+    license_accepted_revision: str = ""
 
 
 class ModelsResponse(BaseModel):

@@ -35,6 +35,9 @@ class ModelRecord:
     loaded: bool = False
     license: str = ""
     source: str = ""
+    license_accepted: bool = False
+    license_accepted_at: str = ""
+    license_accepted_revision: str = ""
     # nnU-Net v2 install layout; empty means "use the defaults in nnunet_v2".
     nnunet_hub_repo: str = ""
     nnunet_dataset: str = ""
@@ -189,6 +192,82 @@ DEFAULT_MODELS: list[ModelRecord] = [
         nnunet_checkpoint="checkpoint_final",
     ),
     ModelRecord(
+        id="vesselfm_ct_vessels",
+        name="VesselFM — CT Vascular Network",
+        task="CT whole-vascular-network segmentation",
+        modality="CT",
+        architecture="MONAI DynUNet (3D residual encoder-decoder)",
+        backend="vesselfm",
+        version="VesselFM checkpoint @ 60fe0454",
+        description=(
+            "Original VesselFM checkpoint, not VesselFM-CT. Produces one binary mask for the visible "
+            "vascular network; named vessels, graph interpretation and measurements are not included. "
+            "Research-only and non-commercial; dataset rights are separate."
+        ),
+        labels={"1": "Vessel network"},
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D volume (NIfTI staged by the service)",
+            "channels": 1,
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "vesselfm_binary_vessels",
+            "human_review_required": True,
+            "license_restricted": True,
+            "research_only": True,
+            "medview_requires": "PyTorch + MONAI + SimpleITK + huggingface_hub in the AI-service environment",
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="VesselFM Research and Noncommercial Model License (research-only; non-commercial use)",
+        source="https://huggingface.co/bwittmann/vesselFM",
+    ),
+    ModelRecord(
+        id="kipa22_renal_structures",
+        name="KiPA22 — Kidney, Tumor & Renal Vessels",
+        task="CTA kidney, tumor, renal artery and renal vein segmentation",
+        modality="CT",
+        architecture="KiPA22 DenseBiasNet (3D)",
+        backend="kipa22",
+        version="Official DenseBiasNet baseline @ fcad1ed3",
+        description=(
+            "Official KiPA22 DenseBiasNet baseline checkpoint. Produces integer labels for kidney, "
+            "tumor, renal artery and renal vein. Non-commercial research use only; the upstream "
+            "repository does not publish a separate license for these model artifacts. Confirm "
+            "your rights before installing; research results require human review."
+        ),
+        labels={
+            "1": "Kidney",
+            "2": "Tumor",
+            "3": "Renal artery",
+            "4": "Renal vein",
+        },
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D CTA volume (NIfTI-staged by the service)",
+            "channels": 1,
+            "contrast": "contrast-enhanced renal CTA (KiPA22 training domain)",
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "kipa22_multiclass_renal_structures",
+            "human_review_required": True,
+            "license_restricted": True,
+            "research_only": True,
+            "medview_requires": "PyTorch in the AI-service environment",
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license=(
+            "Non-commercial research only; KiPA22 challenge dataset terms are CC BY-NC-ND 3.0. "
+            "Upstream code/weights have no separate published license; confirm use rights."
+        ),
+        source="https://github.com/KiPA2022/kipa22",
+    ),
+    ModelRecord(
         id="pipeline_test_threshold",
         name="Pipeline Test (Threshold, non-AI)",
         task="Pipeline test only (not medical AI)",
@@ -284,6 +363,22 @@ class ModelRegistry:
                 model.installed = _totalsegmentator_installed()
                 if model.installed and not model.labels:
                     model.labels = _totalsegmentator_task_labels(model.task_id)
+            elif model.backend == "vesselfm":
+                from . import vesselfm as _vesselfm
+
+                model.installed = _vesselfm.is_installed(self.models_dir)
+                model.license_accepted = _vesselfm.license_is_accepted(model)
+                if not model.license_accepted:
+                    model.license_accepted_at = ""
+                model.labels = dict(_vesselfm.LABELS)
+            elif model.backend == "kipa22":
+                from . import kipa22 as _kipa22
+
+                model.installed = _kipa22.is_installed(self.models_dir)
+                model.license_accepted = _kipa22.license_is_accepted(model)
+                if not model.license_accepted:
+                    model.license_accepted_at = ""
+                model.labels = dict(_kipa22.LABELS)
             elif model.backend == "nnunet_v2":
                 # A checkpoint counts as installed only when the fold's weights,
                 # plans and dataset.json are all present in the models dir.

@@ -1,8 +1,8 @@
-# MedView Local AI Service (MONAI + TotalSegmentator)
+# MedView Local AI Service (MONAI, TotalSegmentator, VesselFM and KiPA22)
 
 > **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
 
-The independent AI inference service runs as a separate process from the PySide6 GUI and communicates over the local `/api/v1` HTTP API. MONAI bundle support is already scaffolded; TotalSegmentator is an optional, separate backend. AI outputs are candidate masks for review, not diagnoses.
+The independent AI inference service runs as a separate process from the PySide6 GUI and communicates over the local `/api/v1` HTTP API. MONAI bundle support is already scaffolded; TotalSegmentator, VesselFM and KiPA22 are optional, separate backends. AI outputs are candidate masks for review, not diagnoses.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ The GUI hands off a 3D volume (NIfTI where possible, otherwise NPZ) plus a geome
 - `GET /api/v1/models`
 - `POST /api/v1/models/{id}/load`
 - `POST /api/v1/models/{id}/unload`
-- `POST /api/v1/models/{id}/install` — registered MONAI bundles only
+- `POST /api/v1/models/{id}/install` — registered downloadable models; VesselFM and KiPA22 additionally require a local use acknowledgment
 - `POST /api/v1/jobs` — submit inference
 - `GET /api/v1/jobs/{id}`
 - `POST /api/v1/jobs/{id}/cancel`
@@ -40,10 +40,93 @@ When started from the GUI, MedView prefers `.venv-ai` or `MEDVIEW_AI_PYTHON`; ot
 | `totalsegmentator_total` | TotalSegmentator | single 3D CT | optional Python package; task weights may download on first run |
 | `totalsegmentator_total_mr` | TotalSegmentator | single 3D MR | optional Python package; task weights may download on first run |
 | `renal_masses_ct_nnunet_v2` | nnU-Net v2 (published checkpoint) | single 3D CT | published checkpoint must be installed (a few hundred MB) |
+| `vesselfm_ct_vessels` | VesselFM (MONAI DynUNet) | single 3D CT | research license acceptance and pinned checkpoint install required (~126 MB) |
+| `kipa22_renal_structures` | KiPA22 DenseBiasNet | single 3D contrast-enhanced CT | research-use acknowledgment and pinned code/checkpoint install required (~26 MB) |
 
 The TotalSegmentator entries use upstream task `total` or `total_mr`; CT/MR mismatch is rejected when modality is present. The label map is read from the installed package/task metadata, not copied into MedView. Other TotalSegmentator tasks can be added after their modality, license, output and import behavior are reviewed.
 
 The MONAI registry currently includes the spleen bundle target. Bundle configs and labels remain authoritative; support for a named bundle does not mean its weights are installed or that every bundle's workflow has been validated with MedView.
+
+## VesselFM CT vascular-network model
+
+`vesselfm_ct_vessels` uses the publicly available **original VesselFM** checkpoint
+from [`bwittmann/vesselFM`](https://huggingface.co/bwittmann/vesselFM), pinned to
+revision `60fe0454ab8718e766e96390e13f1a199b5f6148`. It is not VesselFM-CT and
+must not be described or presented as VesselFM-CT. The GUI installs only the
+official `vesselFM_all.pt` inference checkpoint (about 126 MB), plus the
+repository license, README and download metadata. It does not download or use
+the separate EMA checkpoint.
+
+- **Output contract:** one binary `Vessel network` mask. It does not name the
+  aorta, renal arteries, portal vein or branches, and does not build a vessel
+  graph or calculate measurements. Anatomical interpretation is a distinct
+  future stage and must not modify this segmentation output.
+- **Inference:** MONAI `DynUNet` (one input/output channel; 31,418,977
+  parameters), 128-cube sliding windows, 50% overlap, official percentile
+  intensity scaling (1st–99th percentile into `[0, 1]`), sigmoid threshold
+  `0.5`, no test-time scale augmentation beyond `[1]`, and no post-processing.
+  Sliding-window patches use batch size 1; the full input and stitched output
+  stay on CPU to limit GPU memory use. If CUDA inference still runs out of
+  memory, the service logs the condition and retries on CPU, which may be
+  slower.
+  Anisotropic input is linearly resampled using VesselFM's spacing rule; the
+  binary mask is then restored to the original image's physical grid using
+  nearest-neighbor interpolation while preserving spacing, origin and
+  direction.
+- **License:** the checkpoint is governed by the separate VesselFM Research
+  and Noncommercial Model License: use is limited to non-commercial research,
+  and the repository's dataset rights are not granted by that model license.
+  Before installation, the GUI requires an affirmative acknowledgment; the
+  service records the accepted license revision and refuses loading/inference
+  without it. Acceptance is stored per local service registry, not per person;
+  multi-user deployments need appropriate per-user terms and consent. The exact
+  upstream `LICENSE` file is saved with the downloaded checkpoint. Review the
+  full license and obtain any permissions needed for your distribution or use.
+  Acknowledgment does not grant dataset rights or replace legal review.
+- **Runtime:** the AI environment needs PyTorch, MONAI, SimpleITK and
+  `huggingface_hub`. `huggingface_hub` is included in
+  `ai_service/requirements.txt`; weights are not included in the source tree.
+  Select VesselFM in the AI model list and use **Install** to acknowledge the
+  license and download the pinned checkpoint.
+- **Validation status:** the adapter is marked unvalidated in the UI until
+  tested with the actual checkpoint and representative, permitted research
+  data. Review the output and alignment; it is not a diagnosis or a substitute
+  for clinical judgment. The separate upstream inference repository is
+  GPL-3.0; this integration uses MONAI's DynUNet directly and does not vendor
+  that inference source.
+
+## KiPA22 renal structures and vessel model
+
+`kipa22_renal_structures` uses the official KiPA22 challenge's published
+DenseBiasNet baseline from
+[`KiPA2022/kipa22`](https://github.com/KiPA2022/kipa22), pinned to commit
+`fcad1ed385f76780b4462de332c972a8d5dd41ec`. It installs only the baseline
+implementation and `DenseBiasNet_epoch_200.pth`; the download is verified
+against the upstream Git object IDs and sizes before it is exposed as installed.
+
+- **Output labels:** `0` background, `1` kidney, `2` tumor, `3` renal artery
+  and `4` renal vein. This is a multi-class mask, not a binary vessel-only mask.
+- **Input/preprocessing:** one 3D contrast-enhanced renal CTA volume. MedView
+  follows the upstream demo by clipping intensities to `[0, 2048]`, dividing
+  by `2048`, and running full-volume inference without patch tiling. CUDA
+  inference uses mixed-precision FP16 and moves its output to CPU memory for
+  postprocessing; CUDA out-of-memory errors still trigger a CPU retry. FP16
+  may cause small numerical differences from CPU full-precision inference.
+  CPU can be substantially slower. Input spacing is not resampled; the output
+  stays on the input voxel grid and preserves the available geometry metadata.
+- **Use terms and rights:** KiPA22 challenge rules link the dataset to
+  CC BY-NC-ND 3.0 and set non-commercial challenge-use conditions. The public
+  repository does not publish a separate license for the baseline code or
+  checkpoint. MedView therefore requires the user to confirm non-commercial
+  research use and independently confirm their rights to use those artifacts
+  before download. This local acknowledgment does not grant rights or accept
+  third-party terms on anyone's behalf. Do not redistribute KiPA22 challenge
+  data or links. Review the [challenge rules](https://kipa22.grand-challenge.org/rules-2/)
+  and the upstream repository before use.
+- **Runtime and validation:** the separate AI environment needs PyTorch. This
+  MedView adapter is marked unvalidated; the published challenge baseline
+  metrics are not a validation of MedView's spatial alignment or performance
+  on other CTA protocols. Human review is required. It is not for clinical use.
 
 ## Setup
 
@@ -194,14 +277,22 @@ GUI was launched from an older copy of the project.
 
 The viewer exports the current volume to NIfTI when SimpleITK is available, otherwise NPZ, plus a JSON manifest (`medview/ai/volume_export.py`). The manifest includes `shape_zyx`, spacing/origin, axis directions, modality, rescale values and pseudonymous DICOM UID fingerprints (not patient name/ID). The service checks input shape against the manifest, and TotalSegmentator checks task modality and output geometry before returning a mask.
 
-The viewer imports a mask only after user confirmation. Upstream labels are applied to segment names when available; imported AI masks are marked `AUTOMATIC` in provenance and remain editable.
+The viewer imports a mask only after user confirmation. When a segmentation
+already exists, **Yes** adds the AI output as new segments, **No** clears and
+replaces the current labelmap, and **Cancel** leaves it unchanged. Added
+segments receive unused label IDs, so separate models can be run on the same
+volume without losing earlier results. If a new mask overlaps existing labels,
+the existing labels are preserved at those voxels and the overlap count is
+reported; the labelmap supports only one segment per voxel. Upstream labels are
+applied to segment names when available; imported AI masks are marked
+`AUTOMATIC` in provenance and remain editable.
 
 ## Safety and validation notes
 
 - TotalSegmentator's upstream project states that it is not a medical device and is not intended for clinical use. MedView likewise treats all model output as a candidate for human review; this integration is not clinically validated.
 - The development threshold pipeline is not AI and must not be used for clinical decisions.
 - MONAI bundle preprocessing, output semantics and licenses are bundle-specific. Do not infer them from the model name.
-- Tests use synthetic volumes and a fake TotalSegmentator CLI to verify routing, geometry, labels, telemetry defaults and cancellation. MONAI, PyTorch, TotalSegmentator and real weights are not installed in the development sandbox, so real-model inference still needs validation in the target AI environment.
+- Tests use synthetic volumes and fake backends to verify routing, geometry, labels, telemetry defaults and cancellation. The actual VesselFM checkpoint is not downloaded in development, so real-checkpoint inference still needs validation in the target AI environment with permitted research data.
 - Full MR multi-sequence bundles (for example, models requiring four aligned MRI channels) are not exposed through the current single-volume UI.
 
 ### MONAI catalog download controls

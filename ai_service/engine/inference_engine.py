@@ -1236,6 +1236,60 @@ class InferenceEngine:
             is_cancelled=is_cancelled,
         )
 
+    def run_vesselfm(
+        self,
+        *,
+        model_id: str,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        """Run original VesselFM as a one-class binary vessel segmentation."""
+        from .vesselfm_runner import run_vesselfm
+
+        return run_vesselfm(
+            self,
+            model_id=model_id,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+
+    def run_kipa22(
+        self,
+        *,
+        model_id: str,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        """Run the pinned KiPA22 baseline as a multi-class renal segmentation."""
+        from .kipa22_runner import run_kipa22
+
+        return run_kipa22(
+            self,
+            model_id=model_id,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+
     def _find_output_mask_candidates(self, out_dir: Path, input_path: Path) -> list[Path]:
         # Common MONAI output patterns
         candidates = []

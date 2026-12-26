@@ -35,8 +35,28 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model_id}")
     if model.input_requirements.get("medview_inference_ready") is False:
         raise HTTPException(status_code=400, detail="This bundle is download-only because MedView has no input/inference adapter for it yet.")
-    if model.backend not in {"threshold", "monai_bundle", "totalsegmentator", "nnunet_v2"}:
+    if model.backend not in {"threshold", "monai_bundle", "totalsegmentator", "nnunet_v2", "vesselfm", "kipa22"}:
         raise HTTPException(status_code=400, detail=f"Unsupported model backend: {model.backend}")
+    if model.backend == "vesselfm":
+        from ...models import vesselfm
+
+        if not vesselfm.license_is_accepted(model):
+            raise HTTPException(
+                status_code=403,
+                detail="Accept the VesselFM research-only, non-commercial terms before running inference.",
+            )
+        if not model.installed:
+            raise HTTPException(status_code=400, detail="VesselFM is not installed; install it before running inference.")
+    if model.backend == "kipa22":
+        from ...models import kipa22
+
+        if not kipa22.license_is_accepted(model):
+            raise HTTPException(
+                status_code=403,
+                detail="Confirm your KiPA22 model-use rights and non-commercial research use before running inference.",
+            )
+        if not model.installed:
+            raise HTTPException(status_code=400, detail="KiPA22 is not installed; install it before running inference.")
     if model.backend == "monai_bundle" and not model.installed:
         raise HTTPException(status_code=400, detail=f"Model bundle '{model.bundle_id}' is not installed.")
     if model.backend == "nnunet_v2" and not model.installed:
@@ -136,6 +156,28 @@ def submit_job(req: InferenceRequest, request: Request) -> JobSubmitResponse:
         elif model.backend == "nnunet_v2":
             result = engine.run_nnunet_v2(
                 model=model,
+                input_path=str(resolved),
+                output_dir=str(job_out),
+                geometry=req.geometry.model_dump(),
+                device=req.device or cfg.default_device,
+                parameters=req.parameters,
+                progress=progress,
+                is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),
+            )
+        elif model.backend == "vesselfm":
+            result = engine.run_vesselfm(
+                model_id=req.model_id,
+                input_path=str(resolved),
+                output_dir=str(job_out),
+                geometry=req.geometry.model_dump(),
+                device=req.device or cfg.default_device,
+                parameters=req.parameters,
+                progress=progress,
+                is_cancelled=lambda: jobs.is_cancelled(job_obj.job_id),
+            )
+        elif model.backend == "kipa22":
+            result = engine.run_kipa22(
+                model_id=req.model_id,
                 input_path=str(resolved),
                 output_dir=str(job_out),
                 geometry=req.geometry.model_dump(),

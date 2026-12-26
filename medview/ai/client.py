@@ -74,9 +74,12 @@ class AIServiceClient:
     def unload_model(self, model_id: str) -> dict[str, Any]:
         return self._request("POST", f"/models/{model_id}/unload", {})
 
-    def install_model(self, model_id: str) -> dict[str, Any]:
-        # Bundle install can take a while (download); use a longer timeout.
-        return self._request("POST", f"/models/{model_id}/install", {}, timeout=600.0)
+    def install_model(self, model_id: str, *, license_accepted: bool = False) -> dict[str, Any]:
+        # Model installs can take a while (download); use a longer timeout.
+        path = f"/models/{model_id}/install"
+        if license_accepted:
+            path += "?license_accepted=true"
+        return self._request("POST", path, {}, timeout=600.0)
 
     def submit_job(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/jobs", payload)
