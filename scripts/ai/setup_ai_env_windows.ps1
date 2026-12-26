@@ -3,11 +3,16 @@
 #   powershell -ExecutionPolicy Bypass -File .\scripts\ai\setup_ai_env_windows.ps1
 # Optional: -Torch cpu | cuda118 | cuda121 | cuda124 | skip
 # Optional: -WithTotalSegmentator (adds the nnU-Net-based runtime)
+# Optional: -WithNNUNet and/or -WithRSuper
+# Optional: -WithSwinUNETRV4 (pins MONAI 1.5.2)
 
 param(
     [string]$Torch = "cuda121",
     [string]$Venv = ".venv-ai",
-    [switch]$WithTotalSegmentator
+    [switch]$WithTotalSegmentator,
+    [switch]$WithNNUNet,
+    [switch]$WithRSuper,
+    [switch]$WithSwinUNETRV4
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,11 +25,12 @@ Write-Host "Venv: $Venv"
 Write-Host "Torch: $Torch"
 Write-Host ""
 
-if ($WithTotalSegmentator) {
-    python scripts/ai/setup_ai_env.py --venv $Venv --torch $Torch --with-totalsegmentator
-} else {
-    python scripts/ai/setup_ai_env.py --venv $Venv --torch $Torch
-}
+$SetupArgs = @("--venv", $Venv, "--torch", $Torch)
+if ($WithTotalSegmentator) { $SetupArgs += "--with-totalsegmentator" }
+if ($WithNNUNet) { $SetupArgs += "--with-nnunet" }
+if ($WithRSuper) { $SetupArgs += "--with-r-super" }
+if ($WithSwinUNETRV4) { $SetupArgs += "--with-swinunetr-v4" }
+python scripts/ai/setup_ai_env.py @SetupArgs
 if ($LASTEXITCODE -ne 0) { throw "Setup failed." }
 
 Write-Host ""

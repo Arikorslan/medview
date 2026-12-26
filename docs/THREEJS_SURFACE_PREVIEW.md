@@ -26,6 +26,6 @@ This installs MedView's existing mesh-reconstruction dependencies plus the PySid
 
 - WebGL support and a working graphics driver are required. The viewer reports a renderer error if WebGL cannot be created.
 - Reconstruction progress is shown only after the user explicitly selects 3D Preview and is non-modal. Users can continue in 2D; if the segmentation changes during reconstruction, the stale preview is discarded instead of displaying a potentially torn result.
-- If the SDF working-memory budget is exceeded, preview generation retries with an unsmoothed binary surface on the same display grid. It does not raise the memory limit or modify the source labels; inspect the display surface against the original mask.
+- If the SDF working-memory budget is exceeded, preview generation retries with a binary surface on the same display grid and retains the configured Taubin mesh-smoothing passes. It does not raise the memory limit or modify the source labels; inspect the display surface against the original mask.
 - GLB preview files are temporary cache artifacts removed when the preview window closes.
 - Mesh-file export (including VTK format where enabled) is separate from rendering. MedView does not use VTK for the 3D viewer.

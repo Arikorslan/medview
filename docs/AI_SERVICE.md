@@ -1,8 +1,8 @@
-# MedView Local AI Service (MONAI, TotalSegmentator, VesselFM and KiPA22)
+# MedView Local AI Service (MONAI, nnU-Net, R-Super, VesselFM and KiPA22)
 
 > **Docs:** [README](../README.md) · [Setup](SETUP_ENVIRONMENT.md) · [Build](BUILD_NUITKA.md) · [Developer Guide](DEVELOPER_GUIDE.md) · [AI Service](AI_SERVICE.md) · [Feature Status](FEATURE_STATUS.md) · [Scripts](../scripts/README.md)
 
-The independent AI inference service runs as a separate process from the PySide6 GUI and communicates over the local `/api/v1` HTTP API. MONAI bundle support is already scaffolded; TotalSegmentator, VesselFM and KiPA22 are optional, separate backends. AI outputs are candidate masks for review, not diagnoses.
+The independent AI inference service runs as a separate process from the PySide6 GUI and communicates over the local `/api/v1` HTTP API. MONAI bundle support is already scaffolded; TotalSegmentator, R-Super, nnU-Net, VesselFM and KiPA22 are separate backends. AI outputs are candidate masks for review, not diagnoses.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ The GUI hands off a 3D volume (NIfTI where possible, otherwise NPZ) plus a geome
 - `GET /api/v1/models`
 - `POST /api/v1/models/{id}/load`
 - `POST /api/v1/models/{id}/unload`
-- `POST /api/v1/models/{id}/install` — registered downloadable models; VesselFM and KiPA22 additionally require a local use acknowledgment
+- `POST /api/v1/models/{id}/install` — registered downloadable models; VesselFM, KiPA22 and R-Super additionally require a local use acknowledgment
 - `POST /api/v1/jobs` — submit inference
 - `GET /api/v1/jobs/{id}`
 - `POST /api/v1/jobs/{id}/cancel`
@@ -40,6 +40,9 @@ When started from the GUI, MedView prefers `.venv-ai` or `MEDVIEW_AI_PYTHON`; ot
 | `totalsegmentator_total` | TotalSegmentator | single 3D CT | optional Python package; task weights may download on first run |
 | `totalsegmentator_total_mr` | TotalSegmentator | single 3D MR | optional Python package; task weights may download on first run |
 | `renal_masses_ct_nnunet_v2` | nnU-Net v2 (published checkpoint) | single 3D CT | published checkpoint must be installed (a few hundred MB) |
+| `lits_liver_tumor_nnunet_v2` | nnU-Net v2 (LiTS/MSD Task03 checkpoint) | single 3D CT | published checkpoint must be installed (~206 MB) |
+| `swinunetr_v4_liver_tumor` | SwinUNETR V4 (MONAI) | single 3D CT | explicit research-only acknowledgment and pinned checkpoint install required (~256 MB) |
+| `r_super_merlin_cancer` | R-Super / MedFormer | single 3D CT, CUDA required | explicit license acceptance and checkpoint/source install required (~303 MB weights) |
 | `vesselfm_ct_vessels` | VesselFM (MONAI DynUNet) | single 3D CT | research license acceptance and pinned checkpoint install required (~126 MB) |
 | `kipa22_renal_structures` | KiPA22 DenseBiasNet | single 3D contrast-enhanced CT | research-use acknowledgment and pinned code/checkpoint install required (~26 MB) |
 
@@ -153,6 +156,18 @@ python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalse
 
 If `.venv-ai` already exists, activate it and install with `python -m pip install TotalSegmentator`, then restart the service. Verify the selected environment with `python scripts/ai/check_gpu.py` and the AI tab's service status. If installation changes the PyTorch build, verify CUDA again and reinstall the matching PyTorch wheel as needed.
 
+To enable the tumor pipelines, install their runtimes in the AI environment:
+
+```bash
+python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-nnunet --with-r-super --with-swinunetr-v4
+```
+
+On Windows PowerShell, use `scripts\ai\setup_ai_env_windows.ps1 -Torch cuda121 -WithNNUNet -WithRSuper`.
+The R-Super setup intentionally keeps the selected PyTorch build instead of applying
+the upstream repository's `torch==2.1.0` pin. R-Super inference uses the official
+upstream code in a cancellable child process; verify its dependencies in the AI
+environment if the job log reports an import error.
+
 Start the service:
 
 ```bash
@@ -169,6 +184,43 @@ In the AI environment:
 ```
 
 The GUI can also download this registered MONAI bundle. The TotalSegmentator package is installed with pip, not with the MONAI-bundle install button; upstream model weights are fetched on first inference.
+
+## SwinUNETR V4 liver and tumor pipeline
+
+`swinunetr_v4_liver_tumor` is an additional liver/tumor model alongside the
+separate LiTS nnU-Net pipeline. It uses the V4 checkpoint from
+[`Wafaamidouni/swinunetr-liver-tumor`](https://huggingface.co/Wafaamidouni/swinunetr-liver-tumor),
+pinned to revision `607cca0fefd01cdc2a1f7788c81676434c62121d`. The GUI downloads
+the 256 MB checkpoint, its model card and the upstream MIT license/medical
+disclaimer. The install verifies the checkpoint's published size and SHA-256.
+
+- **Labels:** `1 Liver`, `2 Liver tumor`; the tumor class aggregates liver
+  lesion types and does not classify tumor subtype.
+- **Adapter:** MONAI 1.5.2 SwinUNETR, 3D, one input channel, three output
+  classes, `feature_size=48`. It follows the Hugging Face V4 model-card
+  preprocessing: RAS orientation, `(1.5, 1.5, 2.0) mm` spacing, HU window
+  `[-200, 250]` scaled to `[0, 1]`, and foreground cropping. No resize or
+  pad-to-fixed-size transform is applied. Sliding-window inference uses
+  `(96, 96, 64)` ROIs, 25% overlap and Gaussian blending; CUDA uses mixed
+  precision and starts with window batch size 4. On CUDA OOM, MedView retries
+  with batch size 1, then retries on CPU if needed. The liver-only largest
+  connected component step does not remove separate tumor lesions. The
+  restored mask is mapped back to the original image grid.
+- **Setup and install:** prepare the AI environment with
+  `python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-swinunetr-v4`
+  (Windows PowerShell: `scripts\ai\setup_ai_env_windows.ps1 -Torch cuda121
+  -WithSwinUNETRV4`). This pins MONAI 1.5.2; checkpoint weights are then
+  downloaded from the AI tab's Install button, not by the setup script.
+- **Upstream results and limitations:** the model card reports V4 validation
+  Dice of 0.916 for liver and 0.561 aggregated for tumor on 27 held-out LiTS
+  cases. These are upstream-reported results, not independent validation of
+  this MedView adapter. The model was trained for portal-venous CT; other
+  phases may perform worse, and small tumors may be missed.
+- **Use restriction:** the upstream MIT license includes a medical disclaimer
+  limiting use to research, education and development. It explicitly forbids
+  medical use on real patients, including diagnosis and treatment planning.
+  The GUI requires acknowledgment before installation/loading/inference.
+  MedView's adapter is unvalidated and is not for clinical use.
 
 ## TotalSegmentator runtime, output and privacy
 
@@ -241,6 +293,53 @@ FileNotFoundError: Checkpoint not found: .../fold_all/checkpoint_final
 `nnunet_v2.checkpoint_filename()` therefore passes the installed file name with
 its extension (`checkpoint_final.safetensors` for the KiTS21 release,
 `checkpoint_final.pth` for older local models).
+
+## LiTS liver-tumor nnU-Net v2 pipeline
+
+`lits_liver_tumor_nnunet_v2` is a separate, downloadable nnU-Net v2 model entry
+for the Medical Segmentation Decathlon Task03_Liver checkpoint
+([`MIC-DKFZ/nnUNet_msd-liver`](https://huggingface.co/MIC-DKFZ/nnUNet_msd-liver)).
+This training set is the LiTS challenge data: 131 labeled contrast-enhanced CT
+cases, with `1 Liver` and `2 Liver tumor`. The published fold-all checkpoint
+was trained using that cohort, so its LiTS cross-validation metrics are not an
+independent LiTS test-set evaluation; the MSD test images do not include public
+ground-truth labels.
+
+The model and training data are licensed CC BY-SA 4.0. The GUI downloads only
+the pinned `Dataset003_Liver` ResEnc L `3d_fullres` fold-all files (about 206 MB),
+not the full training dataset. It uses the existing nnU-Net v2 inference
+adapter, stages CT input as NIfTI and imports both liver and tumor labels. The
+LiTS pipeline is distinct from KiTS renal masses and R-Super. The 3D tumor
+preview targets the `Liver tumor` segment. The checkpoint and this adapter
+have not been independently validated in MedView; use only for research and
+review mask alignment.
+
+## R-Super Merlin-Cancer-Super multi-organ tumor pipeline
+
+`r_super_merlin_cancer` uses the publicly released
+[`Merlin-Cancer-Super`](https://huggingface.co/AbdomenAtlas/Merlin-Cancer-Super)
+checkpoint, pinned to its published revision. R-Super is a report-supervised
+training method; this pretrained student predicts from a single CT at inference
+and does not require a radiology report. It predicts tumors in nine organs:
+bladder, gallbladder, spleen, esophagus, stomach, duodenum, prostate, uterus
+and adrenal glands. **It does not provide a liver-tumor label**; use the
+separate LiTS nnU-Net entry for liver tumors. R-Super also emits anatomy labels.
+
+Install from the AI tab after accepting the checkpoint's CC BY-NC-ND 4.0
+license. MedView downloads the pinned 303 MB checkpoint and the unmodified
+upstream R-Super inference source, preserving its upstream license. The model
+is restricted to non-commercial use, and sharing adapted material is not
+permitted. Dataset rights are separate. The local acknowledgment is not a
+grant of rights or legal advice.
+
+R-Super's upstream inference runner requires CUDA and has no CPU fallback.
+Memory use depends on the input volume; do not run it if the available GPU
+memory is insufficient. The service imports its independent class masks into
+MedView's single-label segmentation format: tumor labels take priority over
+anatomy, and the first checkpoint tumor class wins if tumor classes overlap.
+Overlap counts are recorded in output provenance. The adapter has not been
+independently validated; inspect the result and spatial alignment. R-Super is
+research-only and not for diagnosis or clinical decision-making.
 
 If the log instead reports that the *model folder* is missing, the install
 directory is incomplete - reinstall the model so that

@@ -55,13 +55,17 @@ DISPLAY_NAMES: dict[str, str] = {
     "kidney tumor": "Kidney tumor",
     "cyst": "Kidney cyst",
     "kidney cyst": "Kidney cyst",
+    "liver": "Liver",
+    "cancer": "Liver tumor",
 }
 
 
 class _RecordLike(Protocol):
     id: str
     nnunet_hub_repo: str
+    nnunet_hub_revision: str
     nnunet_dataset: str
+    nnunet_dataset_id: str
     nnunet_variant: str
     nnunet_fold: str
     nnunet_checkpoint: str
@@ -76,8 +80,16 @@ def hub_repo(record: Any) -> str:
     return _attr(record, "nnunet_hub_repo", HUB_REPO_ID)
 
 
+def hub_revision(record: Any) -> str:
+    return str(getattr(record, "nnunet_hub_revision", "") or "")
+
+
 def dataset_name(record: Any) -> str:
     return _attr(record, "nnunet_dataset", DATASET_NAME)
+
+
+def dataset_id(record: Any) -> str:
+    return _attr(record, "nnunet_dataset_id", DATASET_ID)
 
 
 def variant(record: Any) -> str:
@@ -255,13 +267,17 @@ def install(
 
     repo = hub_repo(record)
     say(f"Downloading {repo} ({variant(record)}, fold {fold(record)}) into {root}")
-    stage = Path(tempfile.mkdtemp(prefix=f".nnunet-install-{record.id}-", dir=models_dir))
+    stage = Path(tempfile.mkdtemp(prefix=".nnunet-", dir=models_dir))
     try:
-        snapshot_download(
-            repo_id=repo,
-            allow_patterns=download_patterns(record),
-            local_dir=str(stage),
-        )
+        download_kwargs: dict[str, Any] = {
+            "repo_id": repo,
+            "allow_patterns": download_patterns(record),
+            "local_dir": str(stage),
+        }
+        revision = hub_revision(record)
+        if revision:
+            download_kwargs["revision"] = revision
+        snapshot_download(**download_kwargs)
         verify_tree(stage, record)
         if root.exists():
             # An existing tree that failed is_installed() is a partial or manual
@@ -282,18 +298,23 @@ def install(
 def read_labels(models_dir: str | Path, record: Any) -> dict[str, str]:
     """Label id -> display name, from the checkpoint's ``dataset.json``.
 
-    Falls back to the documented KiTS21 map when the file is missing or
-    unreadable, and never returns an empty map: the client uses these names for
-    the segments it creates on import.
+    Falls back to the registry labels when the file is missing or unreadable,
+    and never returns an empty map: the client uses these names for the
+    segments it creates on import.
     """
     path = variant_dir(models_dir, record) / "dataset.json"
+    fallback = (
+        FALLBACK_LABELS
+        if dataset_id(record) == DATASET_ID
+        else dict(getattr(record, "labels", {}) or FALLBACK_LABELS)
+    )
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return dict(FALLBACK_LABELS)
+        return fallback
     raw = payload.get("labels")
     if not isinstance(raw, dict):
-        return dict(FALLBACK_LABELS)
+        return fallback
     labels: dict[str, str] = {}
     for name, value in raw.items():
         try:
@@ -306,14 +327,16 @@ def read_labels(models_dir: str | Path, record: Any) -> dict[str, str]:
         if not key or key.lower() == "background":
             continue
         labels[str(label_id)] = DISPLAY_NAMES.get(key.lower(), key)
-    return labels or dict(FALLBACK_LABELS)
+    return labels or fallback
 
 
 def describe(models_dir: str | Path, record: Any) -> dict[str, Any]:
     """Non-clinical provenance for the job metadata."""
     return {
         "hub_repo": hub_repo(record),
+        "hub_revision": hub_revision(record),
         "dataset": dataset_name(record),
+        "dataset_id": dataset_id(record),
         "variant": variant(record),
         "trainer": trainer(record),
         "plans": plans(record),

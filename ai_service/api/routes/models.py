@@ -83,6 +83,26 @@ def load_model(model_id: str, request: Request) -> ModelInfo:
             )
         if not m.installed:
             raise HTTPException(status_code=400, detail="KiPA22 is not installed; install it from the AI model panel.")
+    if m.backend == "rsuper":
+        from ...models import rsuper
+
+        if not rsuper.license_is_accepted(m):
+            raise HTTPException(
+                status_code=403,
+                detail="Accept the R-Super CC BY-NC-ND 4.0 non-commercial license from the AI model panel before loading it.",
+            )
+        if not m.installed:
+            raise HTTPException(status_code=400, detail="R-Super is not installed; install it from the AI model panel.")
+    if m.backend == "swinunetr_v4":
+        from ...models import swinunetr_v4
+
+        if not swinunetr_v4.license_is_accepted(m):
+            raise HTTPException(
+                status_code=403,
+                detail="Accept the SwinUNETR V4 research-only terms from the AI model panel before loading it.",
+            )
+        if not m.installed:
+            raise HTTPException(status_code=400, detail="SwinUNETR V4 is not installed; install it from the AI model panel.")
     reg.set_loaded(model_id, True)
     return ModelInfo(**_model_payload(m))
 
@@ -174,6 +194,68 @@ def install_model(model_id: str, request: Request, license_accepted: bool = Fals
             m = reg.get(model_id)
             if not m or not m.installed:
                 raise HTTPException(status_code=500, detail="KiPA22 download was not registered")
+            reg.save()
+            return ModelInfo(**_model_payload(m))
+    if m.backend == "rsuper":
+        from ...models import rsuper
+
+        if not rsuper.license_is_accepted(m) and not license_accepted:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "R-Super installation requires explicit acceptance of the CC BY-NC-ND 4.0 "
+                    "license, including its non-commercial and no-derivatives restrictions."
+                ),
+            )
+        if license_accepted:
+            m.license_accepted = True
+            m.license_accepted_at = datetime.now(timezone.utc).isoformat()
+            m.license_accepted_revision = rsuper.MODEL_REVISION
+            reg.save()
+        models_dir = Path(request.app.state.config.models_dir)
+        with _install_lock:
+            try:
+                rsuper.install(models_dir)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"R-Super model/source download failed for '{m.id}': {e}",
+                ) from e
+            reg.refresh_install_status()
+            m = reg.get(model_id)
+            if not m or not m.installed:
+                raise HTTPException(status_code=500, detail="R-Super download was not registered")
+            reg.save()
+            return ModelInfo(**_model_payload(m))
+    if m.backend == "swinunetr_v4":
+        from ...models import swinunetr_v4
+
+        if not swinunetr_v4.license_is_accepted(m) and not license_accepted:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "SwinUNETR V4 installation requires acceptance of its upstream research-only "
+                    "medical disclaimer."
+                ),
+            )
+        if license_accepted:
+            m.license_accepted = True
+            m.license_accepted_at = datetime.now(timezone.utc).isoformat()
+            m.license_accepted_revision = swinunetr_v4.MODEL_REVISION
+            reg.save()
+        models_dir = Path(request.app.state.config.models_dir)
+        with _install_lock:
+            try:
+                swinunetr_v4.install(models_dir)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"SwinUNETR V4 model download failed for '{m.id}': {e}",
+                ) from e
+            reg.refresh_install_status()
+            m = reg.get(model_id)
+            if not m or not m.installed:
+                raise HTTPException(status_code=500, detail="SwinUNETR V4 download was not registered")
             reg.save()
             return ModelInfo(**_model_payload(m))
     if m.backend == "nnunet_v2":

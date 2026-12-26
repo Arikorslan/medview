@@ -219,7 +219,7 @@ def build_command(
         *_command_prefix(executable),
         "-i", str(input_dir),
         "-o", str(output_dir),
-        "-d", nnunet_v2.DATASET_ID,
+        "-d", nnunet_v2.dataset_id(record),
         "-c", nnunet_v2.configuration(record),
         "-tr", nnunet_v2.trainer(record),
         "-p", nnunet_v2.plans(record),
@@ -329,7 +329,7 @@ def run_nnunet_v2(
     if modality and modality != "CT":
         raise ValueError(
             f"{model_id} is a CT model; received modality={modality}. "
-            "Select a CT series for renal mass segmentation."
+            "Select a CT series for this model."
         )
 
     def report(value: float, message: str) -> None:

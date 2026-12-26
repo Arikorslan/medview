@@ -1,10 +1,7 @@
 """Tumor 3D pipeline hand-off after an AI import.
 
-The renal-mass nnU-Net model is the first registry entry that declares a tumour
-pipeline (``input_requirements.medview_pipeline == "renal_mass_tumor"``). These
-tests pin the two behaviours that make it a pipeline rather than just another
-model: the 3D offer fires only for that pipeline, and it renders the tumor label
-rather than an arbitrary one.
+These tests pin that tumor model pipelines alone trigger the 3D offer and that
+the tumor label (rather than an arbitrary label) is selected.
 
 Heavy work is stubbed - the point is the wiring, not marching cubes.
 """
@@ -64,16 +61,32 @@ dialog._offer_tumor_3d([1, 2, 3])
 assert previews, "accepting the prompt did not open a 3D preview"
 assert previews[-1] == {"segment_label": 2}, previews
 
+# The LiTS pipeline targets the liver-tumor segment.
+previews.clear()
+dialog._ai_last_result_pipeline = "lits_liver_tumor"
+dialog._offer_tumor_3d([1, 2, 3])
+assert previews[-1] == {"segment_label": 2}, previews
+
+# SwinUNETR V4 shares the liver-tumor 3D rendering hand-off.
+dialog.seg_model.segments = {
+    1: SegmentDef(label=1, name="Liver"),
+    2: SegmentDef(label=2, name="Liver tumor"),
+}
+dialog._ai_last_result_pipeline = "swinunetr_v4_liver_tumor"
+dialog._offer_tumor_3d([1, 2])
+assert previews[-1] == {"segment_label": 2}, previews
+
 # A single-label model (tumour only) also renders that label.
 previews.clear()
 dialog._offer_tumor_3d([2])
 assert previews[-1] == {"segment_label": 2}, previews
 
-# If nothing is named like a tumour, fall back to everything imported.
+# Several R-Super tumor classes are offered together.
 previews.clear()
+dialog._ai_last_result_pipeline = "r_super_multiorgan_tumor"
 dialog.seg_model.segments = {
-    5: SegmentDef(label=5, name="Label 5"),
-    6: SegmentDef(label=6, name="Label 6"),
+    5: SegmentDef(label=5, name="Bladder lesion"),
+    6: SegmentDef(label=6, name="Spleen lesion"),
 }
 dialog._offer_tumor_3d([5, 6])
 assert previews[-1] == {"include_all": True}, previews
@@ -83,7 +96,7 @@ app.processEvents()
 '''
 
 
-def test_tumor_3d_offer_is_gated_on_the_renal_pipeline():
+def test_tumor_3d_offer_is_gated_on_registered_tumor_pipelines():
     env = os.environ.copy()
     env['QT_QPA_PLATFORM'] = 'offscreen'
     env['PYTHONPATH'] = os.pathsep.join([str(ROOT), str(ROOT / 'ai_service'), env.get('PYTHONPATH', '')])
@@ -106,6 +119,12 @@ def test_renal_model_exposes_a_tumour_pipeline_to_the_client():
     # The pipeline flag must be reachable through the wire-safe payload too.
     payload = record.to_dict()
     assert payload['input_requirements']['medview_pipeline'] == 'renal_mass_tumor'
+    lits = registry.get('lits_liver_tumor_nnunet_v2')
+    rsuper = registry.get('r_super_merlin_cancer')
+    swinunetr = registry.get('swinunetr_v4_liver_tumor')
+    assert lits is not None and lits.input_requirements['medview_pipeline'] == 'lits_liver_tumor'
+    assert rsuper is not None and rsuper.input_requirements['medview_pipeline'] == 'r_super_multiorgan_tumor'
+    assert swinunetr is not None and swinunetr.input_requirements['medview_pipeline'] == 'swinunetr_v4_liver_tumor'
 
 
 def test_render_prompt_adds_or_replaces_existing_3d_surfaces():

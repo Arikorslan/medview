@@ -12,6 +12,18 @@ def test_threejs_patient_scene_coordinate_roundtrip():
     assert np.allclose(three_scene_to_lps(scene), lps)
 
 
+def test_threejs_bridge_exposes_segment_pick_slot():
+    from medview.segmentation.rendering.threejs_view import _ViewerBridge
+
+    bridge = _ViewerBridge()
+    picked = []
+    bridge.segmentPicked.connect(picked.append)
+
+    assert bridge.metaObject().indexOfSlot("reportSegmentPicked(QString)") >= 0
+    bridge.reportSegmentPicked("segment-3")
+    assert picked == ["segment-3"]
+
+
 def test_threejs_viewer_uses_vendored_modules_and_local_model_loader():
 
     root = Path(__file__).resolve().parents[1] / "medview" / "segmentation" / "rendering" / "threejs"

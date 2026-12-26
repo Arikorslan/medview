@@ -1236,6 +1236,59 @@ class InferenceEngine:
             is_cancelled=is_cancelled,
         )
 
+    def run_swinunetr_v4(
+        self,
+        *,
+        model: Any,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        """Run the pinned SwinUNETR V4 liver/tumor checkpoint."""
+        from .swinunetr_v4_runner import run_swinunetr_v4
+
+        return run_swinunetr_v4(
+            self,
+            model=model,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+
+    def run_rsuper(
+        self,
+        *,
+        model: Any,
+        input_path: str,
+        output_dir: str,
+        geometry: dict[str, Any],
+        device: str = "auto",
+        parameters: dict[str, Any] | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> InferenceOutput:
+        from .rsuper_runner import run_rsuper
+
+        return run_rsuper(
+            self,
+            model=model,
+            input_path=input_path,
+            output_dir=output_dir,
+            geometry=geometry,
+            device=device,
+            parameters=parameters,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+
     def run_vesselfm(
         self,
         *,

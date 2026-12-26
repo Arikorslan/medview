@@ -9,6 +9,8 @@ Examples:
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch skip   # if torch already installed
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-totalsegmentator
   python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-nnunet
+  python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-r-super
+  python scripts/ai/setup_ai_env.py --venv .venv-ai --torch cuda121 --with-swinunetr-v4
 
 Torch options:
   cpu      -> official CPU wheels
@@ -64,8 +66,20 @@ def main() -> int:
         action="store_true",
         help="Install the optional nnU-Net v2 runtime (nnunetv2 + huggingface_hub) for published checkpoints",
     )
+    ap.add_argument(
+        "--with-r-super",
+        action="store_true",
+        help="Install the optional R-Super inference dependencies without replacing the selected PyTorch build",
+    )
+    ap.add_argument(
+        "--with-swinunetr-v4",
+        action="store_true",
+        help="Pin MONAI 1.5.2 for the SwinUNETR V4 liver/tumor checkpoint",
+    )
     ap.add_argument("--upgrade-pip", action="store_true", default=True, help="Upgrade pip/setuptools/wheel first")
     args = ap.parse_args()
+    if args.with_swinunetr_v4 and args.skip_monai:
+        ap.error("--with-swinunetr-v4 cannot be combined with --skip-monai")
 
     venv_dir = Path(args.venv).resolve()
     py = sys.executable
@@ -115,6 +129,9 @@ def main() -> int:
     else:
         print("Skipping MONAI install (--skip-monai)")
 
+    if args.with_swinunetr_v4:
+        run([str(vpy), "-m", "pip", "install", "monai==1.5.2"])
+
     if args.with_totalsegmentator:
         # Optional: keep this out of the default AI environment because the
         # nnU-Net runtime adds substantial dependencies and model weights are
@@ -131,6 +148,27 @@ def main() -> int:
         # is the format the published KiTS21 weights ship in. It also requires
         # Python 3.11+.
         run([str(vpy), "-m", "pip", "install", "nnunetv2>=2.9.0", "huggingface_hub"])
+
+    if args.with_r_super:
+        # Upstream pins torch==2.1.0. Do not install that pin here: it could
+        # replace the CUDA/CPU build selected above and break other runtimes.
+        run([
+            str(vpy), "-m", "pip", "install",
+            "einops==0.6.0",
+            "PyYAML==6.0",
+            "scikit-image==0.20.0",
+            "scikit-learn==1.2.2",
+            "timm==0.6.12",
+            "tqdm==4.65.0",
+            "matplotlib==3.8.4",
+            "scipy",
+            "pandas",
+            "tensorboard",
+            "batchgenerators",
+            "cvxpy",
+            "seaborn",
+            "nibabel",
+        ])
 
     print("\n=== Setup complete ===")
     print(f"AI env python: {vpy}")

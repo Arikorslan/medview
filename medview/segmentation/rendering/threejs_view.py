@@ -21,12 +21,17 @@ from .threejs_coordinates import lps_to_three_scene
 
 class _ViewerBridge(QObject):
     pointPickedLPS = Signal(float, float, float)
+    segmentPicked = Signal(str)
     toggleMaximizeRequested = Signal()
     opacityChanged = Signal(str, float)
 
     @Slot(float, float, float)
     def reportPointPickedLPS(self, x: float, y: float, z: float) -> None:
         self.pointPickedLPS.emit(float(x), float(y), float(z))
+
+    @Slot(str)
+    def reportSegmentPicked(self, segment_id: str) -> None:
+        self.segmentPicked.emit(str(segment_id))
 
     @Slot()
     def requestToggleMaximize(self) -> None:
@@ -41,6 +46,7 @@ class ThreeJSSurfacePane(QWidget):
     """Plain 3D surface display: orbit, zoom, crosshair pick, maximize/restore."""
 
     pointPickedLPS = Signal(float, float, float)
+    segmentPicked = Signal(str)
     toggleMaximizeRequested = Signal()
 
     def __init__(self, parent=None):
@@ -65,6 +71,7 @@ class ThreeJSSurfacePane(QWidget):
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
         self.bridge = _ViewerBridge(self)
         self.bridge.pointPickedLPS.connect(self.pointPickedLPS)
+        self.bridge.segmentPicked.connect(self.segmentPicked)
         self.bridge.toggleMaximizeRequested.connect(self.toggleMaximizeRequested)
         self.bridge.opacityChanged.connect(self._on_canvas_opacity_changed)
         self.channel = QWebChannel(self.view.page())

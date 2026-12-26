@@ -201,14 +201,13 @@ def build_preview_organ_glb(
                 sdf_sigma_mm=0.0,
                 smoothing_iterations=0,
                 smoothing_sigma_max_mm=0.0,
-                taubin_iterations=0,
             )
             if progress:
                 progress(
                     0,
                     5,
                     f"SDF memory limit reached for {name or organ_id}; "
-                    "retrying with an unsmoothed binary surface...",
+                    "retrying with a binary surface and the configured mesh smoothing...",
                 )
             asset = build_organ_glb(
                 mask_zyx, grid, organ_id=organ_id, name=name,
@@ -218,9 +217,10 @@ def build_preview_organ_glb(
             asset.metadata["preview_fallback_reason"] = "sdf_working_memory_limit"
             warnings = asset.metadata.setdefault("warnings", [])
             warnings.append(
-                "SDF preview exceeded the configured working-memory limit; an unsmoothed "
-                "binary surface was generated on the same display grid. Compare it with "
-                "the original segmentation and source slices."
+                "SDF preview exceeded the configured working-memory limit; a binary "
+                "surface was generated on the same display grid with the configured "
+                "mesh-smoothing passes. Compare it with the original segmentation and "
+                "source slices."
             )
             return asset
         if options.surface_method != "sdf" or "zero-level surface" not in str(exc).casefold():
@@ -611,7 +611,7 @@ def build_organ_glb(
         mesh = surface(sdf_field.values_zyx, sdf_field.grid, level=0.0)
         sigma_mm = float(sdf_field.sigma_mm)
     else:
-        mesh = original_mesh
+        mesh = original_mesh.copy()
         sigma_mm = legacy_sigma_mm
     requested_sigma_mm = sigma_mm
     guard_reason = None
@@ -623,7 +623,7 @@ def build_organ_glb(
             source_count = source_component_count
             guard_components_checked = component_qa_available if settings.detail_protection else False
             v0 = abs(float(original_mesh.volume)) if original_mesh.is_watertight else 0.0
-            mesh = original_mesh
+            mesh = original_mesh.copy()
             # Retry gentler sigmas before returning the unsmoothed surface.
             attempts = 3 if settings.detail_protection else 1
             for attempt in range(attempts):
@@ -659,7 +659,7 @@ def build_organ_glb(
                 guard_reason = reason
             else:
                 sigma_mm = 0.0
-                mesh = original_mesh
+                mesh = original_mesh.copy()
         except ImportError as exc:
             raise RuntimeError("Surface smoothing requires scipy") from exc
     elif settings.surface_method == "binary":
@@ -798,7 +798,7 @@ def build_organ_glb(
             )
             volume_scale = 1.0
     # Per-vertex movement is useful context, not an anatomical accuracy measure.
-    if settings.smoothing_iterations or settings.sdf_sigma_mm > 0:
+    if settings.smoothing_iterations or settings.sdf_sigma_mm > 0 or settings.taubin_iterations:
         from scipy.spatial import cKDTree
         displacement = cKDTree(vertices_before_smoothing).query(
             np.asarray(mesh.vertices), k=1, workers=1)[0]
@@ -939,7 +939,10 @@ def build_organ_glb(
              if settings.taubin_iterations else "physical signed-distance field zero-level extraction")
             if settings.surface_method == "sdf" else
             ("gaussian scalar field + Taubin surface smoothing"
-             if settings.taubin_iterations else "gaussian scalar field")
+             if settings.smoothing_iterations and settings.taubin_iterations else
+             "gaussian scalar field" if settings.smoothing_iterations else
+             "Taubin surface smoothing" if settings.taubin_iterations else
+             "binary surface extraction")
         ) + "; nearest original surface vertex displacement approximation",
         "taubin_iterations": int(settings.taubin_iterations),
         "smoothing_sigma_mm": float(sigma_mm),

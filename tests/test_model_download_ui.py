@@ -89,6 +89,35 @@ d.close();app.processEvents()
     subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
 
 
+def test_lits_nnunet_checkpoint_is_installable_from_the_ai_tab():
+    script=r'''
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from medview.widgets.segmentation_dialog import SegmentationDialog
+app=QApplication([]); d=SegmentationDialog([],standalone=False)
+model={'id':'lits_liver_tumor_nnunet_v2','bundle_id':None,'backend':'nnunet_v2','installed':False,
+       'labels':{'1':'Liver','2':'Liver tumor'},
+       'input_requirements':{'medview_inference_ready':True,'medview_pipeline':'lits_liver_tumor'}}
+d.ai_model_combo.clear();d.ai_model_combo.addItem('LiTS liver tumor',model['id'])
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_install.isEnabled() and not d.btn_ai_load_selected.isEnabled()
+class Client:
+    def __init__(self): self.calls=[]
+    def install_model(self,mid): self.calls.append(mid); return dict(model,installed=True)
+client=Client();d._ai_ensure_client=lambda:client
+pending=[];d._run_ai_call=lambda fn,on_done=None,on_error=None:pending.append((fn,on_done,on_error))
+d._ai_refresh=lambda:None
+d._ai_install_selected_model()
+work,done,_=pending.pop();done(work())
+assert client.calls==['lits_liver_tumor_nnunet_v2']
+assert 'Install nnU-Net Checkpoint' in d.btn_ai_install.text()
+d.close();app.processEvents()
+'''
+    env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
+    subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
+
+
 def test_vesselfm_install_requires_research_license_acceptance():
     script=r'''
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -135,6 +164,47 @@ d._ai_update_model_controls(model['id'])
 assert d.btn_ai_load_selected.isEnabled()
 assert not d.btn_ai_install.isEnabled()
 assert 'Install VesselFM Model' in d.btn_ai_install.text()
+d.close();app.processEvents()
+'''
+    env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
+    subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
+
+
+def test_rsuper_install_requires_accepting_its_noncommercial_license():
+    script=r'''
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt
+from medview.widgets.segmentation_dialog import SegmentationDialog
+import medview.widgets.segmentation_dialog as sd
+
+app=QApplication([]);d=SegmentationDialog([],standalone=False)
+model={'id':'r_super_merlin_cancer','name':'R-Super','bundle_id':None,'backend':'rsuper',
+       'installed':False,'license_accepted':False,
+       'input_requirements':{'medview_inference_ready':True,'medview_pipeline':'r_super_multiorgan_tumor'}}
+d.ai_model_combo.clear();d.ai_model_combo.addItem('R-Super',model['id'])
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_install.isEnabled() and not d.btn_ai_load_selected.isEnabled()
+assert 'Accept License' in d.btn_ai_install.text()
+questions=[]
+sd.notifications.question=lambda *args,**kwargs:(questions.append((args[1],args[2])),QMessageBox.StandardButton.Yes)[1]
+class Client:
+    def __init__(self): self.calls=[]
+    def install_model(self,mid,*,license_accepted=False):
+        self.calls.append((mid,license_accepted))
+        return dict(model,installed=True,license_accepted=license_accepted)
+client=Client();d._ai_ensure_client=lambda:client
+pending=[];d._run_ai_call=lambda fn,on_done=None,on_error=None:pending.append((fn,on_done,on_error))
+d._ai_refresh=lambda:None
+d._ai_install_selected_model()
+work,done,_=pending.pop();result=work();done(result)
+assert client.calls==[('r_super_merlin_cancer',True)]
+assert 'CC BY-NC-ND 4.0' in questions[0][1]
+model.update(result)
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_load_selected.isEnabled()
+assert not d.btn_ai_install.isEnabled()
 d.close();app.processEvents()
 '''
     env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
@@ -188,6 +258,50 @@ d._ai_update_model_controls(model['id'])
 assert d.btn_ai_load_selected.isEnabled()
 assert not d.btn_ai_install.isEnabled()
 assert 'Install KiPA22 Model' in d.btn_ai_install.text()
+d.close();app.processEvents()
+'''
+    env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
+    subprocess.run([sys.executable,'-c',script],env=env,cwd=ROOT,check=True,timeout=60)
+
+
+def test_swinunetr_v4_install_requires_accepting_research_only_disclaimer():
+    script=r'''
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt
+from medview.widgets.segmentation_dialog import SegmentationDialog
+import medview.widgets.segmentation_dialog as sd
+
+app=QApplication([]);d=SegmentationDialog([],standalone=False)
+model={'id':'swinunetr_v4_liver_tumor','name':'SwinUNETR V4','bundle_id':None,
+   'backend':'swinunetr_v4','installed':False,'license_accepted':False,
+   'input_requirements':{'medview_inference_ready':True,
+                         'medview_pipeline':'swinunetr_v4_liver_tumor'}}
+d.ai_model_combo.clear();d.ai_model_combo.addItem('SwinUNETR V4',model['id'])
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_install.isEnabled() and not d.btn_ai_load_selected.isEnabled()
+assert 'Accept Terms' in d.btn_ai_install.text()
+answers=[QMessageBox.StandardButton.No,QMessageBox.StandardButton.Yes]
+questions=[]
+sd.notifications.question=lambda *args,**kwargs:(questions.append((args[1],args[2])),answers.pop(0))[1]
+class Client:
+    def __init__(self): self.calls=[]
+    def install_model(self,mid,*,license_accepted=False):
+        self.calls.append((mid,license_accepted))
+        return dict(model,installed=True,license_accepted=license_accepted)
+client=Client();d._ai_ensure_client=lambda:client
+pending=[];d._run_ai_call=lambda fn,on_done=None,on_error=None:pending.append((fn,on_done,on_error))
+d._ai_refresh=lambda:None
+d._ai_install_selected_model()
+assert not pending and not client.calls
+d._ai_install_selected_model()
+work,done,_=pending.pop();result=work();done(result)
+assert client.calls==[('swinunetr_v4_liver_tumor',True)]
+assert 'not be used' in questions[0][1] and 'real patients' in questions[0][1]
+model.update(result)
+d.ai_model_combo.setItemData(0,model,Qt.ItemDataRole.UserRole+1)
+d._ai_update_model_controls(model['id'])
+assert d.btn_ai_load_selected.isEnabled() and not d.btn_ai_install.isEnabled()
 d.close();app.processEvents()
 '''
     env=os.environ.copy();env['QT_QPA_PLATFORM']='offscreen';env['PYTHONPATH']=os.pathsep.join([str(ROOT),str(ROOT/'ai_service'),env.get('PYTHONPATH','')])
@@ -255,7 +369,7 @@ from medview.widgets.segmentation_dialog import SegmentationDialog
 import medview.widgets.segmentation_dialog as sd
 app=QApplication([]); d=SegmentationDialog([],standalone=False)
 
-OLD='2026-12-14-official-monai-spleen-ct-adapters-v4'   # the version that hid the renal model
+OLD='2026-12-28-rsuper-lits-v4'   # the version before the R-Super input-layout fix
 warnings=[]
 sd.notifications.warning=lambda parent,title,detail,*a,**k: warnings.append((title,detail))
 

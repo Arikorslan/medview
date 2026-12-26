@@ -91,6 +91,20 @@ def test_renal_mass_model_is_registered_as_an_installable_nnunet_model():
     assert not record.installed
 
 
+def test_lits_model_is_registered_with_separate_dataset_and_tumor_labels():
+    registry = ModelRegistry(Path("/tmp/never-used"), registry_path=Path("/tmp/never-used/registry.json"))
+    registry.load()
+    record = registry.get("lits_liver_tumor_nnunet_v2")
+    assert record is not None
+    assert record.backend == "nnunet_v2"
+    assert record.nnunet_hub_repo == "MIC-DKFZ/nnUNet_msd-liver"
+    assert record.nnunet_dataset == "Dataset003_Liver"
+    assert record.nnunet_dataset_id == "3"
+    assert record.input_requirements["medview_pipeline"] == "lits_liver_tumor"
+    assert record.labels == {"1": "Liver", "2": "Liver tumor"}
+    assert not record.installed
+
+
 def test_registry_reports_installed_only_when_the_full_tree_exists(tmp_path):
     registry = ModelRegistry(tmp_path)
     registry.load()
@@ -126,6 +140,12 @@ def test_labels_come_from_dataset_json_and_fall_back_when_absent(tmp_path):
     (base / "dataset.json").unlink()
     assert nnunet_v2.read_labels(tmp_path, record) == nnunet_v2.FALLBACK_LABELS
 
+    registry = ModelRegistry(tmp_path / "registry")
+    registry.load()
+    lits = registry.get("lits_liver_tumor_nnunet_v2")
+    assert lits is not None
+    assert nnunet_v2.read_labels(tmp_path, lits) == {"1": "Liver", "2": "Liver tumor"}
+
 
 # ----------------------------------------------------------------- install --
 
@@ -136,8 +156,13 @@ class _FakeHub(types.ModuleType):
         self.calls: list[dict] = []
         self._tree_writer = tree_writer
 
-    def snapshot_download(self, repo_id, allow_patterns=None, local_dir=None):
-        self.calls.append({"repo_id": repo_id, "allow_patterns": allow_patterns, "local_dir": local_dir})
+    def snapshot_download(self, repo_id, allow_patterns=None, local_dir=None, revision=None):
+        self.calls.append({
+            "repo_id": repo_id,
+            "allow_patterns": allow_patterns,
+            "local_dir": local_dir,
+            "revision": revision,
+        })
         if self._tree_writer is not None:
             self._tree_writer(Path(local_dir))
         return local_dir
@@ -208,6 +233,45 @@ def test_install_is_idempotent(tmp_path, monkeypatch):
     nnunet_v2.install(models_dir, record)
     nnunet_v2.install(models_dir, record)
     assert len(fake.calls) == 1  # second call short-circuits
+
+
+def test_lits_install_is_pinned_and_uses_its_own_dataset_id(tmp_path, monkeypatch):
+    registry = ModelRegistry(tmp_path / "registry")
+    registry.load()
+    record = registry.get("lits_liver_tumor_nnunet_v2")
+    assert record is not None
+
+    def write_lits_tree(root: Path):
+        base = root / record.nnunet_dataset / record.nnunet_variant
+        fold = base / f"fold_{record.nnunet_fold}"
+        fold.mkdir(parents=True)
+        (base / "dataset.json").write_text(
+            json.dumps({"labels": {"background": 0, "liver": 1, "cancer": 2}}),
+            encoding="utf-8",
+        )
+        (base / "plans.json").write_text(json.dumps({"configurations": {"3d_fullres": {}}}), encoding="utf-8")
+        (fold / "checkpoint_final.safetensors").write_bytes(b"lits checkpoint")
+
+    fake = _FakeHub(write_lits_tree)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    models_dir = tmp_path / "models"
+    nnunet_v2.install(models_dir, record)
+
+    assert fake.calls[0]["repo_id"] == "MIC-DKFZ/nnUNet_msd-liver"
+    assert fake.calls[0]["revision"] == "56132f80eedd3023d58fd2310e26e27c9b775f5f"
+    assert nnunet_v2.read_labels(models_dir, record) == {"1": "Liver", "2": "Liver tumor"}
+    command = nnunet_runner.build_command(
+        Path("nnUNetv2_predict"),
+        record=record,
+        models_dir=models_dir,
+        input_dir=tmp_path / "input",
+        output_dir=tmp_path / "output",
+        device="cuda",
+    )
+    assert command[command.index("-d") + 1] == "3"
+    assert command[command.index("-p") + 1] == "nnUNetResEncUNetLPlans"
+    assert command[command.index("-f") + 1] == "all"
+    assert command[command.index("-chk") + 1] == "checkpoint_final.safetensors"
 
 
 # --------------------------------------------------------------- inference --

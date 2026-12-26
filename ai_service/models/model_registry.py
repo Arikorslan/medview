@@ -13,6 +13,9 @@ import json
 
 from .totalsegmentator import is_installed as _totalsegmentator_installed
 from .totalsegmentator import task_labels as _totalsegmentator_task_labels
+from .rsuper import LABELS as _rsuper_labels
+from .swinunetr_v4 import LABELS as _swinunetr_v4_labels
+from .aortaseg24 import LABELS as _aortaseg24_labels
 
 
 @dataclass
@@ -40,7 +43,9 @@ class ModelRecord:
     license_accepted_revision: str = ""
     # nnU-Net v2 install layout; empty means "use the defaults in nnunet_v2".
     nnunet_hub_repo: str = ""
+    nnunet_hub_revision: str = ""
     nnunet_dataset: str = ""
+    nnunet_dataset_id: str = ""
     nnunet_variant: str = ""
     nnunet_trainer: str = ""
     nnunet_plans: str = ""
@@ -190,6 +195,163 @@ DEFAULT_MODELS: list[ModelRecord] = [
         nnunet_configuration="3d_fullres",
         nnunet_fold="all",
         nnunet_checkpoint="checkpoint_final",
+    ),
+    ModelRecord(
+        id="lits_liver_tumor_nnunet_v2",
+        name="LiTS Liver & Tumor (CT) — nnU-Net v2",
+        task="CT liver and liver tumor segmentation",
+        modality="CT",
+        architecture="nnU-Net v2 (nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres, fold_all)",
+        backend="nnunet_v2",
+        version="MSD Task03_Liver checkpoint @ 56132f80",
+        description=(
+            "Published nnU-Net v2 checkpoint trained on Medical Segmentation Decathlon Task03_Liver "
+            "(LiTS): 131 labeled CT training cases, with liver and liver-tumor labels. The fold_all "
+            "checkpoint uses the training cohort; it is not an independent LiTS test-set evaluation. "
+            "Research use only; requires human review."
+        ),
+        labels={"1": "Liver", "2": "Liver tumor"},
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D volume (NIfTI-staged by the service)",
+            "channels": 1,
+            "contrast": "contrast-enhanced abdominal CT (mostly portal venous phase)",
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "lits_liver_tumor",
+            "human_review_required": True,
+            "research_only": True,
+            "medview_requires": "nnunetv2>=2.9.0 + huggingface_hub in the AI-service environment",
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="CC BY-SA 4.0 (model weights and LiTS/MSD training data); research use only",
+        source="https://huggingface.co/MIC-DKFZ/nnUNet_msd-liver",
+        nnunet_hub_repo="MIC-DKFZ/nnUNet_msd-liver",
+        nnunet_hub_revision="56132f80eedd3023d58fd2310e26e27c9b775f5f",
+        nnunet_dataset="Dataset003_Liver",
+        nnunet_dataset_id="3",
+        nnunet_variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+        nnunet_trainer="nnUNetTrainer",
+        nnunet_plans="nnUNetResEncUNetLPlans",
+        nnunet_configuration="3d_fullres",
+        nnunet_fold="all",
+        nnunet_checkpoint="checkpoint_final",
+    ),
+    ModelRecord(
+        id="swinunetr_v4_liver_tumor",
+        name="SwinUNETR V4 — Liver & Liver Tumor (CT)",
+        task="CT liver and liver tumor segmentation",
+        modality="CT",
+        architecture="MONAI SwinUNETR 3D (feature_size=48, 63.1M parameters)",
+        backend="swinunetr_v4",
+        version="SwinUNETR V4 @ 607cca0f",
+        description=(
+            "Published LiTS-trained SwinUNETR V4 checkpoint. The upstream model card reports "
+            "validation on 27 held-out LiTS cases; the MedView adapter has not been independently "
+            "validated. Research, education, and development only; not for real-patient medical use."
+        ),
+        labels=dict(_swinunetr_v4_labels),
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D CT volume (NIfTI-staged by the service)",
+            "channels": 1,
+            "contrast": "portal-venous phase CT; other phases may reduce performance",
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "swinunetr_v4_liver_tumor",
+            "human_review_required": True,
+            "research_only": True,
+            "license_restricted": True,
+            "requires_monai": "MONAI 1.5.2-compatible SwinUNETR",
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license=(
+            "MIT with upstream medical disclaimer; research, education, and development only; "
+            "not for medical decisions on real patients"
+        ),
+        source="https://huggingface.co/Wafaamidouni/swinunetr-liver-tumor",
+    ),
+    ModelRecord(
+        id="r_super_merlin_cancer",
+        name="R-Super — Merlin-Cancer-Super (9 tumor types)",
+        task="CT multi-organ tumor segmentation",
+        modality="CT",
+        architecture="MedFormer 3D (R-Super report-supervised checkpoint)",
+        backend="rsuper",
+        version="Merlin-Cancer-Super @ 493d3aaf",
+        description=(
+            "Published CT-only inference checkpoint trained on Merlin Plus. Predicts tumor masks "
+            "for bladder, gallbladder, spleen, esophagus, stomach, duodenum, prostate, uterus and "
+            "adrenal glands, alongside its anatomy labels. It does not include liver tumors. "
+            "CUDA is required; this MedView adapter has not been independently validated."
+        ),
+        labels=dict(_rsuper_labels),
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D volume (NIfTI-staged by the service)",
+            "channels": 1,
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "r_super_multiorgan_tumor",
+            "human_review_required": True,
+            "license_restricted": True,
+            "research_only": True,
+            "requires_cuda": True,
+            "medview_requires": "PyTorch + R-Super inference dependencies + SimpleITK + huggingface_hub",
+        },
+        supports_cpu=False,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="CC BY-NC-ND 4.0; non-commercial use only; no derivatives",
+        source="https://huggingface.co/AbdomenAtlas/Merlin-Cancer-Super",
+    ),
+    ModelRecord(
+        id="aortaseg24_cta",
+        name="AortaSeg24 — Aortic Branches (CTA)",
+        task="CTA aorta and aortic branch segmentation",
+        modality="CT",
+        architecture=(
+            "Two-stage nnU-Net v2.5 (binary 3d_lowres localization, "
+            "then 24-class 3d_fullres ROI segmentation)"
+        ),
+        backend="aortaseg24",
+        version="AortaSeg24 final-phase solution @ 6730735d",
+        description=(
+            "Published AortaSeg24 challenge model for CT angiography. It first localizes the aorta, "
+            "then predicts 23 aortic regions and branches inside an expanded ROI. The MedView adapter "
+            "uses the official fold ensembles with CPU-backed inference buffers; it has not been "
+            "independently validated and is not for clinical decision-making."
+        ),
+        labels=dict(_aortaseg24_labels),
+        input_requirements={
+            "modality": "CT",
+            "input_type": "single 3D CT angiography volume",
+            "channels": 1,
+            "contrast": "CT angiography (CTA), the model's training domain",
+            "medview_inference_ready": True,
+            "medview_inference_status": "adapter_available_unvalidated",
+            "medview_pipeline": "aortaseg24_aortic_branches",
+            "human_review_required": True,
+            "license_restricted": True,
+            "research_only": True,
+            "medview_requires": (
+                "Python 3.10 AortaSeg24 runtime, custom nnU-Net v2.5 fork, "
+                "PyTorch, SimpleITK, and SciPy"
+            ),
+        },
+        supports_cpu=True,
+        supports_gpu=True,
+        installed=False,
+        loaded=False,
+        license="CC BY-NC 4.0 (model weights; non-commercial use and attribution required)",
+        source="https://huggingface.co/spc819/AortaSeg24",
     ),
     ModelRecord(
         id="vesselfm_ct_vessels",
@@ -379,6 +541,33 @@ class ModelRegistry:
                 if not model.license_accepted:
                     model.license_accepted_at = ""
                 model.labels = dict(_kipa22.LABELS)
+            elif model.backend == "rsuper":
+                from . import rsuper as _rsuper
+
+                model.installed = _rsuper.is_installed(self.models_dir)
+                model.license_accepted = _rsuper.license_is_accepted(model)
+                if not model.license_accepted:
+                    model.license_accepted_at = ""
+                if model.installed:
+                    model.labels = _rsuper.read_labels(self.models_dir)
+            elif model.backend == "swinunetr_v4":
+                from . import swinunetr_v4 as _swinunetr_v4
+
+                model.installed = _swinunetr_v4.is_installed(self.models_dir)
+                model.license_accepted = _swinunetr_v4.license_is_accepted(model)
+                if not model.license_accepted:
+                    model.license_accepted_at = ""
+                model.labels = dict(_swinunetr_v4.LABELS)
+            elif model.backend == "aortaseg24":
+                from . import aortaseg24 as _aortaseg24
+
+                model.installed = _aortaseg24.is_installed(self.models_dir)
+                model.license_accepted = _aortaseg24.license_is_accepted(model)
+                if not model.license_accepted:
+                    model.license_accepted_at = ""
+                model.labels = dict(_aortaseg24.LABELS)
+                if model.installed:
+                    model.labels = _aortaseg24.read_labels(self.models_dir)
             elif model.backend == "nnunet_v2":
                 # A checkpoint counts as installed only when the fold's weights,
                 # plans and dataset.json are all present in the models dir.

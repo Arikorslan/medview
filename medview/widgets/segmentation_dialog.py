@@ -9677,17 +9677,33 @@ class SegmentationDialog(QWidget):
             is_nnunet = backend == "nnunet_v2"
             is_vesselfm = backend == "vesselfm"
             is_kipa22 = backend == "kipa22"
+            is_rsuper = backend == "rsuper"
+            is_swinunetr_v4 = backend == "swinunetr_v4"
             license_accepted = bool(info.get("license_accepted", False))
-            installable = bool(bundle_id) or is_nnunet or is_vesselfm or is_kipa22
+            installable = (
+                bool(bundle_id)
+                or is_nnunet
+                or is_vesselfm
+                or is_kipa22
+                or is_rsuper
+                or is_swinunetr_v4
+            )
             installed = bool(info.get("installed", False))
             requirements = info.get("input_requirements", {})
             ready = requirements.get("medview_inference_ready", True) is not False
-            needs_license_acceptance = (is_vesselfm or is_kipa22) and not license_accepted
+            needs_license_acceptance = (
+                is_vesselfm or is_kipa22 or is_rsuper or is_swinunetr_v4
+            ) and not license_accepted
             self.btn_ai_install.setEnabled(
                 bool(installable and (not installed or needs_license_acceptance) and not self._ai_install_active)
             )
             self.btn_ai_load_selected.setEnabled(
-                installed and ready and (not (is_vesselfm or is_kipa22) or license_accepted)
+                installed
+                and ready
+                and (
+                    not (is_vesselfm or is_kipa22 or is_rsuper or is_swinunetr_v4)
+                    or license_accepted
+                )
             )
             if not ready:
                 self.btn_ai_load_selected.setToolTip("Download only: this model's inference adapter is not yet available.")
@@ -9695,6 +9711,12 @@ class SegmentationDialog(QWidget):
                 self.btn_ai_load_selected.setToolTip("Accept the VesselFM research-only license before loading this model.")
             elif is_kipa22 and not license_accepted:
                 self.btn_ai_load_selected.setToolTip("Confirm KiPA22 research-use terms and model artifact rights before loading.")
+            elif is_rsuper and not license_accepted:
+                self.btn_ai_load_selected.setToolTip("Accept the R-Super non-commercial license before loading this model.")
+            elif is_swinunetr_v4 and not license_accepted:
+                self.btn_ai_load_selected.setToolTip(
+                    "Accept the SwinUNETR V4 research-only medical disclaimer before loading this model."
+                )
             else:
                 self.btn_ai_load_selected.setToolTip("Mark the installed model ready for use.")
             if is_totalsegmentator:
@@ -9717,6 +9739,16 @@ class SegmentationDialog(QWidget):
                     "Download the pinned KiPA22 DenseBiasNet code and weights (about 26 MB). "
                     "Non-commercial research only; confirm rights to these artifacts before installing."
                 )
+            elif is_rsuper:
+                self.btn_ai_install.setToolTip(
+                    "Download the pinned R-Super checkpoint (about 303 MB) and official inference source. "
+                    "CC BY-NC-ND 4.0; non-commercial use and explicit license acceptance required."
+                )
+            elif is_swinunetr_v4:
+                self.btn_ai_install.setToolTip(
+                    "Download the pinned SwinUNETR V4 liver/tumor checkpoint (about 256 MB). "
+                    "Research/education/development only; explicit medical-disclaimer acceptance required."
+                )
             else:
                 self.btn_ai_install.setToolTip(
                     "Download the selected registered MONAI bundle into the AI service models directory."
@@ -9726,6 +9758,10 @@ class SegmentationDialog(QWidget):
                 else "Install VesselFM Model" if is_vesselfm
                 else "Confirm Terms & Install KiPA22" if is_kipa22 and not license_accepted
                 else "Install KiPA22 Model" if is_kipa22
+                else "Accept License & Install R-Super" if is_rsuper and not license_accepted
+                else "Install R-Super Model" if is_rsuper
+                else "Accept Terms & Install SwinUNETR V4" if is_swinunetr_v4 and not license_accepted
+                else "Install SwinUNETR V4 Model" if is_swinunetr_v4
                 else "Install nnU-Net Checkpoint" if is_nnunet
                 else "Install Selected MONAI Bundle"
             )
@@ -9891,7 +9927,8 @@ class SegmentationDialog(QWidget):
             return
         backend = model_info.get("backend") if isinstance(model_info, dict) else None
         if not isinstance(model_info, dict) or not (
-            model_info.get("bundle_id") or backend in {"nnunet_v2", "vesselfm", "kipa22"}
+            model_info.get("bundle_id")
+            or backend in {"nnunet_v2", "vesselfm", "kipa22", "rsuper", "swinunetr_v4"}
         ):
             self._ai_log_msg("The selected model does not have a downloadable checkpoint.")
             return
@@ -9935,6 +9972,47 @@ class SegmentationDialog(QWidget):
                 self._ai_log_msg("KiPA22 installation cancelled; use-rights confirmation was not given.")
                 return
             license_accepted = True
+        elif backend == "rsuper" and not model_info.get("license_accepted", False):
+            answer = notifications.question(
+                self,
+                "R-Super model license",
+                "The Merlin-Cancer-Super checkpoint is licensed under CC BY-NC-ND 4.0. Use is limited "
+                "to non-commercial purposes, and sharing adapted material is not permitted. This "
+                "acknowledgment does not grant rights to the Merlin Plus training data or other datasets.\n\n"
+                "The checkpoint and MedView inference adapter have not been clinically validated. "
+                "R-Super requires CUDA and may require substantial GPU memory.\n\n"
+                "By continuing, you confirm non-commercial use and accept the model license.\n\n"
+                "Model and license: https://huggingface.co/AbdomenAtlas/Merlin-Cancer-Super\n"
+                "Upstream terms: https://github.com/MrGiovanni/R-Super/blob/main/LICENSE\n\n"
+                "Download this checkpoint and its official inference source?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._ai_log_msg("R-Super installation cancelled; license was not accepted.")
+                return
+            license_accepted = True
+        elif backend == "swinunetr_v4" and not model_info.get("license_accepted", False):
+            answer = notifications.question(
+                self,
+                "SwinUNETR V4 research-only medical disclaimer",
+                "SwinUNETR V4 is a research prototype licensed under MIT with an upstream medical "
+                "disclaimer. Use is limited to research, education, and development. It is not clinically "
+                "validated and must not be used for diagnosis, treatment planning, surgical decisions, "
+                "or any medical purpose on real patients.\n\n"
+                "By continuing, you confirm this use restriction and accept the upstream terms.\n\n"
+                "Model card: https://huggingface.co/Wafaamidouni/swinunetr-liver-tumor\n"
+                "License and disclaimer: "
+                "https://github.com/wafamidouni1/liver-tumor-segmentation/blob/"
+                "660001559d071229a760c13c97d6766c1b7a0b8d/LICENSE\n\n"
+                "Download the SwinUNETR V4 checkpoint?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._ai_log_msg("SwinUNETR V4 installation cancelled; research-only terms were not accepted.")
+                return
+            license_accepted = True
         try:
             client = self._ai_ensure_client()
         except Exception as e:
@@ -9956,11 +10034,15 @@ class SegmentationDialog(QWidget):
                 if backend == "vesselfm"
                 else " The KiPA22 code and checkpoint total about 26 MB."
                 if backend == "kipa22"
+                else " The R-Super checkpoint is about 303 MB, plus its official inference source."
+                if backend == "rsuper"
+                else " The SwinUNETR V4 checkpoint is about 256 MB."
+                if backend == "swinunetr_v4"
                 else ""
             )
         )
         def work():
-            if backend in {"vesselfm", "kipa22"}:
+            if backend in {"vesselfm", "kipa22", "rsuper", "swinunetr_v4"}:
                 return client.install_model(model_id, license_accepted=license_accepted)
             return client.install_model(model_id)
         def done(result):
@@ -9996,7 +10078,7 @@ class SegmentationDialog(QWidget):
         if not model_id:
             # allow pipeline test fallback
             model_id = "pipeline_test_threshold"
-        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator", "nnunet_v2", "vesselfm", "kipa22"} and not model_info.get("installed", False):
+        elif isinstance(model_info, dict) and model_info.get("backend") in {"monai_bundle", "totalsegmentator", "nnunet_v2", "vesselfm", "kipa22", "rsuper", "swinunetr_v4"} and not model_info.get("installed", False):
             if model_info.get("backend") == "totalsegmentator":
                 detail = "Install TotalSegmentator in the AI-service environment, then restart the service."
             elif model_info.get("backend") == "nnunet_v2":
@@ -10008,6 +10090,10 @@ class SegmentationDialog(QWidget):
                 detail = "Select VesselFM and use Install to accept its research-only license and download the checkpoint."
             elif model_info.get("backend") == "kipa22":
                 detail = "Select KiPA22 and use Install to confirm research-use terms and artifact rights, then download its baseline."
+            elif model_info.get("backend") == "rsuper":
+                detail = "Select R-Super and use Install to accept its non-commercial license and download the checkpoint and inference source."
+            elif model_info.get("backend") == "swinunetr_v4":
+                detail = "Select SwinUNETR V4 and use Install to accept its research-only medical disclaimer and download the checkpoint."
             else:
                 detail = f"Install the MONAI bundle '{model_info.get('bundle_id')}' first."
             notifications.information(self, "Model not installed", detail)
@@ -10025,6 +10111,20 @@ class SegmentationDialog(QWidget):
                     self,
                     "KiPA22 rights not confirmed",
                     "Use Install to confirm non-commercial research use and that you have rights to the official KiPA22 baseline artifacts.",
+                )
+                return
+            if model_info.get("backend") == "rsuper" and not model_info.get("license_accepted", False):
+                notifications.information(
+                    self,
+                    "R-Super license not accepted",
+                    "Use Install and accept the CC BY-NC-ND 4.0 non-commercial model license before running inference.",
+                )
+                return
+            if model_info.get("backend") == "swinunetr_v4" and not model_info.get("license_accepted", False):
+                notifications.information(
+                    self,
+                    "SwinUNETR V4 terms not accepted",
+                    "Use Install and accept the upstream research-only medical disclaimer before running inference.",
                 )
                 return
             requirements = model_info.get("input_requirements", {})
@@ -10618,14 +10718,19 @@ class SegmentationDialog(QWidget):
             self._ai_log_msg(f"Import failed: {exc}")
 
     def _offer_tumor_3d(self, segment_ids) -> None:
-        """Offer the tumour 3D render after a renal-mass style import.
+        """Offer the tumour 3D render after a registered tumor-model import.
 
         Only runs for models whose registry entry declares a tumour pipeline, so
         ordinary organ segmentations keep their existing flow. The render itself
         reuses the existing 3D surface preview; nothing here is a separate mesh
         pipeline.
         """
-        if str(getattr(self, "_ai_last_result_pipeline", "") or "") != "renal_mass_tumor":
+        if str(getattr(self, "_ai_last_result_pipeline", "") or "") not in {
+            "renal_mass_tumor",
+            "lits_liver_tumor",
+            "r_super_multiorgan_tumor",
+            "swinunetr_v4_liver_tumor",
+        }:
             return
         if self.seg_model is None or self.geometry is None:
             return
